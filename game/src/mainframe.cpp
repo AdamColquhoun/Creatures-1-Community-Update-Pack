@@ -209,7 +209,7 @@ void CMainFrame::OnApplet(UINT nID)
 
 // Enables / ticks the applet commands. An open applet is always ticked. No more than 4 can be open
 // at once. Slot 0 (0x8086, probably the Hatchery, which adds a creature) needs a running world with
-// at most 7 creatures; slots 6, 8 and 9 (0x808c, 0x808e, 0x808f) only need a running world; every
+// at most 7 creatures; slots 6 through 9 (0x808c, 0x808e, 0x808f) only need a running world; every
 // other applet needs a live selected creature.
 // 0x0041d990
 void CMainFrame::OnUpdateApplet(CCmdUI* pCmdUI)
@@ -234,7 +234,7 @@ void CMainFrame::OnUpdateApplet(CCmdUI* pCmdUI)
         pCmdUI->Enable(enable);
         return;
     }
-    if (nID == 0x808e || nID == 0x808f || nID == 0x808c) {
+    if (nID >= 0x808c && nID <= 0x808f) {
         pCmdUI->Enable(g_0043a15c == 0);
         return;
     }

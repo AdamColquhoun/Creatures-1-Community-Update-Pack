@@ -59,6 +59,7 @@ public:
     virtual void OnFileOpen();                         // vtable +0xa0, 0x0042bd60 (new virtual; ID_FILE_OPEN through the vcall thunk 0x0042bf50)
     virtual void OnFileNew();                          // vtable +0xa4, 0x0042bd80 (new virtual; ID_FILE_NEW through the vcall thunk 0x0042bf60)
 
+    CString EdenPath() const;
     void WriteUninstallString();                       // 0x0042b6d0
     char* GetPath(int kind, BOOL alt);                 // 0x0042b790 m_paths[kind] (alt: m_userPaths[kind])
     void CopyPath(int kind, char* buffer, BOOL alt);   // 0x0042b7c0 strcpy of the same

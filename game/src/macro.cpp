@@ -1662,6 +1662,14 @@ void Macro::DdeCommand()
 // a variable, or a four-character rvalue (object, creature, world and time properties; most are 0 without TARG).
 int Macro::ReadValue()
 {
+    // The preceding token consumes one separator. Some COB headers
+    // pad numeric fields with more spaces (Coconuts: "scrp 2 13 10  5").
+    while (*m_ip == ' ' || *m_ip == '\t')
+        ++m_ip;
+    if (!*m_ip) {
+        SyntaxError("Rvalue");
+        return 0;
+    }
     // FIXED (R-GC-16): accept only decimal digits '0'..'9' (and optional leading '-').
     if ((*m_ip >= '0' && *m_ip <= '9') || *m_ip == '-') {
         int value = 0;
@@ -3056,15 +3064,15 @@ void Macro::Run()
                 return;
             }
             // SCRX family genus species event: removes an event script.
-            // REVIEW-QUIRK R-GC-31: unlike SCRP this does not end the macro; it only ends this tick's turn, and the
-            // script carries on after the SCRX next tick (kept intentionally so chained SCRX remover scripts work).
+            // Let INST finish chained removals before the injector releases
+            // its temporary macro. Ordinary scripts still yield after SCRX.
             case 'xrcs': {
                 DWORD id = ReadValue() << 24;
                 id |= ReadValue() << 16;
                 id |= ReadValue() << 8;
                 id |= ReadValue();
                 RemoveScript(id);
-                return;
+                break;
             }
             // BHVR set flags: which state poses a simple object uses (family 2 only).
             case 'rvhb': {

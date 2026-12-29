@@ -2102,11 +2102,24 @@ BOOL SFCDoc::OnSaveDocument(LPCSTR path)
 
 // ---- stage C2: a new world, saving and loading the world ----
 
-// Creates a brand new world (used when there is no world file): palettes, random seed, sprite
-// galleries, a new map, the hand (pointer tool) and the built-in scripts, then starts the timer.
+// File / New loads the populated starting world, except in blank-world authoring mode.
 // 0x00401b50
 BOOL SFCDoc::OnNewDocument()
 {
+    // Only the explicit "doctor" authoring mode builds an empty map.
+    // Load through the document, keeping Eden out of the MRU and save path.
+    if (g_app->m_privileges != 2) {
+        CString eden = g_app->EdenPath();
+        if (eden.IsEmpty()) {
+            AfxMessageBox("Cannot start a new world. Eden.sfc is missing.", MB_ICONEXCLAMATION, 0);
+            return FALSE;
+        }
+        if (!OnOpenDocument(eden))
+            return FALSE;
+        SetPathName(g_app->m_worldPath, FALSE);
+        return TRUE;
+    }
+
     StopWorldTimer();
 
     if (CDocument::OnNewDocument())

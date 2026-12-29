@@ -119,9 +119,15 @@ const AFX_MSGMAP* CObjectInjectorDlg::GetMessageMap() const
     return &CObjectInjectorDlg::messageMap;
 }
 
-// Constructor: dialog template 0x66, no item loaded, no game-side script runner yet.
+// Only the classic injector has the owner-drawn buttons and matching frames.
+static BOOL HasClassicPage()
+{
+    HMODULE exe = GetModuleHandleA(NULL);
+    return FindResourceA(exe, "SELECTU", RT_BITMAP) && FindResourceA(exe, "ADDU", RT_BITMAP);
+}
+
 // 0x00401460
-CObjectInjectorDlg::CObjectInjectorDlg() : CPropertyPage(CObjectInjectorDlg::IDD)
+CObjectInjectorDlg::CObjectInjectorDlg() : CPropertyPage(HasClassicPage() ? IDD : 3102)
 {
     m_name = "";
     m_quantity = 0;
@@ -225,8 +231,10 @@ BOOL CObjectInjectorDlg::OnInitDialog()
 
     // CBitmapButton::AutoLoad: the button's pictures are bitmap resources named after its caption
     // ("ADDU" / "ADDD" / "ADDF" = up / down / focused, "SELECTU" ...).
-    m_injectButton.AutoLoad(0x3e9, this);
-    m_selectButton.AutoLoad(1000, this);
+    if (HasClassicPage()) {
+        m_injectButton.AutoLoad(0x3e9, this);
+        m_selectButton.AutoLoad(1000, this);
+    }
     return TRUE;
 }
 
@@ -416,6 +424,7 @@ void CObjectInjectorDlg::Inject()
         m_quantity = quantity;
     }
 
+    m_saved = FALSE;
     UpdateData(FALSE);
     m_busy = FALSE;
 }
@@ -483,8 +492,10 @@ void CObjectInjectorDlg::OnPaint()
     m_quantityCtrl.Invalidate(FALSE);
     m_twoFrame.Invalidate(FALSE);
     m_oneFrame.Invalidate(FALSE);
-    m_injectButton.Invalidate(FALSE);
-    m_selectButton.Invalidate(FALSE);
+    if (m_injectButton.m_hWnd)
+        m_injectButton.Invalidate(FALSE);
+    if (m_selectButton.m_hWnd)
+        m_selectButton.Invalidate(FALSE);
 }
 
 // WM_PALETTECHANGED: another window changed the system palette: realise ours again (unless it was us).
@@ -712,8 +723,10 @@ BOOL CObjectInjectorDlg::ShowItem()
     m_threeFrame.Invalidate(FALSE);
     m_twoFrame.Invalidate(FALSE);
     m_oneFrame.Invalidate(FALSE);
-    m_injectButton.Invalidate(FALSE);
-    m_selectButton.Invalidate(FALSE);
+    if (m_injectButton.m_hWnd)
+        m_injectButton.Invalidate(FALSE);
+    if (m_selectButton.m_hWnd)
+        m_selectButton.Invalidate(FALSE);
 
     return TRUE;
 }
@@ -823,7 +836,7 @@ BOOL CObjectInjectorDlg::LoadItems(LPCSTR fileName)
 
     m_fileName = fileName;
     ShowItem();
-    m_saved = FALSE;
+    m_saved = TRUE;  // Previewing a file must never rewrite it.
     return TRUE;
 }
 

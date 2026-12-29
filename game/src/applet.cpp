@@ -173,7 +173,19 @@ int ConnectApplet(const char* program, int unused, int slot)
     if (program == NULL) {
         COleException error;
         AppletSlot* applet = &g_mainFrame->m_applets[slot];
-        if (!applet->m_dispatch.CreateDispatch(applet->m_name, &error)) {
+        if (lstrcmpiA(applet->m_name, "ObjectInjector.OLE") == 0) {
+            // MFC40 CreateDispatch probes IOleObject first. Releasing that
+            // probe closes this automation-only kit before the real request.
+            static const IID dispatchIID = {0x20400, 0, 0, {0xc0, 0, 0, 0, 0, 0, 0, 0x46}};
+            CLSID clsid;
+            if (FAILED(CLSIDFromProgID(L"ObjectInjector.OLE", &clsid)) ||
+                FAILED(CoCreateInstance(clsid, NULL, CLSCTX_LOCAL_SERVER, dispatchIID,
+                                        &applet->m_dispatch.m_lpDispatch))) {
+                AfxMessageBox("Could not connect to the Object Injector.", MB_ICONEXCLAMATION, 0);
+                return FALSE;
+            }
+            applet->m_dispatch.m_bAutoRelease = TRUE;
+        } else if (!applet->m_dispatch.CreateDispatch(applet->m_name, &error)) {
             if (!error.ReportError())
                 AfxMessageBox("Can not communicate with application", MB_OK, 0);
             return FALSE;

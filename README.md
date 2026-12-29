@@ -7,6 +7,11 @@ A standalone bug-fix, stability, and official content **Update Pack for *Creatur
 
 ## Changelog
 
+### New worlds and Object Injector
+- **File → New** loads the objects and scripts from `Eden.sfc`. Saving writes to `World.sfc`. Back up your current world before starting over. The explicit `doctor` authoring mode still creates a blank map.
+- **Object Injector** opens without a selected creature. Builds using the later folder-based kit resources now include a compatible Select/Add page. Previewing a file leaves it unchanged.
+- **CAOS** accepts extra spaces in numeric arguments such as the event number in Coconuts. Removers running in instant mode can finish multiple `scrx` commands before the injector closes the macro.
+
 ### Compatibility & Installer
 - **Windows 95, 98, NT4 & 2000 Support:** Fully compatible across Windows 95, Windows 98, Windows NT 4.0, and Windows 2000 (including non-admin accounts) with no extra runtime packages required.
 - **Standalone Windows Installer:** Single-file setup (`Creatures1_Community_Update_Pack_Setup.exe`) that automatically detects your *Creatures 1* or GOG folder, lets you choose which packs to install, backs up original files into `Backup\`, registers all 9 applet kits so they launch straight from the toolbar, verifies every extracted file, and supports silent installs (`/S /D=C:\Program Files\Creatures`).

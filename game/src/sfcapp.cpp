@@ -177,6 +177,18 @@ static BOOL FileExistsA(const char* path)
     return (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY));
 }
 
+// The installed template can be separate from the user's save folder.
+CString SFCApp::EdenPath() const
+{
+    if (m_paths[0][0]) {
+        CString installed = CString(m_paths[0]) + "Eden.sfc";
+        if (FileExistsA(installed))
+            return installed;
+    }
+    CString local = m_directory + "Eden.sfc";
+    return FileExistsA(local) ? local : CString("");
+}
+
 // Start-up. Initializes OLE and the document template, resolves the game directories and world
 // folder (preserving existing GOG/Documents saves, otherwise using the install folder), ensures
 // backup folders exist, seeds world.sfc from Eden.sfc on first launch, then:
@@ -282,25 +294,9 @@ BOOL SFCApp::InitInstance()
         altWorld[0] = '\0';
 
     if (!FileExistsA(m_worldPath) && (altWorld[0] == '\0' || !FileExistsA(altWorld))) {
-        char edenPath[MAX_PATH];
-        edenPath[0] = '\0';
-        if (m_paths[0][0] != '\0') {
-            int nEden = _snprintf(edenPath, sizeof(edenPath), "%sEden.sfc", m_paths[0]);
-            if (nEden > 0 && nEden < (int)sizeof(edenPath))
-                edenPath[sizeof(edenPath) - 1] = '\0';
-            else
-                edenPath[0] = '\0';
-        }
-        if (edenPath[0] == '\0' || !FileExistsA(edenPath)) {
-            int nEden = _snprintf(edenPath, sizeof(edenPath), "%sEden.sfc", gameDir);
-            if (nEden > 0 && nEden < (int)sizeof(edenPath))
-                edenPath[sizeof(edenPath) - 1] = '\0';
-            else
-                edenPath[0] = '\0';
-        }
-        if (edenPath[0] != '\0' && FileExistsA(edenPath)) {
-            CopyFileA(edenPath, m_worldPath, TRUE);
-        }
+        CString eden = EdenPath();
+        if (!eden.IsEmpty())
+            CopyFileA(eden, m_worldPath, TRUE);
     }
 
     WriteUninstallString();
@@ -567,13 +563,10 @@ void SFCApp::OnFileOpen()
 // 0x0042bd80
 void SFCApp::OnFileNew()
 {
-    BOOL wasPaused = (g_0043a15c != 0);
     StopWorldTimer();
     CWinApp::OnFileNew();
-    if (!wasPaused || g_0043a15c == 0) {
-        g_0043a15c = 0;
+    if (g_0043a15c == 0)
         StartWorldTimer();
-    }
     if (g_toolBar != NULL)
         InvalidateRect(g_toolBar->m_hWnd, NULL, FALSE);
 }

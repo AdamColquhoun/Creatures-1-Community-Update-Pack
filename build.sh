@@ -25,7 +25,7 @@
 #           /usr/i686-w64-mingw32/sys-root/mingw)
 #  Output:  build/<target>/<Exe>, plus a .map file and link.log next to it.
 #
-#  Needs:   clang++ (with the i686-pc-windows-msvc target), lld-link, llvm-dlltool, python3 (standard library only),
+#  Needs:   clang++ (with the i686-pc-windows-msvc target), lld-link, llvm-dlltool, llvm-rc (Injector), python3 (standard library only),
 #           and the i686 MinGW-w64 headers and import libraries (Fedora: mingw32-headers mingw32-crt).
 # =====================================================================================================================
 set -u
@@ -106,6 +106,10 @@ build_target() {
         "$PYTHON" -I "$ROOT/tools/link/extract_res.py" "$orig" "$out/$name.res" > "$out/res.log" 2>&1 \
             || { echo "   resource extraction failed (see build/$name/res.log)"; return 1; }
         res=("$out/$name.res")
+        if [ "$name" = injector ]; then
+            llvm-rc /fo "$out/page.res" "$dir/link/injector.rc" || return 1
+            res+=("$out/page.res")
+        fi
         echo "   resources: $(head -1 "$out/res.log")"
     else
         echo "   resources: none (C1_ORIGINAL_DIR not set)"
