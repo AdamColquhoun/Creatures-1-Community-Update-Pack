@@ -155,8 +155,52 @@ BOOL ParseAppletEntry(char* text, AppletSlot* entry)
     return TRUE;
 }
 
+// MFC40 CreateDispatch probes IOleObject before asking for IDispatch.
+// Releasing the probe makes the bundled kits post WM_CLOSE in OnFinalRelease.
+// Ask their local servers for IDispatch directly. Preserve the original
+// activation path for third-party applets, including in-process servers.
+static BOOL OpenKit(AppletSlot* applet)
+{
+    static const char* const kits[] = {
+        "Hatchery.OLE", "Owner.OLE", "Health.OLE", "Science.OLE", "Sex.OLE",
+        "Overview.OLE", "ObjectInjector.OLE", "Score.OLE", "Funeral.OLE"
+    };
+    for (unsigned i = 0; i < sizeof(kits) / sizeof(kits[0]); ++i) {
+        if (lstrcmpiA(applet->m_name, kits[i]) != 0)
+            continue;
+        static const IID dispatchIID = {0x20400, 0, 0, {0xc0, 0, 0, 0, 0, 0, 0, 0x46}};
+        WCHAR progID[sizeof(applet->m_name)];
+        CLSID clsid;
+        void* dispatch = NULL;
+        HRESULT hr = E_INVALIDARG;
+        if (MultiByteToWideChar(CP_ACP, 0, kits[i], -1, progID, sizeof(progID) / sizeof(progID[0])))
+            hr = CLSIDFromProgID(progID, &clsid);
+        if (SUCCEEDED(hr))
+            hr = CoCreateInstance(clsid, NULL, CLSCTX_LOCAL_SERVER, dispatchIID, &dispatch);
+        if (FAILED(hr)) {
+            char message[256];
+            _snprintf(message, sizeof(message),
+                      "Could not open %s (%s, error 0x%08lX). Check the kit installation.",
+                      applet->m_menuText, applet->m_name, (unsigned long)hr);
+            message[sizeof(message) - 1] = 0;
+            AfxMessageBox(message, MB_ICONEXCLAMATION, 0);
+            return FALSE;
+        }
+        applet->m_dispatch.m_lpDispatch = dispatch;
+        applet->m_dispatch.m_bAutoRelease = TRUE;
+        return TRUE;
+    }
+
+    COleException error;
+    if (applet->m_dispatch.CreateDispatch(applet->m_name, &error))
+        return TRUE;
+    if (!error.ReportError())
+        AfxMessageBox("Can not communicate with application", MB_OK, 0);
+    return FALSE;
+}
+
 // Opens a kit. With program == NULL (the only way the game calls it): connects to
-// the kit named in slot `slot` through OLE (CreateDispatch from its name), then
+// the kit named in slot `slot` through OLE using its registered name, then
 // sends it event 1/3/slot ("you have been opened as slot n"). If that works, counts
 // it as open and redraws the toolbar so its button shows as pressed. Returns TRUE
 // on success.
@@ -171,27 +215,11 @@ int ConnectApplet(const char* program, int unused, int slot)
         return FALSE;
 
     if (program == NULL) {
-        COleException error;
         AppletSlot* applet = &g_mainFrame->m_applets[slot];
-        if (lstrcmpiA(applet->m_name, "ObjectInjector.OLE") == 0) {
-            // MFC40 CreateDispatch probes IOleObject first. Releasing that
-            // probe closes this automation-only kit before the real request.
-            static const IID dispatchIID = {0x20400, 0, 0, {0xc0, 0, 0, 0, 0, 0, 0, 0x46}};
-            CLSID clsid;
-            if (FAILED(CLSIDFromProgID(L"ObjectInjector.OLE", &clsid)) ||
-                FAILED(CoCreateInstance(clsid, NULL, CLSCTX_LOCAL_SERVER, dispatchIID,
-                                        &applet->m_dispatch.m_lpDispatch))) {
-                AfxMessageBox("Could not connect to the Object Injector.", MB_ICONEXCLAMATION, 0);
-                return FALSE;
-            }
-            applet->m_dispatch.m_bAutoRelease = TRUE;
-        } else if (!applet->m_dispatch.CreateDispatch(applet->m_name, &error)) {
-            if (!error.ReportError())
-                AfxMessageBox("Can not communicate with application", MB_OK, 0);
+        if (!OpenKit(applet))
             return FALSE;
-        }
-        AppletArg event;
-        AppletArg argument;
+        AppletArg event = {};
+        AppletArg argument = {};
         event.m_value = GetAppletEvent(1, 3, slot, 0);
         argument.m_value = 0;
         event.m_type = VT_I4;

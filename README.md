@@ -7,6 +7,10 @@ A standalone bug-fix, stability, and official content **Update Pack for *Creatur
 
 ## Changelog
 
+### Health Kit and kit startup
+- **Health Kit** opens with the selected creature and can be closed and reopened from the game.
+- **Setup** now quotes the paths to the game and its kits when registering them with Windows. To repair an existing installation, rerun setup with **Rebuilt & Fixed Executables** selected.
+
 ### Local startup and Object Injector display
 - **Launcher.exe** starts the installed game without a CD or the original intro sequence. Keep the game data installed locally. The installer backs up the original launcher in `Backup\original_exes`.
 - **Object Injector** shows separate Cover and Objects tabs with distinct icons. The Life Kit layout uses the original object list and preview. Select an object to add it or run its matching remover. Browse opens another object file and lists its folder.

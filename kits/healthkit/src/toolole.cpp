@@ -141,10 +141,13 @@ CToolOLE::~CToolOLE()
 // 0x00408b70
 void CToolOLE::OnFinalRelease()
 {
-    CWnd* wnd = AfxGetApp()->m_pMainWnd;
-    if (wnd != NULL)
-    {
-        ::PostMessage(wnd->m_hWnd, WM_CLOSE, 0, 0);
+    CHealthKitApp* app = (CHealthKitApp*)AfxGetApp();
+    // A user close sends APP: QUIT, which releases this object during the
+    // call. Only post WM_CLOSE when the game initiated the shutdown.
+    if (app && app->m_sheet && !app->m_sheet->m_closing) {
+        app->m_sheet->m_closing = TRUE;
+        if (app->m_sheet->m_hWnd)
+            ::PostMessage(app->m_sheet->m_hWnd, WM_CLOSE, 0, 0);
     }
     CCmdTarget::OnFinalRelease();
 }

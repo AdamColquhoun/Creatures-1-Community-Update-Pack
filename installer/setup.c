@@ -432,6 +432,7 @@ static void reg_write_default(HKEY hRoot, const char* subkey, const char* val) {
 
 static void register_ole_servers(const char* mainDir) {
     char exeFull[MAX_PATH];
+    char command[MAX_PATH + 2];
     char keyBuf[256];
     int r, i;
 
@@ -454,7 +455,10 @@ static void register_ole_servers(const char* mainDir) {
             reg_write_default(hRoot, keyBuf, kOleEntries[i].progid);
 
             wsprintfA(keyBuf, "%sCLSID\\%s\\LocalServer32", prefix, kOleEntries[i].clsid);
-            reg_write_default(hRoot, keyBuf, exeFull);
+            /* LocalServer32 is a command line. Quote both directory and filename
+               so COM can start e.g. "Health Kit.exe" with -Embedding. */
+            wsprintfA(command, "\"%s\"", exeFull);
+            reg_write_default(hRoot, keyBuf, command);
         }
     }
 }

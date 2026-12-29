@@ -314,20 +314,25 @@ void CPropSheet::OnDestroy()
 
 // WM_CLOSE: tells the pages to stop, then, if the game link is up, sends the CAOS macro
 // "inst,app: quit <slot>,endm". INST makes the script run in one go; APP: QUIT <n> makes the game
-// release its OLE link to the kit in slot n (the slot number the game told us in event 1 / 3), which
-// in turn closes this program (CToolOLE::OnFinalRelease). Without a link it just quits.
+// release its OLE link to slot n (supplied in event 1 / 3). If the game already
+// released the link, the kit can close without sending another quit request.
 // 0x00407480
 void CPropSheet::OnClose()
 {
-    OnShutdown();
+    BOOL gameClosed = m_closing;
     m_closing = TRUE;
-    if (m_sfc.m_lpDispatch != NULL) {
+    OnShutdown();
+    if (!gameClosed && m_sfc.m_lpDispatch != NULL) {
         char macro[96];
         if (_snprintf(macro, sizeof(macro), "inst,app: quit %u,endm", (UINT)m_quitCode) > 0) {
             macro[sizeof(macro) - 1] = '\0';
+            // APP: QUIT can destroy CToolOLE during ExecuteMacro. Keep MFC
+            // from tearing down the game connection until the call returns.
+            AfxOleLockApp();
             SendMacro(macro);
+            AfxOleUnlockApp();
         }
-    } else {
+    } else if (!gameClosed) {
         this->WinHelp(0, HELP_QUIT);
         ::PostMessage(m_hWnd, WM_COMMAND, ID_APP_EXIT, 0);
     }
