@@ -16,7 +16,7 @@ xcopy "object_packs\*.*" "%1\" /S /E /I /Y
 xcopy "christmas_packs\*.*" "%1\" /S /E /I /Y
 xcopy "official_breeds\*.*" "%1\" /S /E /I /Y
 
-echo Done! Copy the 10 rebuilt .exe files from build\bin\ into %1
+echo Done! Copy the 11 rebuilt .exe files from build\bin\ into %1
 echo to finish installing the full Creatures 1 Community Update Pack.
 goto end
 

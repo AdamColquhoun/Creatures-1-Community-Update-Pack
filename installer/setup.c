@@ -53,7 +53,7 @@ int memcmp(const void* a, const void* b, size_t n) {
 #define IDI_SETUP_ICON    1
 
 static const char* kCompLabels[C1COMP_COUNT] = {
-    "Rebuilt & Fixed Executables (Creatures.exe + 9 Applet Kits, Dev Mode)",
+    "Rebuilt & Fixed Executables (Launcher + Creatures + 9 Applet Kits)",
     "Official Updates (Repaired Eden.sfc, allchemicals.str, Submarine SWS, UI)",
     "Life Kit #1 Deluxe (Forest & Ron Norns, Foxy & Vixy, Objects & Help)",
     "Official Object Packs 1 & 2 (11 Repaired COBs, RCBs, Sprites & Sounds)",

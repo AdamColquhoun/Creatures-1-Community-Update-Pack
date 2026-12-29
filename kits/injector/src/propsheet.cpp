@@ -244,7 +244,7 @@ void CPropSheet::Init(CFont* font)
 // 0x00409160
 BOOL CPropSheet::CreateSheet(LPCSTR text)
 {
-    if (!m_coverPage.Setup(this, NULL, text, m_font)) {
+    if (!m_coverPage.Setup(this, "Cover", text, m_font)) {
         return FALSE;
     }
     AddPage(&m_coverPage);

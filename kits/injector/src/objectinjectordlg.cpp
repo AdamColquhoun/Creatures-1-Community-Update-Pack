@@ -1,15 +1,6 @@
-// ---- Overview (plain English) ----
-// The Object Injector's working page. The user clicks "Select" and picks an object file (.cob, as sold
-// by the makers as add-on packs: a beetle, a cave fly, a Christmas tree...). Each file holds one or more
-// CShopItems: a picture, a name, how many may still be injected, an optional "use by" date, and two
-// lists of CAOS scripts. The first item's picture and name are shown. Clicking "Inject" sends the
-// object scripts (they install the object's event scripts with SCRP) and then one install script (it
-// creates the object in the world with NEW: SIMP, places it, and so on) to the game through the sheet's
-// SendMacro; the "left" counter goes down by one. When another file is selected, or the kit closes, the
-// items are written back to the .cob file, so the remaining count is remembered: an object pack can
-// only be injected a limited number of times.
-// The page is decorated with eight .bmp pictures from the game folder (Planet, select, Chosen, Alima
-// (the canvas the object is drawn on), AddText, One, Two, Three).
+// The original injector uses a bitmap page and a Select button. The Life
+// Kit version of the same dialog uses a folder, a sorted list, and paired
+// Add and Remove actions. Both layouts share the COB loader and preview.
 // Injector.exe (Creatures 1 applet "Object Injector") object injector page CObjectInjectorDlg (reconstruction; ticks 13 / 14 scaffold, NOT_IMPLEMENTED placeholders; the reference bodies are in refs/; bodies written
 // from Injector's bytes (ticks 13 / 14 = queue 14 / 15; app-specific, the counterpart of Score Kit's CScorePage; LoadPalette is Score Kit's
 // CScorePage::LoadPalette body, unchanged: byte-identical modulo addresses); the scaffold is src/objectinjectordlg.cpp). Class declaration:
@@ -95,6 +86,10 @@ static const AFX_MSGMAP_ENTRY CObjectInjectorDlg_messageEntries[] = {
     {WM_QUERYDRAGICON, 0, 0, 0, AfxSig_bv, (AFX_PMSG)(HCURSOR (CCmdTarget::*)())&CObjectInjectorDlg::OnQueryDragIcon},
     {WM_COMMAND, CN_COMMAND, 0x3e9, 0x3e9, AfxSig_vv, (AFX_PMSG)(void (CCmdTarget::*)())&CObjectInjectorDlg::OnInject},
     {WM_COMMAND, CN_COMMAND, 0x3e8, 0x3e8, AfxSig_vv, (AFX_PMSG)(void (CCmdTarget::*)())&CObjectInjectorDlg::OnSelect},
+    {WM_COMMAND, CN_COMMAND, 0x478, 0x478, AfxSig_vv, (AFX_PMSG)&CObjectInjectorDlg::OnSelect},
+    {WM_COMMAND, CN_COMMAND, 0x47b, 0x47b, AfxSig_vv, (AFX_PMSG)&CObjectInjectorDlg::OnRemove},
+    {WM_COMMAND, CN_COMMAND, 0x3ea, 0x3ea, AfxSig_vv, (AFX_PMSG)&CObjectInjectorDlg::OnCloseKit},
+    {WM_COMMAND, LBN_SELCHANGE, 0x464, 0x464, AfxSig_vv, (AFX_PMSG)&CObjectInjectorDlg::OnObjectChanged},
     {0, 0, 0, 0, AfxSig_end, (AFX_PMSG)0}};
 const AFX_MSGMAP CObjectInjectorDlg::messageMap = {&CObjectInjectorDlg_GetBaseMessageMap, CObjectInjectorDlg_messageEntries};
 
@@ -119,15 +114,15 @@ const AFX_MSGMAP* CObjectInjectorDlg::GetMessageMap() const
     return &CObjectInjectorDlg::messageMap;
 }
 
-// Only the classic injector has the owner-drawn buttons and matching frames.
-static BOOL HasClassicPage()
+// The original CD and Life Kit use different layouts for dialog 102.
+// Detect the folder/list version by its list box, before binding controls.
+static BOOL HasObjectList(HWND page)
 {
-    HMODULE exe = GetModuleHandleA(NULL);
-    return FindResourceA(exe, "SELECTU", RT_BITMAP) && FindResourceA(exe, "ADDU", RT_BITMAP);
+    return ::GetDlgItem(page, 0x464) != NULL;
 }
 
 // 0x00401460
-CObjectInjectorDlg::CObjectInjectorDlg() : CPropertyPage(HasClassicPage() ? IDD : 3102)
+CObjectInjectorDlg::CObjectInjectorDlg() : CPropertyPage(IDD)
 {
     m_name = "";
     m_quantity = 0;
@@ -146,10 +141,12 @@ CObjectInjectorDlg::CObjectInjectorDlg() : CPropertyPage(HasClassicPage() ? IDD 
     SetRect(&m_itemRect, 0, 0, 0, 0);
 }
 
-// Destructor: nothing by hand (the members clean up; the items were freed in OnDestroy).
+// ImageList_GetIcon returns an owned icon. The fallback resource icon is shared.
 // 0x00401bf0
 CObjectInjectorDlg::~CObjectInjectorDlg()
 {
+    if (m_hIcon)
+        DestroyIcon(m_hIcon);
 }
 
 // MFC data exchange: ties the dialog's controls to the member variables, and copies the object's name
@@ -158,17 +155,19 @@ CObjectInjectorDlg::~CObjectInjectorDlg()
 void CObjectInjectorDlg::DoDataExchange(CDataExchange* pDX)
 {
     DDX_Control(pDX, 0x45e, m_quantityCtrl);
+    DDX_Control(pDX, 0x3ef, m_canvasFrame);
+    DDX_Text(pDX, 0x45e, m_quantity);
+    if (HasObjectList(m_hWnd))
+        return;
     DDX_Control(pDX, 0x45c, m_twoFrame);
     DDX_Control(pDX, 0x45b, m_oneFrame);
     DDX_Control(pDX, 0x45d, m_threeFrame);
     DDX_Control(pDX, 0x45a, m_chosenFrame);
-    DDX_Control(pDX, 0x3ef, m_canvasFrame);
     DDX_Control(pDX, 0x3ec, m_selectFrame);
     DDX_Control(pDX, 0x3f0, m_nameCtrl);
     DDX_Text(pDX, 0x3f0, m_name);
     DDX_Control(pDX, 0x3ed, m_addTextFrame);
     DDX_Control(pDX, 0x459, m_planetFrame);
-    DDX_Text(pDX, 0x45e, m_quantity);
 }
 
 // WM_CREATE: refuses to be created without a sheet, asks the game for a mode-1 script runner (not used
@@ -212,6 +211,31 @@ BOOL CObjectInjectorDlg::OnInitDialog()
     m_busy = FALSE;
     // R-INJ-22: avoid creating a redundant, unused mode-1 macro holder (SendMacro creates its own).
     m_macro = 0;
+    if (HasObjectList(m_hWnd)) {
+        // Leave room for the localized quantity label between the list and count.
+        HWND label = ::GetDlgItem(m_hWnd, 0x469);
+        RECT rect, list;
+        ::GetWindowRect(label, &rect);
+        ::GetWindowRect(::GetDlgItem(m_hWnd, 0x464), &list);
+        ::MapWindowPoints(NULL, m_hWnd, (POINT*)&rect, 2);
+        ::MapWindowPoints(NULL, m_hWnd, (POINT*)&list, 2);
+        rect.left = list.right + 3;
+        ::MoveWindow(label, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, TRUE);
+
+        m_canvasFrame.GetClientRect(&rect);
+        m_canvas.Create(&m_canvasFrame, rect, "Alima.bmp", 0x3ef, CDIBStatic::FitFrame, NULL);
+        LoadBackground();
+        char dir[MAX_PATH];
+        DWORD len = GetCurrentDirectoryA(MAX_PATH, dir);
+        if (len && len < MAX_PATH) {
+            CString objects(dir);
+            objects += "\\Objects";
+            DWORD attr = GetFileAttributesA(objects);
+            ListObjects(attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)
+                        ? (LPCSTR)objects : dir, NULL);
+        }
+        return TRUE;
+    }
     CreatePictures();
     LoadBackground();
     // height 12 pixels, weight index 4 = FW_BOLD, no italic / underline, default face for the Swiss family
@@ -231,10 +255,8 @@ BOOL CObjectInjectorDlg::OnInitDialog()
 
     // CBitmapButton::AutoLoad: the button's pictures are bitmap resources named after its caption
     // ("ADDU" / "ADDD" / "ADDF" = up / down / focused, "SELECTU" ...).
-    if (HasClassicPage()) {
-        m_injectButton.AutoLoad(0x3e9, this);
-        m_selectButton.AutoLoad(1000, this);
-    }
+    m_injectButton.AutoLoad(0x3e9, this);
+    m_selectButton.AutoLoad(1000, this);
     return TRUE;
 }
 
@@ -306,10 +328,24 @@ BOOL CObjectInjectorDlg::LoadPalette(RGBQUAD* pColors)
     return ok;
 }
 
-// Called by the sheet before the page is added: remembers the sheet, sets the tab title and icon
-// (resource 0xbe) and the font. The Injector passes a NULL title, so the tab has an empty caption;
-// text is not used.
-// 0x004024e0
+// Some distributions use identical icons for both tabs. Use the actual
+// Object Injector button from the installed game's 16-pixel toolbar.
+static HICON ObjectIcon()
+{
+    HMODULE game = LoadLibraryExA("Creatures.exe", NULL, LOAD_LIBRARY_AS_DATAFILE);
+    if (!game)
+        return NULL;
+    HIMAGELIST icons = ImageList_LoadImageA(game, MAKEINTRESOURCEA(128), 16, 1,
+                                           CLR_DEFAULT, IMAGE_BITMAP, 0);
+    HICON icon = NULL;
+    if (icons) {
+        icon = ImageList_GetIcon(icons, 6 + 7, ILD_TRANSPARENT);
+        ImageList_Destroy(icons);
+    }
+    FreeLibrary(game);
+    return icon;
+}
+
 BOOL CObjectInjectorDlg::Setup(CPropSheet* sheet, LPCSTR title, LPCSTR text, CFont* font)
 {
     m_pSheet = sheet;
@@ -317,7 +353,8 @@ BOOL CObjectInjectorDlg::Setup(CPropSheet* sheet, LPCSTR title, LPCSTR text, CFo
     m_psp.pszTitle = m_title;
     m_psp.dwFlags |= PSP_USETITLE;
     m_psp.dwFlags |= PSP_USEHICON;
-    m_psp.hIcon = AfxGetApp()->LoadIcon(0xbe);
+    m_hIcon = ObjectIcon();
+    m_psp.hIcon = m_hIcon ? m_hIcon : AfxGetApp()->LoadIcon(0xbe);
     m_pFont = font;
     return TRUE;
 }
@@ -335,7 +372,7 @@ void CObjectInjectorDlg::Inject()
     m_busy = TRUE;
 
     if (m_items.GetSize() == 0) {
-        AfxMessageBox("First click Select button to choose an object.", MB_OK, 0);
+        AfxMessageBox("Select an object first.", MB_OK, 0);
         m_busy = FALSE;
         return;
     }
@@ -482,6 +519,8 @@ BOOL CObjectInjectorDlg::CreatePictures()
 void CObjectInjectorDlg::OnPaint()
 {
     Default();
+    if (HasObjectList(m_hWnd))
+        return;
     m_canvasFrame.Invalidate(FALSE);
     m_selectFrame.Invalidate(FALSE);
     m_nameCtrl.Invalidate(FALSE);
@@ -512,16 +551,14 @@ void CObjectInjectorDlg::OnPaletteChanged(CWnd* pFocusWnd)
 // 0x00402e60
 BOOL CObjectInjectorDlg::OnQueryNewPalette()
 {
-    return m_planet.OnQueryNewPalette();
+    return HasObjectList(m_hWnd) ? m_canvas.OnQueryNewPalette() : m_planet.OnQueryNewPalette();
 }
 
 // WM_QUERYDRAGICON: the icon to show while dragging a minimised window.
 // 0x00402e70
 HCURSOR CObjectInjectorDlg::OnQueryDragIcon()
 {
-    // REVIEW-QUIRK R-INJ-21: m_hIcon is never set (heap garbage). Harmless: Windows only sends this message
-    // to top-level windows, never to a page inside the sheet.
-    return (HCURSOR)m_hIcon;
+    return (HCURSOR)m_psp.hIcon;
 }
 
 // Removes the spaces that come right before the extension's dot (or, without a dot, trailing spaces)
@@ -569,9 +606,8 @@ CString CObjectInjectorDlg::TrimFileName(CString fileName)
 // 0x00402f80
 BOOL CObjectInjectorDlg::BrowseFile(BOOL bOpen, LPSTR fileName, LPCSTR filter, LPCSTR defExt, LPCSTR title)
 {
-    // 0x2000c = OFN_HIDEREADONLY | OFN_NOCHANGEDIR | OFN_NONETWORKBUTTON; note there is no
-    // OFN_FILEMUSTEXIST, so a typed name of a file that does not exist is accepted.
-    CFileDialog dialog(bOpen, defExt, fileName, 0x2000c, filter, NULL);
+    CFileDialog dialog(bOpen, defExt, fileName, OFN_HIDEREADONLY | OFN_NOCHANGEDIR |
+                       OFN_NONETWORKBUTTON | OFN_FILEMUSTEXIST, filter, NULL);
     dialog.m_ofn.lpstrTitle = title;
 
     char initialDir[MAX_PATH];
@@ -606,6 +642,8 @@ BOOL CObjectInjectorDlg::BrowseFile(BOOL bOpen, LPSTR fileName, LPCSTR filter, L
             }
         }
     }
+    if (HasObjectList(m_hWnd))
+        GetDlgItemTextA(m_hWnd, 0x479, initialDir, MAX_PATH);
     if (initialDir[0] != '\0')
     {
         dialog.m_ofn.lpstrInitialDir = initialDir;
@@ -618,11 +656,18 @@ BOOL CObjectInjectorDlg::BrowseFile(BOOL bOpen, LPSTR fileName, LPCSTR filter, L
     if (path.GetLength() >= 256)
     {
         AfxMessageBox(0x6d, MB_OK, (UINT)-1);
-        m_fileName.Empty();
-        m_saved = TRUE;
         return FALSE;
     }
 
+    if (HasObjectList(m_hWnd)) {
+        lstrcpynA(fileName, path, 256);
+        char* name = strrchr(fileName, '\\');
+        if (!name)
+            return FALSE;
+        *name++ = 0;
+        ListObjects(fileName, name);
+        return TRUE;
+    }
     path = TrimFileName(path);
     lstrcpynA(fileName, (LPCSTR)path, 256);
     // R-INJ-13: only remember m_fileName when LoadItems succeeds; otherwise clear it and reset
@@ -702,7 +747,7 @@ BOOL CObjectInjectorDlg::ShowItem()
     text += buffer;
     text += suffix;
 
-    if (m_pItem->m_quantity == 0)
+    if (m_pItem->m_quantity == 0 && !HasObjectList(m_hWnd))
     {
         AfxMessageBox(text, MB_OK, 0);
         return FALSE;
@@ -712,6 +757,8 @@ BOOL CObjectInjectorDlg::ShowItem()
     m_name = m_pItem->m_name;
     m_quantity = m_pItem->m_quantity;
     UpdateData(FALSE);
+    if (HasObjectList(m_hWnd))
+        return TRUE;
 
     m_canvasFrame.Invalidate(FALSE);
     m_quantityCtrl.Invalidate(FALSE);
@@ -924,32 +971,140 @@ BOOL CObjectInjectorDlg::AddItem(CShopItem* item)
 void CObjectInjectorDlg::OnInject()
 {
     if (m_busy == 0) {
+        HWND list = ::GetDlgItem(m_hWnd, 0x464);
+        if (list)
+            ::EnableWindow(list, FALSE);
         Inject();
+        if (list) {
+            ::EnableWindow(list, TRUE);
+            UpdateButtons();
+        }
         return;
     }
     AfxMessageBox("Still processing the last object added", MB_OK, 0);
     return;
 }
 
-// "Select" button: writes the current file back, clears the canvas and the name, then lets the user
-// pick another object file and loads it.
-// 0x00403ab0
+// Life Kit folder browser. Keep actual filenames in the list and load only
+// the selected file. Pair a COB with its RCB without parsing any other files.
+static BOOL IsRemover(LPCSTR name)
+{
+    const char* ext = strrchr(name, '.');
+    return ext && !lstrcmpiA(ext, ".rcb");
+}
+
+static CString Companion(LPCSTR path, LPCSTR ext)
+{
+    char name[MAX_PATH];
+    lstrcpynA(name, path, MAX_PATH);
+    char* dot = strrchr(name, '.');
+    if (!dot || strlen(dot) != 4)
+        return CString("");
+    lstrcpyA(dot, ext);
+    return CString(name);
+}
+
+void CObjectInjectorDlg::ListObjects(LPCSTR directory, LPCSTR selected)
+{
+    CString folder(directory);
+    if (folder.GetLength() && directory[folder.GetLength()-1] != '\\')
+        folder += '\\';
+    SetDlgItemTextA(m_hWnd, 0x479, folder);
+    HWND list = ::GetDlgItem(m_hWnd, 0x464);
+    ::SendMessage(list, LB_RESETCONTENT, 0, 0);
+    CString pattern(folder);
+    pattern += "*";
+    WIN32_FIND_DATAA data;
+    HANDLE find = FindFirstFileA(pattern, &data);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            LPCSTR name = data.cFileName;
+            const char* ext = strrchr(name, '.');
+            if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !ext ||
+                (lstrcmpiA(ext, ".cob") && !IsRemover(name)) ||
+                folder.GetLength() + strlen(name) >= MAX_PATH)
+                continue;
+            if (IsRemover(name) && (!selected || lstrcmpiA(selected, name))) {
+                CString cob(folder);
+                cob += Companion(name, ".cob");
+                if (GetFileAttributesA(cob) != INVALID_FILE_ATTRIBUTES)
+                    continue;
+            }
+            ::SendMessageA(list, LB_ADDSTRING, 0, (LPARAM)name);
+        } while (FindNextFileA(find, &data));
+        FindClose(find);
+    }
+    int index = selected ? ::SendMessageA(list, LB_FINDSTRINGEXACT, -1, (LPARAM)selected) : 0;
+    ::SendMessage(list, LB_SETCURSEL, index, 0);
+    OnObjectChanged();
+}
+
+void CObjectInjectorDlg::UpdateButtons()
+{
+    BOOL add = m_pItem && !IsRemover(m_fileName) && m_quantity > 0;
+    BOOL remove = m_pItem && (IsRemover(m_fileName) ? m_quantity > 0 :
+        GetFileAttributesA(Companion(m_fileName, ".rcb")) != INVALID_FILE_ATTRIBUTES);
+    ::EnableWindow(::GetDlgItem(m_hWnd, 0x3e9), add);
+    ::EnableWindow(::GetDlgItem(m_hWnd, 0x47b), remove);
+}
+
+void CObjectInjectorDlg::ClearPreview()
+{
+    FreeItems();
+    m_fileName.Empty();
+    m_name.Empty();
+    if (!HasObjectList(m_hWnd))
+        UpdateData(FALSE);
+    POINT pos = {0, 0};
+    m_background.Draw(m_canvas.m_pDIB, FALSE, &pos, NULL);
+    m_canvas.Draw(NULL, 0, 0);
+}
+
+void CObjectInjectorDlg::OnObjectChanged()
+{
+    if (m_busy)
+        return;
+    ClearPreview();
+    HWND list = ::GetDlgItem(m_hWnd, 0x464);
+    int index = ::SendMessage(list, LB_GETCURSEL, 0, 0);
+    if (index != LB_ERR) {
+        char dir[MAX_PATH] = "", name[MAX_PATH] = "";
+        GetDlgItemTextA(m_hWnd, 0x479, dir, MAX_PATH);
+        ::SendMessageA(list, LB_GETTEXT, index, (LPARAM)name);
+        CString path(dir);
+        path += name;
+        LoadItems(path);
+    }
+    UpdateButtons();
+}
+
+void CObjectInjectorDlg::OnRemove()
+{
+    if (m_busy || !m_pItem || AfxMessageBox(0x79, MB_YESNO | MB_ICONQUESTION, 0) != IDYES)
+        return;
+    if (IsRemover(m_fileName)) {
+        OnInject();
+        return;
+    }
+    CString remover = Companion(m_fileName, ".rcb");
+    ClearPreview();
+    if (LoadItems(remover))
+        OnInject();
+    OnObjectChanged();
+}
+
+void CObjectInjectorDlg::OnCloseKit()
+{
+    if (!m_busy)
+        ::PostMessage(m_pSheet->m_hWnd, WM_CLOSE, 0, 0);
+}
+
 void CObjectInjectorDlg::OnSelect()
 {
-    // R-INJ-13: only save when there are actually unsaved loaded items and a valid filename.
-    if (!m_saved && m_items.GetSize() > 0 && !m_fileName.IsEmpty())
-        SaveItems();
-
-    POINT pos = { 0, 0 };
-    RECT rect;
-    m_canvasFrame.GetClientRect(&rect);
-    // paints the empty canvas (Alima.bmp) over the old item, opaque
-    m_background.Draw(m_canvas.m_pDIB, FALSE, &pos, &rect);
-    m_canvas.Draw(NULL, 0, 0);
-
-    m_name.Empty();
-    UpdateData(FALSE);
-    FreeItems();
+    if (m_busy)
+        return;
+    if (!HasObjectList(m_hWnd))
+        ClearPreview();
 
     // the dialog starts with an empty file name; BrowseFile receives the chosen path back in it
     char fileName[280] = "";

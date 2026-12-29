@@ -7,9 +7,13 @@ A standalone bug-fix, stability, and official content **Update Pack for *Creatur
 
 ## Changelog
 
+### Local startup and Object Injector display
+- **Launcher.exe** starts the installed game without a CD or the original intro sequence. Keep the game data installed locally. The installer backs up the original launcher in `Backup\original_exes`.
+- **Object Injector** shows separate Cover and Objects tabs with distinct icons. The Life Kit layout uses the original object list and preview. Select an object to add it or run its matching remover. Browse opens another object file and lists its folder.
+
 ### New worlds and Object Injector
 - **File → New** loads the objects and scripts from `Eden.sfc`. Saving writes to `World.sfc`. Back up your current world before starting over. The explicit `doctor` authoring mode still creates a blank map.
-- **Object Injector** opens without a selected creature. Builds using the later folder-based kit resources now include a compatible Select/Add page. Previewing a file leaves it unchanged.
+- **Object Injector** opens without a selected creature. Previewing a file leaves it unchanged.
 - **CAOS** accepts extra spaces in numeric arguments such as the event number in Coconuts. Removers running in instant mode can finish multiple `scrx` commands before the injector closes the macro.
 
 ### Compatibility & Installer

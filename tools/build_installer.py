@@ -3,7 +3,7 @@
    dist/Creatures1_Community_Update_Pack_Setup.exe
 
 Compiles the zero-CRT Win32 stub (installer/setup.c), verifies strict Windows 95 RTM
-imports and Subsystem 4.0 via llvm-objdump, and appends all 10 rebuilt executables,
+imports and Subsystem 4.0 via llvm-objdump, and appends all 11 rebuilt executables,
 all audited add-ons/updates/worlds/breeds/COBs, and UpdatePack_Changelog.txt compressed
 with raw RFC 1951 DEFLATE + IEEE CRC32.
 """
@@ -219,8 +219,8 @@ def collect_payload_files(repo_root: str, exe_dir: str):
     entries = []
 
     exes = sorted(glob.glob(os.path.join(exe_dir, "*.exe")))
-    if len(exes) != 10:
-        raise RuntimeError(f"Expected 10 built .exe files in {exe_dir}, found {len(exes)}: {[os.path.basename(e) for e in exes]}")
+    if len(exes) != 11 or not any(os.path.basename(e) == "Launcher.exe" for e in exes):
+        raise RuntimeError(f"Expected 11 built .exe files in {exe_dir}, found {len(exes)}: {[os.path.basename(e) for e in exes]}")
     for path in exes:
         rel = os.path.basename(path)
         entries.append((C1COMP_EXES, C1FLAG_BACKUP_EXE, rel, open(path, "rb").read()))
@@ -316,7 +316,7 @@ def main() -> int:
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     parser = argparse.ArgumentParser(description="Build the Win95/98/NT4/2000 Creatures 1 Update Pack Setup EXE.")
     parser.add_argument("--exe-dir", default=os.path.join(repo_root, "build", "bin"),
-                        help="Directory containing the 10 rebuilt .exe files")
+                        help="Directory containing the 11 rebuilt .exe files")
     parser.add_argument("--out", default=os.path.join(repo_root, "dist", "Creatures1_Community_Update_Pack_Setup.exe"),
                         help="Output setup executable path")
     args = parser.parse_args()

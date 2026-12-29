@@ -78,6 +78,12 @@ public:
     void OnPaletteChanged(CWnd* pFocusWnd);            // 0x00402e50 WM_PALETTECHANGED
     BOOL OnQueryNewPalette();                          // 0x00402e60 WM_QUERYNEWPALETTE
     HCURSOR OnQueryDragIcon();                         // 0x00402e70 WM_QUERYDRAGICON (m_hIcon)
+    void ListObjects(LPCSTR directory, LPCSTR selected);
+    void OnObjectChanged();
+    void OnRemove();
+    void OnCloseKit();
+    void UpdateButtons();
+    void ClearPreview();
     void OnInject();                                   // 0x00403a90 ON_COMMAND(0x3e9) the "Inject" button
     void OnSelect();                                   // 0x00403ab0 ON_COMMAND(0x3e8) the "Select" button
 
@@ -97,8 +103,7 @@ public:
     CStatic m_planetFrame;         // +0x2d0 control 0x459 (m_planet)
     // how many of the shown object can still be injected
     int m_quantity;                // +0x310 the number of objects left (DDX_Text 0x45e)
-    // never set (see R-INJ-21 in the .cpp)
-    HICON m_hIcon;                 // +0x314 OnQueryDragIcon's result; never set in this file
+    HICON m_hIcon;                 // +0x314 owned icon from the game toolbar
     CString m_title;               // +0x318 the tab title (m_psp.pszTitle)
     CFont* m_pFont;                // +0x31c the sheet's font (Setup; WM_SETFONT in OnCreate, OnSetFont)
     // the object shown and injected (always the file's first item)
@@ -132,8 +137,7 @@ public:
     // the empty canvas picture, used to wipe the old object away
     CSprite m_background;          // +0x7a4 Alima.bmp: the canvas background (OnSelect clears the canvas with it)
     CWeightFont m_font;            // +0x7bc 12-pixel Swiss (OnInitDialog), the controls' font
-    // FALSE once a file was loaded; never set back to TRUE (R-INJ-13)
-    BOOL m_saved;                  // +0x7d8 TRUE: nothing to write back (OnInitDialog; LoadItems clears it, OnSelect then saves)
+    BOOL m_saved;                  // +0x7d8 FALSE only after a successful injection
     // TRUE while Inject runs
     BOOL m_busy;                   // +0x7dc an injection is running (OnInject refuses another)
 };

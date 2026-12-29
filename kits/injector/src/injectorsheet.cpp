@@ -159,7 +159,7 @@ void CInjectorSheet::AddInjectorPage()
     // R-INJ-10: notify user if page setup fails after connecting.
     if (OpenLink())
     {
-        if (m_injectorPage.Setup(this, NULL, "Black.bmp", m_font))
+        if (m_injectorPage.Setup(this, "Objects", "Black.bmp", m_font))
         {
             AddPage(&m_injectorPage);
             ShowTitle();

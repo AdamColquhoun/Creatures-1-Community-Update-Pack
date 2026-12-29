@@ -1131,7 +1131,7 @@ void Skeleton::DeleteSpriteFile()
 // Finds the best available file for one body part: tries this sex first, then the other; for each, the wanted
 // breed down to breed 0, and for each breed the wanted age down to age 0. The file name is a 4-character moniker
 // made of: part letter ('A' + part), genus + 4 * sex digit, age digit, breed digit (e.g. "A002"). Both the local
-// and the CD location are tried. Returns 0 if nothing was found.
+// and the installation folders are tried. Returns 0 if nothing was found.
 // 0x0042dca0
 DWORD Skeleton::FindPartFile(int part, int genus, int sex, int age, int breed, const char* ext, int dir)
 {
@@ -1149,10 +1149,10 @@ DWORD Skeleton::FindPartFile(int part, int genus, int sex, int age, int breed, c
                     DWORD moniker = (DWORD)((a + 0x30) * 0x10000) |
                                     (((DWORD)((b + 0x30) * 0x10000) | (DWORD)(slot + 0x30)) << 8) |
                                     (DWORD)(part + 0x41);
-                    if (LocateFile(MakeFilePath(moniker, ext, dir, TRUE), TRUE) != NULL) {
+                    if (LocateFile(MakeFilePath(moniker, ext, dir, TRUE))) {
                         return moniker;
                     }
-                    if (LocateFile(MakeFilePath(moniker, ext, dir, FALSE), TRUE) != NULL) {
+                    if (LocateFile(MakeFilePath(moniker, ext, dir, FALSE))) {
                         return moniker;
                     }
                     a--;

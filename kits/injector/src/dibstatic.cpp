@@ -377,8 +377,28 @@ void CDIBStatic::Draw(RECT* pRect, int x, int y)
     HDC hMemDC = ::CreateCompatibleDC(dc.m_hDC);
     if (hMemDC != NULL) {
         HGDIOBJ hOld = ::SelectObject(hMemDC, m_hBitmap);
-        ::BitBlt(dc.m_hDC, m_x + rc.left, m_y + rc.top, rc.right - rc.left, rc.bottom - rc.top,
-                 hMemDC, x + rc.left, y + rc.top, SRCCOPY);
+        if (m_style & FitFrame) {
+            // The native frames use dialog units, but the bitmaps use pixels.
+            // Redraw the complete preview so that a partial update uses the
+            // same scale and origin as a later WM_PAINT, even at high DPI.
+            RECT client;
+            ::GetClientRect(m_hWnd, &client);
+            int width = rcDIB.right, height = rcDIB.bottom;
+            if (client.right > 0 && client.bottom > 0) {
+                // Centre-crop the background instead of flattening the sprite.
+                if (width * client.bottom > height * client.right)
+                    width = MulDiv(height, client.right, client.bottom);
+                else
+                    height = MulDiv(width, client.bottom, client.right);
+                ::SetStretchBltMode(dc.m_hDC, COLORONCOLOR);
+                ::StretchBlt(dc.m_hDC, 0, 0, client.right, client.bottom, hMemDC,
+                             (rcDIB.right - width) / 2, (rcDIB.bottom - height) / 2,
+                             width, height, SRCCOPY);
+            }
+        } else {
+            ::BitBlt(dc.m_hDC, m_x + rc.left, m_y + rc.top, rc.right - rc.left, rc.bottom - rc.top,
+                     hMemDC, x + rc.left, y + rc.top, SRCCOPY);
+        }
         ::SelectObject(hMemDC, hOld);
         ::DeleteDC(hMemDC);
     }

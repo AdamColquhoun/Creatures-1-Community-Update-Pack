@@ -10,7 +10,7 @@ name "AMINTERNETPROTOCOL" and bitmap "AMTOOLBAR". Every other entry is copied as
 (menus, dialogs and string tables exist in 7 languages; Windows picks one by the thread's language, the same for
 both programs). The resources are Creature Labs' data: they are read from the user's copy, never committed.
 
-Usage: extract_res.py <original .exe> <out .res>
+Usage: extract_res.py <original .exe> <out .res> [--icons-only]
 """
 import struct
 import sys
@@ -76,6 +76,8 @@ def main():
     out = [pad4(struct.pack("<II", 0, 32) + res_id(0) + res_id(0)) + struct.pack("<IHHII", 0, 0, 0, 0, 0)]
     count = skipped = 0
     for rtype, rname, lang, blob in read_pe_resources(data):
+        if "--icons-only" in sys.argv[3:] and rtype not in (3, 14):
+            continue
         if (rtype, rname) in SKIP:
             skipped += 1
             continue

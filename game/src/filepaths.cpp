@@ -4,8 +4,7 @@
 // files in the Genetics folder. A file can live in two places: the main ("machine")
 // folder from the registry, or the player's own ("user") copy of the folder;
 // IsFileLocal checks the user folder first and MakeFilePath builds the final path.
-// LocateFile checks that a file exists and, if allowed, asks for the CD.
-// All three return pointers into static buffers, so each call overwrites the last.
+// Body-part lookup only checks the configured user and installation folders.
 // Creatures.exe (Creatures 1) moniker file paths and file lookup (reconstruction).
 // Declarations: src/skeleton.h. Free functions only.
 #include <windows.h>
@@ -14,7 +13,7 @@
 #include <io.h>
 #include "skeleton.h"
 #include "sfcapp.h"
-#include "registry.h"
+
 
 // RE_HOOK(IsFileLocal, 0x00411a10)
 // RE_HOOK(MakeFilePath, 0x00411b30)
@@ -29,7 +28,6 @@ char g_fileName[] = "####.SPR";       // 0x00439190 MakeFilePath's
 char g_filePath[260];                 // 0x0043bf10 MakeFilePath's result
 char g_localFilePath[260];            // 0x0043bf90 IsFileLocal's path
 char g_localTestPath[260];            // 0x0043c010 IsFileLocal's probe of the local directory
-char g_locatedPath[260];              // 0x0043c130 LocateFile's result
 
 // Returns TRUE if the file for this moniker and extension exists in the user's copy
 // of folder number dir (see SFCApp::m_paths: 0 main, 1 sound, ... 4 images,
@@ -104,56 +102,9 @@ char* MakeFilePath(DWORD moniker, const char* ext, int dir, BOOL flag)
     return g_filePath;
 }
 
-// Returns path if the file exists. Otherwise, unless quiet, it asks the player to
-// insert the CD: it waits (Retry/Cancel box 0xef14) until "<CD drive>\Genetics"
-// exists, then tries the same path with the drive letter replaced by the CD's.
-// Returns NULL if the file can't be found.
-// REVIEW-QUIRK R-GE-03: the only callers (skeleton.cpp) pass quiet = TRUE, so the
-// whole "insert the CD" part below is dead code in this build.
 // 0x00411bc0
-char* LocateFile(const char* path, BOOL quiet)
+BOOL LocateFile(const char* path)
 {
-    char drive[64];
     CFileStatus status;
-
-    if (path == NULL)
-        return NULL;
-
-    lstrcpynA(g_locatedPath, path, sizeof(g_locatedPath));
-    if (CFile::GetStatus(g_locatedPath, status))
-        return g_locatedPath;
-
-    if (quiet)
-        return NULL;
-
-// The CD drive letter from the registry, "D:" if not set.
-    drive[0] = '\0';
-    g_registry.GetString(TRUE, "CD Drive", drive, 32, "D:");
-    drive[31] = '\0';
-    size_t driveLen = strlen(drive);
-    if (driveLen < sizeof(drive) - 1 && (driveLen == 0 || drive[driveLen - 1] != '\\')) {
-        drive[driveLen] = '\\';
-        drive[driveLen + 1] = '\0';
-    }
-    int n = _snprintf(g_locatedPath, sizeof(g_locatedPath), "%sGenetics", drive);
-    if (n < 0 || n >= (int)sizeof(g_locatedPath))
-        g_locatedPath[sizeof(g_locatedPath) - 1] = '\0';
-
-    while (!CFile::GetStatus(g_locatedPath, status)) {
-        if (AfxMessageBox(0xef14, MB_RETRYCANCEL | MB_ICONEXCLAMATION, (UINT)-1) == IDCANCEL)
-            return NULL;
-    }
-
-// Assumes an absolute path "X:\..." and drops its first 3 characters, so the rest
-// of the path is looked up from the root of the CD.
-    if (path[0] != '\0' && path[1] == ':' && path[2] == '\\')
-        path += 3;
-    n = _snprintf(g_locatedPath, sizeof(g_locatedPath), "%s%s", drive, path);
-    if (n < 0 || n >= (int)sizeof(g_locatedPath))
-        g_locatedPath[sizeof(g_locatedPath) - 1] = '\0';
-
-    if (!CFile::GetStatus(g_locatedPath, status))
-        return NULL;
-
-    return g_locatedPath;
+    return path != NULL && CFile::GetStatus(path, status);
 }

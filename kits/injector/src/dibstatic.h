@@ -30,6 +30,7 @@ public:
     static CObject* __stdcall CreateObject();          // 0x00408350
     virtual CRuntimeClass* GetRuntimeClass() const;    // vtable +0x00, 0x004083f0
 
+    enum { FitFrame = 4 };  // Scale to the frame while preserving proportions.
     CDIBStatic();                                      // 0x00408420 (inline CStatic constructor: CWnd() + vtable 0x0040b2c8)
     virtual ~CDIBStatic();                             // 0x004084e0 (scalar deleting destructor 0x004084c0, vtable +0x04; then
                                                        // ~CString m_fileName and ~CStatic)

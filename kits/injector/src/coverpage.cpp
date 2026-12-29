@@ -132,7 +132,7 @@ void CCoverPage::OnSetFont(CFont* pFont)
     CPropertyPage::OnSetFont(m_pFont);
 }
 
-// Page set-up: creates the picture control inside the frame, centred (style 1), from m_text.
+// Fit the cover to the native frame at the current display scale.
 // 0x00404410
 BOOL CCoverPage::OnInitDialog()
 {
@@ -141,7 +141,7 @@ BOOL CCoverPage::OnInitDialog()
     RECT rect;
     m_frame.GetClientRect(&rect);
     // The picture gets the same control id as its frame (0x474); harmless, they have different parents.
-    m_picture.Create(&m_frame, rect, m_text, 0x474, 1, NULL);
+    m_picture.Create(&m_frame, rect, m_text, 0x474, CDIBStatic::FitFrame, NULL);
 
     return TRUE;
 }
@@ -169,8 +169,7 @@ BOOL CCoverPage::OnQueryNewPalette()
     return m_picture.OnQueryNewPalette();
 }
 
-// Called by the sheet before the page is added: stores the sheet, the tab title (NULL here: an empty
-// tab caption), the picture file and the font, and gives the tab the application icon (resource 128).
+// Store the cover title, picture and font and use the application icon for this tab.
 // 0x004044a0
 BOOL CCoverPage::Setup(CPropSheet* sheet, LPCSTR title, LPCSTR text, CFont* font)
 {

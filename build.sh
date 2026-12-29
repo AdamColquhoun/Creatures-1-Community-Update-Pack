@@ -2,12 +2,12 @@
 # =====================================================================================================================
 #  Creatures 1 (1996) reconstructed source: one-step build.
 #
-#  Compiles and links the main game (Creatures.exe) and the nine applet "kits" into 32-bit Windows executables that
+#  Compiles and links the launcher, the main game (Creatures.exe) and the nine applet "kits" into 32-bit Windows executables that
 #  import MFC40.DLL by ordinal and MSVCRT40.DLL by name, like the 1996 originals. They run on Windows 95 through XP
 #  (the target the reconstruction was checked against).
 #
 #  Usage:   ./build.sh                 build everything
-#           ./build.sh game            only Creatures.exe
+#           ./build.sh game            Creatures.exe and Launcher.exe
 #           ./build.sh <kit>...        only the named kits (breederskit funeralkit hatchery healthkit injector
 #                                       observation ownerskit sciencekit scorekit)
 #           ./build.sh clean           remove build/
@@ -25,7 +25,7 @@
 #           /usr/i686-w64-mingw32/sys-root/mingw)
 #  Output:  build/<target>/<Exe>, plus a .map file and link.log next to it.
 #
-#  Needs:   clang++ (with the i686-pc-windows-msvc target), lld-link, llvm-dlltool, llvm-rc (Injector), python3 (standard library only),
+#  Needs:   clang++ (with the i686-pc-windows-msvc target), lld-link, llvm-dlltool, python3 (standard library only),
 #           and the i686 MinGW-w64 headers and import libraries (Fedora: mingw32-headers mingw32-crt).
 # =====================================================================================================================
 set -u
@@ -106,10 +106,6 @@ build_target() {
         "$PYTHON" -I "$ROOT/tools/link/extract_res.py" "$orig" "$out/$name.res" > "$out/res.log" 2>&1 \
             || { echo "   resource extraction failed (see build/$name/res.log)"; return 1; }
         res=("$out/$name.res")
-        if [ "$name" = injector ]; then
-            llvm-rc /fo "$out/page.res" "$dir/link/injector.rc" || return 1
-            res+=("$out/page.res")
-        fi
         echo "   resources: $(head -1 "$out/res.log")"
     else
         echo "   resources: none (C1_ORIGINAL_DIR not set)"
@@ -137,6 +133,20 @@ build_target() {
     return $rc
 }
 
+# Standalone launcher. Keep the installed shortcut icon when the original is available.
+build_launcher() {
+    local out="$BUILD_DIR/launcher"
+    local res=()
+    mkdir -p "$out" "$BUILD_DIR/bin" || return 1
+    if [ -n "$C1_ORIGINAL_DIR" ] && [ -f "$C1_ORIGINAL_DIR/Launcher.exe" ]; then
+        "$PYTHON" -I "$ROOT/tools/link/extract_res.py" "$C1_ORIGINAL_DIR/Launcher.exe" "$out/icon.res" --icons-only || return 1
+        res=("$out/icon.res")
+    fi
+    "$CXX" "${BASEFLAGS[@]}" -D_X86_=1 -isystem "$MINGW/include" -c "$ROOT/launcher/launcher.cpp" -o "$out/launcher.obj" || return 1
+    lld-link /nologo /lldmingw /nodefaultlib /machine:x86 /subsystem:windows,4.0 /entry:WinMainCRTStartup@0 /Brepro \
+        /out:"$BUILD_DIR/bin/Launcher.exe" "$out/launcher.obj" "${res[@]}" "$MINGW/lib/libkernel32.a" "$MINGW/lib/libuser32.a"
+}
+
 GAMELIBS=(kernel32 user32 gdi32 advapi32 comctl32 comdlg32 ddraw dsound ole32 oleaut32 shell32 winmm)
 KITLIBS=(kernel32 user32 gdi32 advapi32 comctl32 comdlg32 ole32 oleaut32 shell32 winmm)
 
@@ -146,7 +156,7 @@ fail=0
 for t in "${targets[@]}"; do
     case "$t" in
         clean) rm -rf "$BUILD_DIR"; echo "removed build/";;
-        game)  build_target game "$ROOT/game" Creatures.exe "${GAMELIBS[@]}" || fail=1;;
+        game)  build_target game "$ROOT/game" Creatures.exe "${GAMELIBS[@]}" && build_launcher || fail=1;;
         *)     [ -d "$ROOT/kits/$t" ] || die "unknown target: $t"
                build_target "$t" "$ROOT/kits/$t" "$(cat "$ROOT/kits/$t/link/exe_name.txt")" "${KITLIBS[@]}" || fail=1;;
     esac

@@ -74,7 +74,7 @@ def main() -> int:
         description="Install the Creatures 1 Community Update Pack into a Creatures 1 installation directory."
     )
     parser.add_argument("target_dir", help="Path to your Creatures 1 installation directory")
-    parser.add_argument("--exe-dir", help="Directory containing the 10 rebuilt .exe files (e.g. build/bin)")
+    parser.add_argument("--exe-dir", help="Directory containing the 11 rebuilt .exe files (e.g. build/bin)")
     parser.add_argument("--all", action="store_true", help="Install all add-on packs (default)")
     parser.add_argument("--no-official", action="store_true", help="Skip official updates (Eden.sfc, allchemicals.str, etc.)")
     parser.add_argument("--no-lk1", action="store_true", help="Skip Life Kit #1 Deluxe")

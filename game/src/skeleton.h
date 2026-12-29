@@ -129,7 +129,6 @@ extern char g_fileName[];       // 0x00439190 "####.SPR": MakeFilePath's
 extern char g_filePath[260];    // 0x0043bf10 MakeFilePath's result (widened to MAX_PATH to match filepaths.cpp)
 extern char g_localFilePath[260];  // 0x0043bf90 IsFileLocal's path (widened to MAX_PATH to match filepaths.cpp)
 extern char g_localTestPath[260];  // 0x0043c010 IsFileLocal's probe
-extern char g_locatedPath[260];    // 0x0043c130 LocateFile's result (widened to MAX_PATH to match filepaths.cpp)
 // --- palettes (palette.cpp): the 236 game colours, per-norn tint tables and the Windows palette ---
 struct TintPalette {  // 0x0043b0c0 the RGB triples of the game palette's colors 10..245 (src/palette.cpp)
     BYTE rgb[236][3];
@@ -163,8 +162,7 @@ struct GamePalette {  // 0x0043aacc the Windows palette
     BOOL Create(const TintPalette* colors);  // 0x00420710 CreatePalette from the colors (10..245)
 };
 extern GamePalette g_gamePalette;  // 0x0043aacc
-char* LocateFile(const char* path, BOOL quiet);                         // 0x00411bc0 (filepaths.cpp): the path where the
-                                                                       // file was found, else on the CD ("CD Drive"), else NULL
+BOOL LocateFile(const char* path);  // Check a local body-part file.
 VALIDATE_OFFSET(Skeleton, m_moniker, 0x48);
 VALIDATE_OFFSET(Skeleton, m_limbs, 0x58);
 VALIDATE_OFFSET(Skeleton, m_footX, 0x72);
