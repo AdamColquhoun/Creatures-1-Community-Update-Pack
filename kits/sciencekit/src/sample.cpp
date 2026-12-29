@@ -44,6 +44,8 @@ Sample::Sample()
 // 0x00401f50
 Sample::~Sample()
 {
-    if (m_buffer != NULL)
-        delete m_buffer;
+    if (m_buffer != NULL) {
+        m_buffer->Release();
+        m_buffer = NULL;
+    }
 }

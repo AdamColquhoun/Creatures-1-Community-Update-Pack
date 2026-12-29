@@ -125,16 +125,18 @@ void CLogDialog::OnFilterChange()
     m_filterEdit.GetWindowText(m_filter);
 }
 
-// Closing the window: should close Log.txt, then destroys the window.
-// REVIEW-BUG R-GE-13: the test is the wrong way round. fd() == EOF means the file is
-// NOT open, so an open Log.txt is left open (and the flash timer is not killed),
-// while close() is called on a file that is already closed. Unreachable in the
-// shipped game, since nothing opens the dialog.
+// Closing the window: closes Log.txt and stops the flash timer, then destroys the window.
+// FIXED (R-GE-13): inverted fd() == EOF check fixed to fd() != EOF, and kills timer.
 // 0x00408e60
 void CLogDialog::OnClose()
 {
-    if (m_file.rdbuf()->fd() == EOF) {
+    if (m_file.rdbuf()->fd() != EOF) {
         m_file.close();
+        if (g_logTimer) {
+            ::KillTimer(m_hWnd, g_logTimer);
+            g_logTimer = 0;
+            ::FlashWindow(m_hWnd, FALSE);
+        }
     }
     DestroyWindow();
 }
@@ -175,14 +177,13 @@ void CLogDialog::OnCopyAll()
     ::SendMessage(m_logEdit.m_hWnd, WM_COPY, 0, 0);
 }
 
-// "Copy last": selects from the first line visible in the box to the end and copies it.
-// REVIEW-QUIRK R-GE-14: despite the name it starts at the first VISIBLE line
-// (EM_GETFIRSTVISIBLELINE), not the last line of the log, so what is copied depends
-// on how the box happens to be scrolled.
+// "Copy last": selects the last line in the box and copies it.
+// FIXED (R-GE-14): use EM_GETLINECOUNT - 1 instead of EM_GETFIRSTVISIBLELINE.
 // 0x00408f80
 void CLogDialog::OnCopyLast()
 {
-    LRESULT line = ::SendMessageA(m_logEdit.m_hWnd, EM_GETFIRSTVISIBLELINE, 0, 0);
+    LRESULT count = ::SendMessageA(m_logEdit.m_hWnd, EM_GETLINECOUNT, 0, 0);
+    LRESULT line = count > 0 ? count - 1 : 0;
     LRESULT start = ::SendMessageA(m_logEdit.m_hWnd, EM_LINEINDEX, line, 0);
     ::SendMessageA(m_logEdit.m_hWnd, EM_SETSEL, start, -1);
     ::SendMessageA(m_logEdit.m_hWnd, EM_SCROLLCARET, 0, 0);
@@ -192,12 +193,10 @@ void CLogDialog::OnCopyLast()
 // "Save to disk" toggle: opens Log.txt for writing (others may read it), ticks the
 // box, changes the title and starts the half-second flash timer; or closes the file
 // and undoes all that.
+// FIXED (QUIRK-2): removed unused function-local static ofstream.
 // 0x00408ff0
 void CLogDialog::OnToggleSave()
 {
-    // QUIRK-2 (original quirk, kept): a function-local static ofstream (0x0043be78) is constructed on the first call (its atexit
-    // destructor 0x004090f0) and never used.
-    static ofstream unused;  // 0x0043be78: constructed on the first call, never used
     if (m_file.rdbuf()->fd() == EOF) {
         m_file.open("Log.txt", filebuf::sh_read | ios::out, filebuf::openprot);
         m_saveCheck.SetCheck(1);

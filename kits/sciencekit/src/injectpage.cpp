@@ -16,6 +16,7 @@
 // arrays; LoadSpriteFile leaks an older m_pBits; OnTimer's GetSafeHwnd test covers this == NULL.
 // IMPLEMENT_DYNCREATE(CInjectPage, CPropertyPage) and the message map are written out below (not hooked).
 #include <windows.h>
+#include <stdio.h>
 #include <string.h>
 #include "injectpage.h"
 #include "sciencesheet.h"
@@ -124,6 +125,20 @@ CInjectPage::CInjectPage() : CPropertyPage(CInjectPage::IDD)
     m_pFont = NULL;
     m_timer = 0;
     m_pBits = NULL;
+    m_bitsSize = 0;
+    m_chemical = 0;
+    m_amount = 0;
+    m_level = 0;
+    m_state = 0;
+    m_busy = FALSE;
+    m_dragging = FALSE;
+    m_plungerFrame = 0;
+    m_lastSel = 0;
+    m_nextTimerId = 0;
+    m_timerRunning = FALSE;
+    m_paused = FALSE;
+    m_running = FALSE;
+    memset(m_levelTable, 0, sizeof(m_levelTable));
     m_plungerPos.x = 0x50;
     m_plungerPos.y = 0xbe;
     SetRect(&m_plungerRect, 0x50, 0xbe, 0x6d, 0xf1);
@@ -178,7 +193,7 @@ void CInjectPage::OnDestroy()
         ::KillTimer(m_hWnd, m_timer);
     SaveSettings();
     if (m_pBits != NULL) {
-        delete m_pBits;
+        delete[] m_pBits;
         m_pBits = NULL;
     }
     m_title.Empty();
@@ -208,7 +223,7 @@ BOOL CInjectPage::OnInitDialog()
     RECT rect;
     ::GetClientRect(m_frame.m_hWnd, &rect);
     if (!m_picture.Create(&m_frame, rect, "Dose.bmp", 0x474, 1, NULL))
-        return TRUE;
+        return FALSE;
     int height = m_levelRect.bottom - m_levelRect.top;
     for (int i = 0; i < 256; i++)
         m_levelTable[i] = i * height / 256;
@@ -286,19 +301,16 @@ BOOL CInjectPage::Setup(CScienceSheet* sheet, LPCSTR title, CFont* font)
 
 // Reads the chosen medicine from the kit's registry key ("Chemical"); values
 // outside 0-10 become 0.
-// REVIEW-QUIRK R-SCI-17: the default passed to GetInt is m_chemical, which
-// has never been set (the constructor leaves it alone). On a first run that
-// garbage is written to the registry as the default; the range check below
-// then turns it into 0 for this run.
 // 0x0040a380
 BOOL CInjectPage::LoadSettings()
 {
-    if (&m_pSheet->m_registry == NULL)
+    if (m_pSheet == NULL)
         return FALSE;
 
     char name[0x60];
-    int value;
-    wsprintf(name, "Chemical");
+    int value = 0;
+    lstrcpynA(name, "Chemical", sizeof(name));
+    m_chemical = 0;
     m_pSheet->m_registry.GetInt(FALSE, name, &value, m_chemical);
     if (value < 0 || value > 10)
         value = 0;
@@ -310,21 +322,12 @@ BOOL CInjectPage::LoadSettings()
 // 0x0040a400
 BOOL CInjectPage::SaveSettings()
 {
-    // m_pSheet (+0x8c) is read once into a local, like Ghidra's iVar1.
-    CScienceSheet* pSheet = m_pSheet;
-
-    // The registry handler is embedded in the sheet (CPropSheet::m_registry, +0x94),
-    // so this tests (pSheet + 0x94) == 0. It is only true for a NULL sheet and is
-    // otherwise dead; the original test is kept as is.
-    if (&pSheet->m_registry == NULL)
+    if (m_pSheet == NULL)
         return FALSE;
 
     char name[0x60];
-    wsprintf(name, "Chemical");
-
-    // SetInt(machine, name, value): machine = FALSE selects m_hUser (HKEY_CURRENT_USER).
-    // m_chemical is the int at +0x118, just past m_picture (+0xb4, 0x64 bytes).
-    pSheet->m_registry.SetInt(FALSE, name, m_chemical);
+    lstrcpynA(name, "Chemical", sizeof(name));
+    m_pSheet->m_registry.SetInt(FALSE, name, m_chemical);
     return TRUE;
 }
 
@@ -346,7 +349,7 @@ BOOL CInjectPage::LoadInjections()
     // OnSelChange suggest that a longer, privileged medicine list was planned.
     m_pSheet->CheckPrivileges("Cheese");
     char name[96];
-    strcpy(name, "injections.str");
+    lstrcpynA(name, "injections.str", sizeof(name));
     CFile file;
     CFileException e;
     if (!file.Open(name, CFile::modeRead, &e)) {
@@ -356,14 +359,21 @@ BOOL CInjectPage::LoadInjections()
     }
     CArchive ar(&file, CArchive::load, 0x1000, NULL);
     CString text;
+    BOOL ok = TRUE;
     WPARAM wParam = 0;
     do {
         ar >> text;
-        if (::SendMessage(m_combo.m_hWnd, CB_INSERTSTRING, wParam, (LPARAM)(LPCSTR)text) != wParam)
-            return FALSE;
+        if ((WPARAM)::SendMessage(m_combo.m_hWnd, CB_INSERTSTRING, wParam, (LPARAM)(LPCSTR)text) != wParam) {
+            ok = FALSE;
+            break;
+        }
         wParam = wParam + 1;
     } while ((int)wParam < 7);
     text.Empty();
+    ar.Close();
+    file.Close();
+    if (!ok)
+        return FALSE;
     ::SendMessage(m_combo.m_hWnd, CB_SETCURSEL, m_chemical, 0);
     m_lastSel = m_chemical;
     return TRUE;
@@ -389,26 +399,41 @@ BOOL CInjectPage::LoadSprites()
 // 0x0040a6a0
 BOOL CInjectPage::LoadSpriteFile(LPCSTR fileName, BOOL unused)
 {
+    if (fileName == NULL)
+        return FALSE;
     CFile file;
     CFileException e;
     if (!file.Open(fileName, CFile::modeRead, &e)) {
         if (!e.ReportError(MB_OK, 0)) {
-            AfxMessageBox("Can not create data file.", MB_OK, 0);
+            AfxMessageBox("Can not open data file.", MB_OK, 0);
         }
         return FALSE;
     }
     CArchive ar(&file, CArchive::load, 0x1000, NULL);
-    WORD count;
+    WORD count = 0;
     ar >> count;
     ar >> m_bitsSize;
-    BYTE* pBits = new BYTE[m_bitsSize];
-    m_pBits = pBits;
-    if (pBits == NULL) {
+    if (m_pBits != NULL) {
+        delete[] m_pBits;
+        m_pBits = NULL;
+    }
+    if (m_bitsSize == 0) {
+        ar.Close();
+        file.Close();
         return FALSE;
     }
+    BYTE* pBits = new BYTE[m_bitsSize];
+    if (pBits == NULL) {
+        ar.Close();
+        file.Close();
+        return FALSE;
+    }
+    m_pBits = pBits;
     m_sprites[0].SerializeFrames(ar, pBits);
-    m_sprites[1].SerializeFrames(ar, pBits + m_sprites[0].m_bitsSize);
-    ar.Flush();
+    if (m_sprites[0].m_bitsSize <= m_bitsSize) {
+        m_sprites[1].SerializeFrames(ar, pBits + m_sprites[0].m_bitsSize);
+    }
+    ar.Close();
     file.Close();
     return TRUE;
 }
@@ -523,19 +548,16 @@ BOOL CInjectPage::LoadInjectScript(int unused)
         m_scriptLoaded = FALSE;
         return FALSE;
     }
-    char line[0x60] = {0};
     char script[0x1000] = {0};
-    wsprintf(script, "inst,");
-    // (Divides m_amount itself: the ORIGINAL BUG in the header. In practice it does
-    // no harm: "Go" needs liquid in the syringe, which needs a new slider drag,
-    // which sets m_amount afresh.)
-    m_amount >>= 3;
-    // List position -> chemical number (100 = Energy ... 106 = Anti-oxidant).
-    m_chemical += 100;
-    wsprintf(line, "chem %d %d,", m_chemical, m_amount);
-    strcat(script, line);
-    strcat(script, "endm");
-    m_chemical -= 100;
+    // Do not shift m_amount or modify m_chemical in place.
+    int dose = m_amount >> 3;
+    int chem = m_chemical + 100;
+    int n = _snprintf(script, sizeof(script), "inst,chem %d %d,endm", chem, dose);
+    if (n < 0 || n >= (int)sizeof(script)) {
+        m_scriptLoaded = FALSE;
+        return FALSE;
+    }
+    script[sizeof(script) - 1] = '\0';
     m_scriptLoaded = m_pSheet->LoadScript(m_macro, script);
     return m_scriptLoaded;
 }
@@ -570,7 +592,7 @@ BOOL CInjectPage::OnSetActive()
 // 0x0040ac70
 void CInjectPage::OnTimer(UINT nIDEvent)
 {
-    if (this == NULL || m_hWnd == NULL) {
+    if (m_hWnd == NULL) {
         StopTimer();
         return;
     }
@@ -605,26 +627,23 @@ void CInjectPage::OnSelChange()
     m_level = 0;
     m_state = 0;
     ::SendMessage(m_slider.m_hWnd, TBM_SETPOS, TRUE, 0xff);
-    m_level = 0;
     RECT clip;
     clip.left = m_liquidRect.left;
     m_busy = FALSE;
-    m_state = 0;
     clip.right = m_liquidRect.right;
     clip.bottom = m_liquidRect.bottom;
     clip.top = 0xdf;
-    for (int i = 0; i < 6; i++) {
-        if (m_sprites[0].m_frames.m_pData[i] != NULL) {
-            delete m_sprites[0].m_frames.m_pData[i];
+    for (int s = 0; s < 2; s++) {
+        for (int i = 0; i < m_sprites[s].m_frames.GetSize(); i++) {
+            CSprite* pFrame = (CSprite*)m_sprites[s].m_frames.m_pData[i];
+            if (pFrame != NULL) {
+                delete pFrame;
+            }
         }
-    }
-    for (int i = 0; i < 2; i++) {
-        if (m_sprites[1].m_frames.m_pData[i] != NULL) {
-            delete m_sprites[1].m_frames.m_pData[i];
-        }
+        m_sprites[s].m_frames.SetSize(0, -1);
     }
     if (m_pBits != NULL) {
-        delete m_pBits;
+        delete[] m_pBits;
         m_pBits = NULL;
     }
     LPCSTR file;
@@ -635,11 +654,8 @@ void CInjectPage::OnSelChange()
         file = "ydosage.spr";
         break;
     case 1:
-        LoadSpriteFile("odosage.spr", FALSE);
-        m_sprites[1].Draw(m_picture.m_pDIB, FALSE, &m_liquidPos, &clip, 1);
-        m_sprites[0].Draw(m_picture.m_pDIB, FALSE, &m_plungerPos, NULL, 0);
-        m_picture.Draw(NULL, 0, 0);
-        return;
+        file = "odosage.spr";
+        break;
     case 2:
     case 7:
     case 14:
@@ -671,10 +687,11 @@ void CInjectPage::OnSelChange()
         file = "bdosage.spr";
         break;
     }
-    LoadSpriteFile(file, FALSE);
-    m_sprites[0].Draw(m_picture.m_pDIB, FALSE, &m_plungerPos, NULL, 0);
-    m_sprites[1].Draw(m_picture.m_pDIB, FALSE, &m_liquidPos, &clip, 1);
-    m_picture.Draw(NULL, 0, 0);
+    if (LoadSpriteFile(file, FALSE)) {
+        m_sprites[0].Draw(m_picture.m_pDIB, FALSE, &m_plungerPos, NULL, 0);
+        m_sprites[1].Draw(m_picture.m_pDIB, FALSE, &m_liquidPos, &clip, 1);
+        m_picture.Draw(NULL, 0, 0);
+    }
 }
 
 // WM_VSCROLL: the dose slider moved (ignored during an injection). The dose is
@@ -686,14 +703,16 @@ void CInjectPage::OnVScroll(UINT nSBCode, UINT nPos, CScrollBar* pScrollBar)
     if (m_state != 0) {
         return;
     }
+    if (pScrollBar == NULL || pScrollBar->m_hWnd == NULL) {
+        CWnd::OnVScroll(nSBCode, nPos, pScrollBar);
+        return;
+    }
     m_dragging = TRUE;
-    // In plain words: pScrollBar is the control that sent the message. The slider
-    // always sends its own handle, so this works in practice; but a WM_VSCROLL
-    // with no control attached (for example a synthetic message from another
-    // program) gives NULL here and the kit crashes reading pScrollBar->m_hWnd.
-    // KQUIRK-2 (ORIGINAL BUG, kept; xpvalidate/NOTES-kits-data.md): pScrollBar is not NULL-tested (0x0040afba); a
-    // WM_VSCROLL with lParam 0 (not from the trackbar) crashes the original and the reconstruction alike
     int amount = 0xff - (int)::SendMessage(pScrollBar->m_hWnd, TBM_GETPOS, 0, 0);
+    if (amount < 0)
+        amount = 0;
+    else if (amount > 255)
+        amount = 255;
     m_amount = amount;
     SetLevel(m_levelTable[amount]);
     CWnd::OnVScroll(nSBCode, nPos, pScrollBar);
@@ -709,6 +728,8 @@ void CInjectPage::OnGo()
         return;
     }
     m_timer = SetTimer(++m_nextTimerId, 10, NULL);
+    if (m_timer == 0)
+        return;
     m_state = 1;
     m_plungerFrame = 0;
     m_timerRunning = TRUE;

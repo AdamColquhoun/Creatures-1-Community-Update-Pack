@@ -42,19 +42,18 @@ static const AFX_CLASSINIT _init_CShopItem(RUNTIME_CLASS(CShopItem));  // 0x0040
 // 0x00402990
 CString CShopItem::GetObjectScript(int nIndex)
 {
-    // xpvalidate KF11 (as the game's F11 / Owner's Kit KF08): MSVC 4 elides no copy. The original calls the out-of-line
-    // CStringArray::GetAt 0x00402ab0 into a temporary (its own copy, CString(const CString&) MFC40 #481), copy-constructs the
-    // return value from it (#481) and destroys the temporary (~CString #706); `return m_objectScripts.GetAt(nIndex);` built the
-    // element's copy in the return slot (one #481, no #706)
+    if (nIndex < 0 || nIndex >= m_objectScripts.GetSize())
+        return CString("");
     CString element = m_objectScripts.GetAt(nIndex);
     return CString(element);
 }
 
-// Returns a copy of install script number nIndex (no range check: see R-INJ-15).
+// Returns a copy of install script number nIndex (bounds-checked: R-INJ-15).
 // 0x00402a20
 CString CShopItem::GetInstallScript(int nIndex)
 {
-    // xpvalidate KF11: as GetObjectScript (GetAt into a temporary, a copy of it returned, the temporary destroyed)
+    if (nIndex < 0 || nIndex >= m_installScripts.GetSize())
+        return CString("");
     CString element = m_installScripts.GetAt(nIndex);
     return CString(element);
 }
@@ -78,6 +77,15 @@ CRuntimeClass* CShopItem::GetRuntimeClass() const
 CShopItem::CShopItem()
 {
     m_quantity = 0;
+    m_expiryMonth = 0;
+    m_expiryDay = 0;
+    m_expiryYear = 0;
+    m_unknown24 = 0;
+    m_numObjectScripts = 0;
+    m_unknown64 = 0;
+    m_used = 0;
+    m_numInstallScripts = 0;
+    m_injectAll = 0;
     m_objectScripts.SetSize(0, 4);
     m_installScripts.SetSize(0, 4);
 }
@@ -114,13 +122,25 @@ void CShopItem::Serialize(CArchive& ar)
         *(DWORD*)ar.m_lpBufCur = year;
         ar.m_lpBufCur += 4;
 
-        WORD numObjectScripts = (WORD)m_numObjectScripts;
+        int objCount = m_objectScripts.GetSize();
+        if (m_numObjectScripts < objCount)
+            objCount = m_numObjectScripts;
+        if (objCount < 0)
+            objCount = 0;
+
+        WORD numObjectScripts = (WORD)objCount;
         if (ar.m_lpBufMax < ar.m_lpBufCur + 2)
             ar.Flush();
         *(WORD*)ar.m_lpBufCur = numObjectScripts;
         ar.m_lpBufCur += 2;
 
-        WORD numInstallScripts = (WORD)m_numInstallScripts;
+        int instCount = m_installScripts.GetSize();
+        if (m_numInstallScripts < instCount)
+            instCount = m_numInstallScripts;
+        if (instCount < 0)
+            instCount = 0;
+
+        WORD numInstallScripts = (WORD)instCount;
         if (ar.m_lpBufMax < ar.m_lpBufCur + 2)
             ar.Flush();
         *(WORD*)ar.m_lpBufCur = numInstallScripts;
@@ -138,26 +158,14 @@ void CShopItem::Serialize(CArchive& ar)
         *(WORD*)ar.m_lpBufCur = injectAll;
         ar.m_lpBufCur += 2;
 
-        int i = 0;
-        if (0 < m_numObjectScripts)
+        for (int i = 0; i < objCount; i++)
         {
-            do
-            {
-                // Saving uses the stored counts, not the arrays' real sizes; they always agree because both come from
-                // the same load.
-                ar << m_objectScripts.GetAt(i);
-                i++;
-            } while (i < m_numObjectScripts);
+            ar << m_objectScripts.GetAt(i);
         }
 
-        int j = 0;
-        if (0 < m_numInstallScripts)
+        for (int j = 0; j < instCount; j++)
         {
-            do
-            {
-                ar << m_installScripts.GetAt(j);
-                j++;
-            } while (j < m_numInstallScripts);
+            ar << m_installScripts.GetAt(j);
         }
     }
     else

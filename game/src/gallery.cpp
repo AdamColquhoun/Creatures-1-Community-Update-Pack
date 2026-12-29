@@ -281,18 +281,20 @@ void CImage::Fill(int left, int top, int right, int bottom, BYTE color)
 // Writes text into the picture with the built-in font, starting at (x, y). '|' starts
 // a new line 12 pixels lower. Each glyph pixel is 0, 1 or 2 and picks color0..2
 // (0 is normally the background). Characters advance by their own width + 1.
-// REVIEW-BUG R-GE-26: there is no clipping. Text that runs past the right or bottom
-// edge of the picture (or starts left of it) writes outside the picture's pixel
-// buffer, corrupting other memory.
-// REVIEW-BUG R-GE-27: the character code is used as a signed char, so characters
-// 128..255 (accented letters such as those of German or French text) give a
-// negative index and read glyph and width data from before the start of g_charset
-// and g_charWidths. TextWidth has the same problem.
+// FIXED (QUIRK-5, R-GE-26, R-GE-27): cast chars to unsigned char (and bounds-check
+// < 128 against g_charset/g_charWidths), bound glyph pixel index < 3 against colors[],
+// and clip text drawing to the image width and height.
 // 0x00413ea0
 void CImage::DrawString(int x, int y, const char* text, BYTE color0, BYTE color1, BYTE color2)
 {
+    if (text == NULL)
+        return;
+
     int startX = x;
     BYTE* bits = Touch();
+    if (bits == NULL)
+        return;
+
     BYTE colors[3];
     colors[0] = color0;
     colors[1] = color1;
@@ -303,19 +305,20 @@ void CImage::DrawString(int x, int y, const char* text, BYTE color0, BYTE color1
             y = y + 12;
             x = startX;
         } else {
-            int rows = 12;
-            const BYTE* glyph = g_charset + (signed char)*text * 0x48;
-            BYTE* dst = bits + m_width * y + x;
-            do {
-                int col = 0;
-                do {
-                    dst[col] = colors[*glyph++];  // QUIRK-5: the glyph byte indexes the 3-byte table unchecked (0x413f2f `mov bl, [esp+ebx+0x10]`); CHARSET.DTA has pixel values 3..244 (the '!' glyph: four 0xf4), which take a byte of the stack past the table
-                    col++;
-                } while (col < 6);
-                dst += m_width;
-                rows--;
-            } while (rows != 0);
-            x = x + g_charWidths[(signed char)*text] + 1;
+            unsigned char ch = (unsigned char)*text;
+            if (ch < 128) {
+                const BYTE* glyph = g_charset + ch * 0x48;
+                for (int row = 0; row < 12; row++) {
+                    int py = y + row;
+                    for (int col = 0; col < 6; col++) {
+                        int px = x + col;
+                        BYTE idx = *glyph++;
+                        if (idx < 3 && px >= 0 && px < m_width && py >= 0 && py < m_height)
+                            bits[py * m_width + px] = colors[idx];
+                    }
+                }
+                x = x + g_charWidths[ch] + 1;
+            }
         }
         text++;
     }
@@ -344,27 +347,64 @@ BYTE* CImage::LoadBits()
     CFile* file = CGallery::GetFile(m_gallery->m_fileId);
     file->Seek(m_offset, CFile::begin);
     m_bits = AllocBits();
-    file->Read(m_bits, m_width * m_height);
-    m_flags |= BITS_CACHED;
+    if (m_bits != NULL) {
+        file->Read(m_bits, m_width * m_height);
+        m_flags |= BITS_CACHED;
+    }
     return m_bits;
 }
 
+// Cache budget raised from 700000 bytes to 8 MB (R-GE-24).
+static const DWORD g_imageCacheBudget = 8 * 1024 * 1024;
+
+// Helper returning TRUE if an evictable cached image was purged, FALSE otherwise.
+static BOOL PurgeOldestImage()
+{
+    if (g_cachedImages == 0)
+        return FALSE;
+
+    CImage* victim = NULL;
+    DWORD oldest = g_imageClock;
+    int galleryCount = g_galleries.GetSize();
+    for (int g = 0; g < galleryCount; g++) {
+        CGallery* gallery = (CGallery*)g_galleries[g];
+        if (gallery == NULL || gallery->m_images == NULL)
+            continue;
+        int count = gallery->m_count;
+        CImage* image = gallery->m_images;
+        for (int i = 0; i < count; i++, image++) {
+            if ((image->m_flags & CImage::BITS_CACHED) != 0 &&
+                (image->m_flags & CImage::BITS_LOCKED) == 0 &&
+                image->m_lastUsed < oldest) {
+                victim = image;
+                oldest = image->m_lastUsed;
+            }
+        }
+    }
+    if (victim == NULL)
+        return FALSE;
+    victim->PurgeBits();
+    return TRUE;
+}
+
 // Gets a buffer for the pixels from the cache: first throws out least recently used
-// pictures until the total stays within 700000 bytes. Sizes are rounded up to even.
-// REVIEW-BUG R-GE-24: if the cache can't be brought under the limit (all loaded
-// pictures are locked, or this one picture alone is bigger than 700000 bytes),
-// the loop never ends; see PurgeOldest for what happens meanwhile.
+// pictures until the total stays within g_imageCacheBudget bytes. Sizes are rounded up to even.
+// FIXED (R-GE-24): stop if PurgeOldestImage() returns FALSE or if size exceeds the
+// budget (allocate directly instead of hanging forever), and return NULL if OOM.
 // 0x00414000
 BYTE* CImage::AllocBits()
 {
     DWORD size = (m_width * m_height + 1) & ~1;
-    while (g_cachedBytes + size > 700000) {
-        PurgeOldest();
+    if (size <= g_imageCacheBudget) {
+        while (g_cachedBytes + size > g_imageCacheBudget) {
+            if (!PurgeOldestImage())
+                break;
+        }
     }
     BYTE* bits;
-// (MFC's new throws instead of returning NULL, so this retry loop never repeats.)
     while ((bits = new BYTE[size]) == NULL) {
-        PurgeOldest();
+        if (!PurgeOldestImage())
+            return NULL;
     }
     g_cachedBytes += size;
     g_cachedImages++;
@@ -373,42 +413,11 @@ BYTE* CImage::AllocBits()
 
 // Throws out the pixels of the least recently used loaded picture that is not locked.
 // The picture touched last (lastUsed == g_imageClock) is never picked.
-// If no picture qualifies (all loaded pictures locked or just used), victim is
-// never set and PurgeBits runs on an uninitialised pointer (part of R-GE-24).
+// FIXED (R-GE-24): initialize victim to NULL and do nothing when no picture qualifies.
 // 0x00414060
 void CImage::PurgeOldest()
 {
-    if (g_cachedImages != 0) {
-        DWORD oldest;
-        CImage* victim;
-        int galleryCount = g_galleries.GetSize();
-        if (0 < galleryCount) {
-            oldest = g_imageClock;
-            int g = 0;
-            do {
-                CGallery* gallery = (CGallery*)g_galleries[g];
-                int count = gallery->m_count;
-                if (0 < count) {
-                    CImage* image = gallery->m_images;
-                    do {
-                        if ((image->m_flags & BITS_CACHED) != 0) {
-                            if ((image->m_flags & BITS_LOCKED) == 0) {
-                                if (image->m_lastUsed < oldest) {
-                                    victim = image;
-                                    oldest = image->m_lastUsed;
-                                }
-                            }
-                        }
-                        image++;
-                        count--;
-                    } while (count != 0);
-                }
-                g++;
-                galleryCount--;
-            } while (galleryCount != 0);
-        }
-        victim->PurgeBits();
-    }
+    PurgeOldestImage();
 }
 
 // Gives the picture's pixels back to the cache, if they were loaded from the file.
@@ -430,7 +439,10 @@ void CImage::LoadCharset()
 {
     char path[128];
     g_app->CopyPath(4, path, FALSE);
-    strcat(path, "CHARSET.DTA");
+    path[sizeof(path) - 1] = '\0';
+    size_t len = strlen(path);
+    if (len < sizeof(path) - 1)
+        lstrcpynA(path + len, "CHARSET.DTA", (int)(sizeof(path) - len));
     CFile file(path, CFile::shareDenyNone);
     g_charset = new BYTE[0x2400];  // 128 glyphs of 6 x 12
     file.Read(g_charset, 0x2400);
@@ -439,12 +451,17 @@ void CImage::LoadCharset()
 
 // Width in pixels of a text in the built-in font (each character's width + 1), for
 // centring text. Steps through the string as multi-byte text (_mbsinc).
+// FIXED (R-GE-27): treat bytes as unsigned char and bounds-check < 128.
 // 0x00414210
 short CImage::TextWidth(const unsigned char* text)
 {
     short width = 0;
+    if (text == NULL)
+        return 0;
     while (*text) {
-        width += g_charWidths[(char)*text] + 1;
+        unsigned char ch = *text;
+        if (ch < 128)
+            width += g_charWidths[ch] + 1;
         text = _mbsinc(text);
     }
     return width;

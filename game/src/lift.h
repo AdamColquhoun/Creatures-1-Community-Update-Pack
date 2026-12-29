@@ -34,6 +34,8 @@ public:
     virtual void HandleActivate2(Message* message);    // +0x18 0x00410530 down one floor (script event 2)
     virtual void HandleDeactivate(Message* message);   // +0x1c 0x00410590 only stimulates a creature
     virtual void Initialise();                         // +0x34 0x004102b0 snaps to the floor of the room it is in
+    virtual BOOL References(Object* object);           // +0x48 reports m_calls[] (R-GC-51)
+    virtual void ForgetReferences(Object* object);     // +0x4c clears m_calls[] (R-GC-51)
     virtual void UpdateSound();                        // +0xa0 0x00410400 stops at the target floor, then moves
     virtual void Update();                             // +0xa4 0x004104a0 waits, then serves the next call
     void Init();                       // 0x004100c0

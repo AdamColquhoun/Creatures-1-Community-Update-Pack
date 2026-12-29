@@ -21,6 +21,8 @@
 // handlers are MFC 4.0 inlines: CWnd::OnCreate / OnDestroy / OnPaint / OnTimer = Default(); CWnd::GetClientRect = ::GetClientRect;
 // CWnd::KillTimer / SetTimer / SendMessage / GetSafeHwnd and the CScrollBar members = the USER32 calls on m_hWnd (SB_CTL).
 #include <windows.h>
+#include <stdio.h>
+#include <string.h>
 #include "scorepage.h"
 #include "propsheet.h"
 #include "dib.h"
@@ -131,10 +133,30 @@ CScorePage::CScorePage() : CPropertyPage(CScorePage::IDD)
     //   m_font +0x5dc (CWeightFont, ends 0x5f8),
     //   13 x CStatic +0x628..+0x928, m_scroll (CScrollBar) +0x968.
     m_pSheet = NULL;        // +0x8c
+    for (int i = 0; i < 5; i++)
+        m_scores[i] = 0;
+    for (int i = 0; i < 4; i++) {
+        m_old[i] = 0;
+        m_rowY[i] = 0;
+    }
+    m_ticks = 0;
+    m_spriteSize = 0;
+    m_digitBits = NULL;
+    m_blinkBits = NULL;
+    for (int i = 0; i < 6; i++)
+        m_labels[i] = NULL;
     m_macro = 0;            // +0x5f8
     m_scriptLoaded = FALSE; // +0x5fc
+    m_blink = FALSE;
+    m_paused = FALSE;
+    m_running = FALSE;
     m_pFont = NULL;         // +0x60c
     m_timerId = 1;          // +0x610
+    m_timer = 0;
+    m_graphWidth = 0;
+    m_hours = 0;
+    m_minutes = 0;
+    m_timerOn = FALSE;
 }
 
 // Destructor: nothing to do by hand; the members' own destructors run afterwards.
@@ -194,22 +216,21 @@ int CScorePage::OnCreate(LPCREATESTRUCT lpCreateStruct)
 // 0x00407e10
 void CScorePage::OnDestroy()
 {
-    // REVIEW-BUG R-SCO-02: m_timer, m_blinkBits and m_digitBits are only set in OnInitDialog / LoadDigitSprites.
-    // When OnInitDialog stops early (palette.dta, a .bmp or a .spr file missing, so CreatePictures or LoadSprites
-    // fails) they still hold whatever was in the heap block, and this code kills a random timer id and, worse,
-    // deletes random pointers, which can crash the program as the window closes.
-    if (m_timer != 0)
+    if (m_timer != 0 && m_hWnd != NULL) {
         ::KillTimer(m_hWnd, m_timer);
+        m_timer = 0;
+        m_timerOn = FALSE;
+    }
 
     if (m_blinkBits != NULL)
     {
-        delete m_blinkBits;
+        ::operator delete(m_blinkBits);
         m_blinkBits = NULL;
     }
 
     if (m_digitBits != NULL)
     {
-        delete m_digitBits;
+        ::operator delete(m_digitBits);
         m_digitBits = NULL;
     }
 
@@ -238,7 +259,7 @@ void CScorePage::OnTimer(UINT nIDEvent)
         StopTimer();
         return;
     }
-    if (!m_paused && nIDEvent == m_timer) {
+    if (!m_paused && m_timer != 0 && nIDEvent == m_timer) {
         // m_ticks counts 0..50: the first update comes 51 seconds after the page opened (Refresh in OnInitDialog
         // already drew the first values), then one every 50 seconds.
         if (m_ticks == 50) {
@@ -248,7 +269,7 @@ void CScorePage::OnTimer(UINT nIDEvent)
             m_ticks = 0;
         }
         m_ticks++;
-        m_blink ^= 1;
+        m_blink = !m_blink;
         DrawBlink();
     }
     Default();
@@ -262,11 +283,15 @@ BOOL CScorePage::OnInitDialog()
 {
     CPropertyPage::OnInitDialog();
 
-    m_paused = m_pSheet->IsPaused();
+    m_paused = (m_pSheet != NULL) ? m_pSheet->IsPaused() : FALSE;
     m_old[0] = 0;
     m_old[1] = 0;
     m_old[2] = 0;
     m_old[3] = 0;
+    m_scores[0] = 0;
+    m_scores[1] = 0;
+    m_scores[2] = 0;
+    m_scores[3] = 0;
     m_scores[4] = 0;
     // Y positions of the four graph rows. Never read: UpdateScores uses its own 10, 60, 110, 160.
     m_rowY[0] = 20;
@@ -286,7 +311,7 @@ BOOL CScorePage::OnInitDialog()
     InitScrollBar();
 
     m_timer = SetTimer(m_timerId, 1000, NULL);
-    m_timerOn = TRUE;
+    m_timerOn = (m_timer != 0);
 
     Refresh();
     return TRUE;
@@ -297,7 +322,10 @@ BOOL CScorePage::OnInitDialog()
 void CScorePage::StopTimer()
 {
     if (m_timerOn) {
-        KillTimer(m_timer);
+        if (m_timer != 0 && m_hWnd != NULL) {
+            KillTimer(m_timer);
+        }
+        m_timer = 0;
         m_timerOn = FALSE;
     }
 }
@@ -378,27 +406,27 @@ BOOL CScorePage::Refresh()
 // 0x00408130
 void CScorePage::DrawBlink()
 {
+    if (m_clock.m_pDIB == NULL)
+        return;
     POINT pos;
     pos.x = 50;
     pos.y = 0;
-    m_blinkSprite.Draw(m_clock.m_pDIB, TRUE, &pos, NULL, m_blink);
+    m_blinkSprite.Draw(m_clock.m_pDIB, TRUE, &pos, NULL, m_blink ? 1 : 0);
     m_clock.Draw(NULL, 0, 0);
 }
 
-// Leftover from a settings loader: it only tests that the sheet's registry object exists (which is always
-// true) and reads nothing.
+// Leftover from a settings loader: it only tests that the sheet exists and reads nothing.
 // 0x00408180
 BOOL CScorePage::LoadSettings()
 {
-    // m_pSheet (+0x8c) + offsetof(CPropSheet, m_registry) (0x94) != NULL, folded to m_pSheet != -0x94
-    return m_pSheet != (CPropSheet*)-0x94;
+    return m_pSheet != NULL;
 }
 
-// Leftover from a settings saver: the same always-true test, nothing is written.
+// Leftover from a settings saver: the same test, nothing is written.
 // 0x004081a0
 BOOL CScorePage::SaveSettings()
 {
-    return &m_pSheet->m_registry != NULL;
+    return m_pSheet != NULL;
 }
 
 // Builds the seven pictures. The graph is a blank DIB 700 pixels wide (as tall as its frame) in the game's
@@ -413,66 +441,59 @@ BOOL CScorePage::CreatePictures()
     if (pColors == NULL)
         return FALSE;
 
-    // REVIEW-BUG R-SCO-03: every "return FALSE" after this point (a picture that cannot be created, for
-    // example because Scorebgd.bmp is missing) forgets to free pColors, leaking the 1 KB colour table.
-    if (!LoadPalette(pColors)) {
-        delete pColors;
-        return FALSE;
-    }
+    BOOL ok = FALSE;
+    do {
+        if (!LoadPalette(pColors))
+            break;
 
-    RECT rect;
-    ::GetClientRect(m_graphFrame.m_hWnd, &rect);
-    ::SetRect(&rect, 0, 0, 700, rect.bottom - rect.top);
-    CDIBStatic* pPicture = &m_graph;
-    // The graph is the only picture made from a colour table instead of a file (NULL file name). Every
-    // picture is created with the same control id 0x474 and style 1 (centre the image in the control).
-    // REVIEW-QUIRK R-SCO-04: CDIBStatic keeps the pColors pointer in m_pColors, and this function frees the
-    // table at the end. The pointer is only used while the control is being created, so it is merely left
-    // dangling, never used again.
-    if (!pPicture->Create(&m_graphFrame, rect, NULL, 0x474, 1, pColors))
-        return FALSE;
+        RECT rect;
+        ::GetClientRect(m_graphFrame.m_hWnd, &rect);
+        ::SetRect(&rect, 0, 0, 700, rect.bottom - rect.top);
+        // The graph is the only picture made from a colour table instead of a file (NULL file name).
+        // Style 1 centres the image in the control.
+        if (!m_graph.Create(&m_graphFrame, rect, NULL, 0x474, 1, pColors))
+            break;
+        if (m_graph.m_pDIB == NULL)
+            break;
 
-    // 0xd6 = palette index 214, the graph's background colour.
-    m_graph.m_pDIB->Fill(0xd6);
+        // 0xd6 = palette index 214, the graph's background colour.
+        m_graph.m_pDIB->Fill(0xd6);
 
-    ::GetClientRect(m_score0Frame.m_hWnd, &rect);
-    ::SetRect(&rect, 0, 0, rect.right - rect.left, rect.bottom - rect.top);
-    pPicture = &m_score0;
-    if (!pPicture->Create(&m_score0Frame, rect, "Scorebgd.bmp", 0x474, 1, NULL))
-        return FALSE;
+        ::GetClientRect(m_score0Frame.m_hWnd, &rect);
+        ::SetRect(&rect, 0, 0, rect.right - rect.left, rect.bottom - rect.top);
+        if (!m_score0.Create(&m_score0Frame, rect, "Scorebgd.bmp", 0x474, 1, NULL))
+            break;
 
-    ::GetClientRect(m_score1Frame.m_hWnd, &rect);
-    ::SetRect(&rect, 0, 0, rect.right - rect.left, rect.bottom - rect.top);
-    pPicture = &m_score1;
-    if (!pPicture->Create(&m_score1Frame, rect, "Scorebgd.bmp", 0x474, 1, NULL))
-        return FALSE;
+        ::GetClientRect(m_score1Frame.m_hWnd, &rect);
+        ::SetRect(&rect, 0, 0, rect.right - rect.left, rect.bottom - rect.top);
+        if (!m_score1.Create(&m_score1Frame, rect, "Scorebgd.bmp", 0x474, 1, NULL))
+            break;
 
-    ::GetClientRect(m_score2Frame.m_hWnd, &rect);
-    ::SetRect(&rect, 0, 0, rect.right - rect.left, rect.bottom - rect.top);
-    pPicture = &m_score2;
-    if (!pPicture->Create(&m_score2Frame, rect, "Scorebgd.bmp", 0x474, 1, NULL))
-        return FALSE;
+        ::GetClientRect(m_score2Frame.m_hWnd, &rect);
+        ::SetRect(&rect, 0, 0, rect.right - rect.left, rect.bottom - rect.top);
+        if (!m_score2.Create(&m_score2Frame, rect, "Scorebgd.bmp", 0x474, 1, NULL))
+            break;
 
-    ::GetClientRect(m_score3Frame.m_hWnd, &rect);
-    ::SetRect(&rect, 0, 0, rect.right - rect.left, rect.bottom - rect.top);
-    pPicture = &m_score3;
-    if (!pPicture->Create(&m_score3Frame, rect, "Scorebgd.bmp", 0x474, 1, NULL))
-        return FALSE;
+        ::GetClientRect(m_score3Frame.m_hWnd, &rect);
+        ::SetRect(&rect, 0, 0, rect.right - rect.left, rect.bottom - rect.top);
+        if (!m_score3.Create(&m_score3Frame, rect, "Scorebgd.bmp", 0x474, 1, NULL))
+            break;
 
-    ::GetClientRect(m_totalFrame.m_hWnd, &rect);
-    ::SetRect(&rect, 0, 0, rect.right - rect.left, rect.bottom - rect.top);
-    pPicture = &m_total;
-    if (!pPicture->Create(&m_totalFrame, rect, "Brdscore.bmp", 0x474, 1, NULL))
-        return FALSE;
+        ::GetClientRect(m_totalFrame.m_hWnd, &rect);
+        ::SetRect(&rect, 0, 0, rect.right - rect.left, rect.bottom - rect.top);
+        if (!m_total.Create(&m_totalFrame, rect, "Brdscore.bmp", 0x474, 1, NULL))
+            break;
 
-    ::GetClientRect(m_clockFrame.m_hWnd, &rect);
-    ::SetRect(&rect, 0, 0, rect.right - rect.left, rect.bottom - rect.top);
-    pPicture = &m_clock;
-    if (!pPicture->Create(&m_clockFrame, rect, "Brdscore.bmp", 0x474, 1, NULL))
-        return FALSE;
+        ::GetClientRect(m_clockFrame.m_hWnd, &rect);
+        ::SetRect(&rect, 0, 0, rect.right - rect.left, rect.bottom - rect.top);
+        if (!m_clock.Create(&m_clockFrame, rect, "Brdscore.bmp", 0x474, 1, NULL))
+            break;
 
-    delete pColors;
-    return TRUE;
+        ok = TRUE;
+    } while (0);
+
+    ::operator delete(pColors);
+    return ok;
 }
 
 // Asks the game for the five score counters and the game clock, then redraws every board and the graph.
@@ -485,148 +506,29 @@ BOOL CScorePage::CreatePictures()
 // 0x004084e0
 BOOL CScorePage::UpdateScores()
 {
-    char command[0x60];
+    if (m_pSheet == NULL || m_graph.m_pDIB == NULL || m_score0.m_pDIB == NULL ||
+        m_score1.m_pDIB == NULL || m_score2.m_pDIB == NULL || m_score3.m_pDIB == NULL ||
+        m_total.m_pDIB == NULL) {
+        return FALSE;
+    }
+
     char script[0x1000];
-    POINT pos;
-    int length;
-    POINT barPos;
-    POINT totalPos;
-    int i;
-    int value;
-    int remaining;
-    unsigned int count;
-    int scan;
-    const char* src;
-    char* dst;
-    const char* p;
-    char c;
-    DWORD* zero;
-    int* score;
-
-    // i counts the score indexes 0..4 used in the script.
-    i = 0;
-
-    // The two loops below are what the compiler made of 'char command[0x60] = ""' and
-    // 'char script[0x1000] = ""': the first byte zero, then the rest cleared 4 bytes at a time.
-    // char command[0x60] = "";  (rep stos expansion)
-    command[0] = '\0';
-    zero = (DWORD*)(command + 1);
-    for (remaining = 0x17; remaining != 0; remaining--) {
-        *zero = 0;
-        zero++;
-    }
-    *(WORD*)zero = 0;
-    *((BYTE*)zero + 2) = 0;
-
-    // char script[0x1000] = "";
-    script[0] = '\0';
-    zero = (DWORD*)(script + 1);
-    for (remaining = 0x3ff; remaining != 0; remaining--) {
-        *zero = 0;
-        zero++;
-    }
-    *(WORD*)zero = 0;
-    *((BYTE*)zero + 2) = 0;
-
-    // Drawing positions: pos = the rightmost digit on a score board (x 30, digits 10 pixels apart, right to
-    // left); barPos = the first bar of the graph; totalPos = the rightmost digit of the total board.
-    pos.y = 0;
-    barPos.x = 10;
-    barPos.y = 10;
-    pos.x = 30;
-    totalPos.x = 72;
-    totalPos.y = 0;
-
-    wsprintf(script, "inst,");
-    do {
-        // Appends "dde: putv scor <i>," to the script. The code below is an inline strcat: measure command
-        // (repne scasb style count), find the end of script, then copy 4 bytes at a time plus the remainder.
-        wsprintf(command, "dde: putv scor %d,", i);
-
-        count = 0xffffffff;
-        p = command;
-        do {
-            if (count == 0)
-                break;
-            count--;
-            c = *p++;
-        } while (c != '\0');
-        count = ~count;
-
-        scan = -1;
-        p = script;
-        do {
-            if (scan == 0)
-                break;
-            scan--;
-            c = *p++;
-        } while (c != '\0');
-        i++;
-
-        src = command;
-        dst = (char*)p - 1;
-        for (unsigned int n = count >> 2; n != 0; n--) {
-            *(DWORD*)dst = *(const DWORD*)src;
-            src += 4;
-            dst += 4;
-        }
-        for (unsigned int n = count & 3; n != 0; n--) {
-            *dst = *src;
-            src++;
-            dst++;
-        }
-    } while (i < 5);
-
-    // Appends the closing "endm" in the same inline-strcat way.
-    count = 0xffffffff;
-    p = "endm";
-    do {
-        if (count == 0)
-            break;
-        count--;
-        c = *p++;
-    } while (c != '\0');
-    count = ~count;
-
-    scan = -1;
-    p = script;
-    do {
-        if (scan == 0)
-            break;
-        scan--;
-        c = *p++;
-    } while (c != '\0');
-
-    src = "endm";
-    dst = (char*)p - 1;
-    for (unsigned int n = count >> 2; n != 0; n--) {
-        *(DWORD*)dst = *(const DWORD*)src;
-        src += 4;
-        dst += 4;
-    }
-    for (unsigned int n = count & 3; n != 0; n--) {
-        *dst = *src;
-        src++;
-        dst++;
+    int written = _snprintf(script, sizeof(script),
+                            "inst,dde: putv scor 0,dde: putv scor 1,dde: putv scor 2,dde: putv scor 3,dde: putv scor 4,endm");
+    if (written < 0 || written >= (int)sizeof(script)) {
+        script[sizeof(script) - 1] = '\0';
+        return FALSE;
     }
 
-    // Load the script into this page's macro holder and run it; the game writes its output into the sheet's
-    // shared 4 KB buffer (m_reply). Each number is read and the '|' after it skipped (length + 1).
-    // REVIEW-QUIRK R-SCO-05: ParseNumber only understands digits. If a counter were negative (the game's
-    // "alive" counter has no lower bound) the reply "-1|" would parse as 0 and shift the parsing by one
-    // character, so the following counters would be read from the wrong place.
-    // If the request fails, the previous values are kept; on the very first call m_scores[0..3] were never
-    // set (only m_scores[4] is cleared in OnInitDialog), so garbage would be drawn.
-    if (RunScript(script) && m_pSheet->RequestReply(m_macro)) {
-        remaining = 5;
+    int length = 0;
+    if (RunScript(script) && m_pSheet->RequestReply(m_macro) && m_pSheet->m_reply != NULL) {
         LPCSTR reply = (LPCSTR)m_pSheet->m_reply;
-        score = &m_scores[0];
-        do {
-            *score = ParseNumber(reply, &length);
-            reply += length + 1;
-            remaining--;
-            score++;
-        } while (remaining != 0);
+        for (int i = 0; i < 5 && *reply != '\0'; i++) {
+            m_scores[i] = ParseNumber(reply, &length);
+            reply += length;
+            if (*reply == '|')
+                reply++;
+        }
     }
 
     // The bars are only ever added to, never erased, so the graph is wiped only when the "alive" count went
@@ -634,113 +536,70 @@ BOOL CScorePage::UpdateScores()
     if (m_scores[3] < m_old[3])
         m_graph.m_pDIB->Fill(0xd6);
 
-    // Four digits of counter 0 (eggs hatched), least significant first, right to left. Larger values only
-    // show their last four digits.
-    value = m_scores[0];
-    pos.y = 0;
-    remaining = 4;
-    do {
-        m_digits.Draw(m_score0.m_pDIB, TRUE, &pos, NULL, value % 10);
-        value /= 10;
-        pos.x -= 10;
-        remaining--;
-    } while (remaining != 0);
-
-    // Counter 1: eggs laid.
-    value = m_scores[1];
-    remaining = 4;
-    pos.x = 30;
-    pos.y = 0;
-    do {
-        m_digits.Draw(m_score1.m_pDIB, TRUE, &pos, NULL, value % 10);
-        value /= 10;
-        pos.x -= 10;
-        remaining--;
-    } while (remaining != 0);
-
-    // Counter 2: creatures died.
-    value = m_scores[2];
-    remaining = 4;
-    pos.x = 30;
-    pos.y = 0;
-    do {
-        m_digits.Draw(m_score2.m_pDIB, TRUE, &pos, NULL, value % 10);
-        value /= 10;
-        pos.x -= 10;
-        remaining--;
-    } while (remaining != 0);
-
-    // Counter 3: creatures alive.
-    value = m_scores[3];
-    remaining = 4;
-    pos.x = 30;
-    pos.y = 0;
-    do {
-        m_digits.Draw(m_score3.m_pDIB, TRUE, &pos, NULL, value % 10);
-        value /= 10;
-        pos.x -= 10;
-        remaining--;
-    } while (remaining != 0);
+    CDIBStatic* boards[4] = {&m_score0, &m_score1, &m_score2, &m_score3};
+    for (int i = 0; i < 4; i++) {
+        POINT pos = {30, 0};
+        int value = (m_scores[i] < 0) ? 0 : m_scores[i];
+        for (int d = 0; d < 4; d++) {
+            m_digits.Draw(boards[i]->m_pDIB, TRUE, &pos, NULL, value % 10);
+            value /= 10;
+            pos.x -= 10;
+        }
+    }
 
     // Copy the four boards to the screen; then 8 digits of the combined score on the total board.
-    pos.x = 30;
     m_score2.Draw(NULL, 0, 0);
     m_score1.Draw(NULL, 0, 0);
     m_score3.Draw(NULL, 0, 0);
-    remaining = 8;
     m_score0.Draw(NULL, 0, 0);
 
-    value = GetCombinedScore();
-    do {
-        m_digits.Draw(m_total.m_pDIB, TRUE, &totalPos, NULL, value % 10);
-        value /= 10;
+    POINT totalPos = {72, 0};
+    int totalValue = GetCombinedScore();
+    for (int d = 0; d < 8; d++) {
+        m_digits.Draw(m_total.m_pDIB, TRUE, &totalPos, NULL, totalValue % 10);
+        totalValue /= 10;
         totalPos.x -= 10;
-        remaining--;
-    } while (remaining != 0);
+    }
 
     // The bar graph: row i (y = 10, 60, 110, 160) gets one bar of Score.spr frame i per unit of counter i, 30
-    // pixels apart starting at x = 10, at most 20 bars (x up to 580). The loop still counts on to the full
-    // value without drawing (harmless). Counter 4 (population sum) has no row.
-    i = 0;
-    // MapLabels has no visible effect (nothing reads m_labels).
+    // pixels apart starting at x = 10, at most 20 bars (x up to 580).
     MapLabels();
-    do {
+    POINT barPos = {10, 10};
+    for (int i = 0; i < 4; i++) {
         barPos.x = 10;
-        int k = 0;
-        if (0 < m_scores[i]) {
-            do {
-                if (k < 20) {
-                    m_bars.Draw(m_graph.m_pDIB, TRUE, &barPos, NULL, i);
-                    barPos.x += 30;
-                }
-                k++;
-            } while (k < m_scores[i]);
+        int bars = m_scores[i];
+        if (bars > 20)
+            bars = 20;
+        for (int k = 0; k < bars; k++) {
+            m_bars.Draw(m_graph.m_pDIB, TRUE, &barPos, NULL, i);
+            barPos.x += 30;
         }
         barPos.y += 50;
-        i++;
-    } while (i < 4);
+    }
 
     // HOUR: the game's total hours (g_tickCount / 36000); MINS: minutes within the hour.
-    // REVIEW-QUIRK R-SCO-06: if one of these RequestReply calls fails, the function returns early and the
-    // graph, the total board and the clock are not copied to the screen this time, and m_old[3] is not
-    // updated, although the score boards were already redrawn.
+    BOOL ok = TRUE;
     if (RunScript("dde: putv hour,endm")) {
-        if (!m_pSheet->RequestReply(m_macro))
-            return FALSE;
-        m_hours = ParseNumber((LPCSTR)m_pSheet->m_reply, &length);
+        if (m_pSheet->RequestReply(m_macro) && m_pSheet->m_reply != NULL) {
+            m_hours = ParseNumber((LPCSTR)m_pSheet->m_reply, &length);
+        } else {
+            ok = FALSE;
+        }
     }
 
     if (RunScript("dde: putv mins,endm")) {
-        if (!m_pSheet->RequestReply(m_macro))
-            return FALSE;
-        m_minutes = ParseNumber((LPCSTR)m_pSheet->m_reply, &length);
+        if (m_pSheet->RequestReply(m_macro) && m_pSheet->m_reply != NULL) {
+            m_minutes = ParseNumber((LPCSTR)m_pSheet->m_reply, &length);
+        } else {
+            ok = FALSE;
+        }
     }
 
     m_graph.Draw(NULL, 0, 0);
     m_total.Draw(NULL, 0, 0);
     DrawTime();
     m_old[3] = m_scores[3];
-    return TRUE;
+    return ok;
 }
 
 // Draws the game clock on the clock board: five hour digits right to left from x = 38, then the two
@@ -748,11 +607,17 @@ BOOL CScorePage::UpdateScores()
 // 0x00408980
 void CScorePage::DrawTime()
 {
+    if (m_clock.m_pDIB == NULL)
+        return;
+
     POINT hourPos = {38, 0};
     POINT minutePos = {70, 0};
     POINT tenPos = {60, 0};
-    int minutes = m_minutes;
-    int hours = m_hours;
+    int minutes = (m_minutes < 0) ? 0 : m_minutes;
+    int hours = (m_hours < 0) ? 0 : m_hours;
+
+    if (minutes > 99)
+        minutes = minutes % 60;
 
     for (int i = 5; i != 0; i--) {
         m_digits.Draw(m_clock.m_pDIB, TRUE, &hourPos, NULL, hours % 10);
@@ -769,24 +634,38 @@ void CScorePage::DrawTime()
 // 0x00408a60
 int CScorePage::GetCombinedScore()
 {
-    int score = m_scores[1] * 256 + m_scores[4];
-    if (score > 99998)
+    int laid = m_scores[1];
+    int pop = m_scores[4];
+    if (laid >= 391 && pop >= 0)
+        return 99999;
+    if (laid < 0)
+        laid = 0;
+    if (pop < 0)
+        pop = 0;
+    if (laid > 391 || pop > 99999)
+        return 99999;
+    int score = laid * 256 + pop;
+    if (score > 99999)
         score = 99999;
     return score;
 }
 
-// Sets the graph's scroll bar range to 0..graph width (700) and moves the thumb to the left end.
-// REVIEW-QUIRK R-SCO-07: the range should end at the graph width minus the visible width. As it is, the
-// thumb can be moved past the point where the graph's right edge is already visible; OnHScroll only
-// corrects the exact end position (700).
+// Sets the graph's scroll bar range to 0..max(0, graph width - visible width) and moves the thumb to the left end.
 // 0x00408a80
 void CScorePage::InitScrollBar()
 {
     CDIB* pDIB = m_graph.m_pDIB;
+    if (pDIB == NULL || pDIB->m_pBMI == NULL)
+        return;
+
     RECT rect;
     m_graphFrame.GetClientRect(&rect);
+    int visibleWidth = rect.right - rect.left;
     m_graphWidth = pDIB->m_pBMI->bmiHeader.biWidth;
-    m_scroll.SetScrollRange(0, m_graphWidth, TRUE);
+    int maxScroll = m_graphWidth - visibleWidth;
+    if (maxScroll < 0)
+        maxScroll = 0;
+    m_scroll.SetScrollRange(0, maxScroll, TRUE);
     m_scroll.SetScrollPos(0, TRUE);
 }
 
@@ -796,19 +675,23 @@ void CScorePage::InitScrollBar()
 // 0x00408ae0
 BOOL CScorePage::LoadPalette(RGBQUAD* pColors)
 {
+    if (pColors == NULL)
+        return FALSE;
+
     CRegistryHandler registry;
-    // REVIEW-BUG R-SCO-08: when the registry key cannot be opened this returns -1, which the caller treats
-    // as success (nonzero), so the graph is then built from an uninitialised colour table (random colours).
     if (!registry.Open("Gameware Development", "Creatures 1", "1.0"))
-        return -1;
+        return FALSE;
 
-    char path[0x60];
-    // REVIEW-BUG R-SCO-09: path holds 96 bytes; a "Palette Directory" value of 85 characters or more
-    // overflows it when "palette.dta" is appended (stack overwrite).
-    registry.GetString(TRUE, "Palette Directory", path, sizeof(path), "");
+    char dir[MAX_PATH] = "";
+    registry.GetString(TRUE, "Palette Directory", dir, sizeof(dir), "");
 
-    char name[] = "palette.dta";
-    strcat(path, name);
+    char path[MAX_PATH];
+    int n = _snprintf(path, sizeof(path), "%spalette.dta", dir);
+    if (n < 0 || n >= (int)sizeof(path)) {
+        path[sizeof(path) - 1] = '\0';
+        AfxMessageBox("Can not open data file.", MB_OK, 0);
+        return FALSE;
+    }
 
     CFile file;
     CFileException e;
@@ -818,15 +701,18 @@ BOOL CScorePage::LoadPalette(RGBQUAD* pColors)
         return FALSE;
     }
 
-    CArchive ar(&file, CArchive::load, 0x1000, NULL);
+    BYTE raw[256 * 3];
+    if (file.Read(raw, sizeof(raw)) != sizeof(raw)) {
+        file.Close();
+        AfxMessageBox("Can not read data file.", MB_OK, 0);
+        return FALSE;
+    }
+    file.Close();
+
     for (int i = 0; i < 256; i++) {
-        BYTE c;
-        ar >> c;
-        pColors[i].rgbRed = c << 2;
-        ar >> c;
-        pColors[i].rgbGreen = c << 2;
-        ar >> c;
-        pColors[i].rgbBlue = c << 2;
+        pColors[i].rgbRed = raw[i * 3 + 0] << 2;
+        pColors[i].rgbGreen = raw[i * 3 + 1] << 2;
+        pColors[i].rgbBlue = raw[i * 3 + 2] << 2;
         pColors[i].rgbReserved = 0;
     }
     return TRUE;
@@ -851,63 +737,82 @@ BOOL CScorePage::LoadDigitSprites()
     CFile file;
     CFileException e;
 
-    char name[0x40] = "AllNumbers.spr";
+    const char* name = "AllNumbers.spr";
     if (!file.Open(name, CFile::modeRead, &e)) {
         if (!e.ReportError(MB_OK, 0))
-            // The message says "create" although the file is being opened for reading (the same text in all three
-            // sprite loaders).
             AfxMessageBox("Can not create data file.", MB_OK, 0);
         return FALSE;
     }
 
-    CArchive ar(&file, CArchive::load, 0x1000, NULL);
-
-    // ar >> count (WORD, value unused), expanded inline
-    if (ar.m_lpBufMax < ar.m_lpBufCur + 2)
-        ar.FillBuffer((UINT)(ar.m_lpBufCur + 2 - ar.m_lpBufMax));
-    ar.m_lpBufCur += 2;
-    // ar >> m_spriteSize (DWORD), expanded inline
-    if (ar.m_lpBufMax < ar.m_lpBufCur + 4)
-        ar.FillBuffer((UINT)(ar.m_lpBufCur + 4 - ar.m_lpBufMax));
-    m_spriteSize = *(DWORD*)ar.m_lpBufCur;
-    ar.m_lpBufCur += 4;
-
-    // The page owns this block and frees it in OnDestroy; the frames only point into it.
-    // REVIEW-QUIRK R-SCO-10: the block size comes from the file and is trusted; the frames are read into
-    // it without checking that they fit.
-    m_digitBits = new BYTE[m_spriteSize];
-    if (m_digitBits == NULL)
+    DWORD fileLen = file.GetLength();
+    WORD count1 = 0, count2 = 0;
+    DWORD size1 = 0, size2 = 0;
+    if (fileLen < 12 ||
+        file.Read(&count1, sizeof(count1)) != sizeof(count1) ||
+        file.Read(&size1, sizeof(size1)) != sizeof(size1) ||
+        file.Read(&count2, sizeof(count2)) != sizeof(count2) ||
+        file.Read(&size2, sizeof(size2)) != sizeof(size2) ||
+        size1 == 0 || size1 > fileLen || size2 > size1) {
+        file.Close();
+        AfxMessageBox("Can not read data file.", MB_OK, 0);
         return FALSE;
+    }
+    file.Seek(6, CFile::begin);
 
-    m_digits.SerializeFrames(ar, m_digitBits);
-    // Flush on a loading archive pushes back any unread buffered bytes and empties the buffer. That is what
-    // lets the same CArchive object be reused below for the second file opened on the same CFile.
-    ar.Flush();
+    m_spriteSize = size1;
+    if (m_digitBits != NULL) {
+        ::operator delete(m_digitBits);
+        m_digitBits = NULL;
+    }
+    m_digitBits = new BYTE[m_spriteSize];
+    if (m_digitBits == NULL) {
+        file.Close();
+        return FALSE;
+    }
+
+    {
+        CArchive ar(&file, CArchive::load, 0x1000, NULL);
+        m_digits.SerializeFrames(ar, m_digitBits);
+        ar.Flush();
+    }
     file.Close();
 
-    char timeName[0x40] = "Time.spr";
+    const char* timeName = "Time.spr";
     if (!file.Open(timeName, CFile::modeRead, &e)) {
         if (!e.ReportError(MB_OK, 0))
             AfxMessageBox("Can not create data file.", MB_OK, 0);
         return FALSE;
     }
 
-    // The same header read again, now from Time.spr, through the archive left over from AllNumbers.spr
-    // (its buffer is empty, so the next read refills it from the newly opened file).
-    if (ar.m_lpBufMax < ar.m_lpBufCur + 2)
-        ar.FillBuffer((UINT)(ar.m_lpBufCur + 2 - ar.m_lpBufMax));
-    ar.m_lpBufCur += 2;
-    if (ar.m_lpBufMax < ar.m_lpBufCur + 4)
-        ar.FillBuffer((UINT)(ar.m_lpBufCur + 4 - ar.m_lpBufMax));
-    m_spriteSize = *(DWORD*)ar.m_lpBufCur;
-    ar.m_lpBufCur += 4;
-
-    m_blinkBits = new BYTE[m_spriteSize];
-    if (m_blinkBits == NULL)
+    fileLen = file.GetLength();
+    if (fileLen < 12 ||
+        file.Read(&count1, sizeof(count1)) != sizeof(count1) ||
+        file.Read(&size1, sizeof(size1)) != sizeof(size1) ||
+        file.Read(&count2, sizeof(count2)) != sizeof(count2) ||
+        file.Read(&size2, sizeof(size2)) != sizeof(size2) ||
+        size1 == 0 || size1 > fileLen || size2 > size1) {
+        file.Close();
+        AfxMessageBox("Can not read data file.", MB_OK, 0);
         return FALSE;
+    }
+    file.Seek(6, CFile::begin);
 
-    m_blinkSprite.SerializeFrames(ar, m_blinkBits);
-    ar.Flush();
+    m_spriteSize = size1;
+    if (m_blinkBits != NULL) {
+        ::operator delete(m_blinkBits);
+        m_blinkBits = NULL;
+    }
+    m_blinkBits = new BYTE[m_spriteSize];
+    if (m_blinkBits == NULL) {
+        file.Close();
+        return FALSE;
+    }
+
+    {
+        CArchive ar(&file, CArchive::load, 0x1000, NULL);
+        m_blinkSprite.SerializeFrames(ar, m_blinkBits);
+        ar.Flush();
+    }
     file.Close();
     return TRUE;
 }
@@ -939,11 +844,7 @@ BOOL CScorePage::LoadScoreSprite()
 // 0x00409230
 BOOL CScorePage::RunScript(LPCSTR script)
 {
-    if (m_macro == 0) {
-        m_scriptLoaded = FALSE;
-        return FALSE;
-    }
-    if (script == NULL) {
+    if (m_pSheet == NULL || m_macro == 0 || script == NULL) {
         m_scriptLoaded = FALSE;
         return FALSE;
     }
@@ -970,49 +871,55 @@ BOOL CScorePage::OnSetActive()
 // 0x004092a0
 void CScorePage::OnHScroll(UINT nSBCode, UINT nPos, CScrollBar* pScrollBar)
 {
+    if (pScrollBar == NULL) {
+        CPropertyPage::OnHScroll(nSBCode, nPos, pScrollBar);
+        return;
+    }
+
     RECT rect;
     m_graphFrame.GetClientRect(&rect);
+    int pageStep = rect.right - rect.left;
+    if (pageStep < 10)
+        pageStep = 10;
 
     int pos = pScrollBar->GetScrollPos();
-    int minPos, maxPos;
+    int minPos = 0, maxPos = 0;
     pScrollBar->GetScrollRange(&minPos, &maxPos);
 
     switch (nSBCode) {
+    case SB_LEFT:
+        pos = minPos;
+        break;
+    case SB_RIGHT:
+        pos = maxPos;
+        break;
     case SB_LINELEFT:
         pos -= 10;
-        if (pos <= minPos)
-            pos = minPos;
         break;
     case SB_LINERIGHT:
         pos += 10;
-        if (pos >= maxPos)
-            pos = maxPos;
         break;
-    // REVIEW-QUIRK R-SCO-11: a page click moves only 10 pixels, the same as an arrow click, and dragging the
-    // thumb (SB_THUMBTRACK) is ignored, so the graph only moves when the thumb is released.
     case SB_PAGELEFT:
-        pos -= 10;
-        if (pos <= minPos)
-            pos = minPos;
+        pos -= pageStep;
         break;
     case SB_PAGERIGHT:
-        pos += 10;
-        if (pos >= maxPos)
-            pos = maxPos;
+        pos += pageStep;
         break;
     case SB_THUMBPOSITION:
-        pos = nPos;
+    case SB_THUMBTRACK:
+        pos = (int)nPos;
         break;
     }
 
+    if (pos < minPos)
+        pos = minPos;
+    if (pos > maxPos)
+        pos = maxPos;
+
     pScrollBar->SetScrollPos(pos, TRUE);
 
-    // At the very end of the range, back off by the frame width so the last visible part of the graph is
-    // its right edge. Positions just short of 700 are not corrected (see InitScrollBar).
-    if (pos == 700)
-        pos = pos - rect.right + rect.left;
-
-    m_graph.Draw(&rect, pos, 0);
+    if (m_graph.m_pDIB != NULL)
+        m_graph.Draw(&rect, pos, 0);
 
     CPropertyPage::OnHScroll(nSBCode, nPos, pScrollBar);
 }
@@ -1021,28 +928,32 @@ void CScorePage::OnHScroll(UINT nSBCode, UINT nPos, CScrollBar* pScrollBar)
 // 0x004093a0
 void CScorePage::OnCmdClose()
 {
-    m_pSheet->OnClose();
+    if (m_pSheet != NULL)
+        m_pSheet->OnClose();
 }
 
-// Reads the decimal number at the start of s (digits only, no sign) and returns it; *length gets the
-// number of digits read, so the caller can step over the number and its separator.
+// Reads the signed decimal integer at the start of s and returns it; *length gets the number of
+// characters consumed, so the caller can step over the number and its separator.
 // 0x00404870
 int __cdecl CScorePage::ParseNumber(const char* s, int* length)
 {
-    int value = 0;
-    const char* p = s;
-    while (true) {
-        char c = *p;
-        bool isDigit = true;
-        if (c < '0' || '9' < c) {
-            isDigit = false;
-        }
-        if (!isDigit) {
-            break;
-        }
-        p = p + 1;
-        value = c - '0' + value * 10;
+    if (s == NULL) {
+        if (length != NULL)
+            *length = 0;
+        return 0;
     }
-    *length = p - s;
-    return value;
+    int value = 0;
+    int sign = 1;
+    const char* p = s;
+    if (*p == '-') {
+        sign = -1;
+        p++;
+    }
+    while (*p >= '0' && *p <= '9') {
+        value = (*p - '0') + value * 10;
+        p++;
+    }
+    if (length != NULL)
+        *length = (int)(p - s);
+    return value * sign;
 }

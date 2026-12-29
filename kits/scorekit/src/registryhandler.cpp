@@ -10,6 +10,7 @@
 // initializer (static object below; thunk 0x00404fb0), EH funclets 0x00405040 / 0x0040510e (the implicit CObject::~CObject
 // 0x00401300), the inline strcpy / strcat / strlen (rep movs / scas).
 #include <windows.h>
+#include <stdio.h>
 #include <string.h>
 #include "registryhandler.h"
 
@@ -54,64 +55,107 @@ CRegistryHandler::CRegistryHandler()
     m_company = NULL;
     m_product = NULL;
     m_version = NULL;
+    m_hMachine = NULL;
+    m_hUser = NULL;
 }
 
 // Destructor: closes both keys and frees the name copies.
 // 0x00405070
 CRegistryHandler::~CRegistryHandler()
 {
-    // CObject base (vtable +0x00), m_company +0x08, m_product +0x0c, m_version +0x10,
-    // m_hMachine +0x14, m_hUser +0x18. The vtable store, SEH frame and the
-    // ~CObject() call (funclet 0x0040510e) are compiler-generated.
-    // REVIEW-BUG R-SCO-29: m_hMachine and m_hUser are never initialised by the constructor, and OpenUser never
-    // sets m_hMachine. Whenever a key was not opened, RegCloseKey is called on a random value. Usually that
-    // just fails, but it could close an unrelated handle that happens to have that value.
-    RegCloseKey(m_hMachine);
-    RegCloseKey(m_hUser);
+    if (m_hMachine != NULL) {
+        RegCloseKey(m_hMachine);
+        m_hMachine = NULL;
+    }
+    if (m_hUser != NULL) {
+        RegCloseKey(m_hUser);
+        m_hUser = NULL;
+    }
     if (m_company != NULL) {
-        operator delete(m_company);   // Ordinal_731
+        ::operator delete(m_company);
+        m_company = NULL;
     }
     if (m_product != NULL) {
-        operator delete(m_product);   // Ordinal_731
+        ::operator delete(m_product);
+        m_product = NULL;
     }
     if (m_version != NULL) {
-        operator delete(m_version);   // Ordinal_731
+        ::operator delete(m_version);
+        m_version = NULL;
     }
+    m_valid = FALSE;
 }
 
-// Opens the key under HKCU (creating it if needed, full access) and under HKLM (read only). Both must
-// succeed. Used for the game's own key "Gameware Development\Creatures 1\1.0".
-// The 128-byte key buffer is enough for the fixed names used by the kit.
+// Opens the key under HKCU (creating it if needed, full access) and under HKLM (KEY_ALL_ACCESS, falling
+// back to KEY_READ). Succeeds if either key opens (so a missing HKLM key no longer hides HKCU).
 // 0x00405120
 BOOL CRegistryHandler::Open(LPCSTR company, LPCSTR product, LPCSTR version)
 {
-    m_company = new char[strlen(company) + 1];
-    if (m_company != NULL)
-        strcpy(m_company, company);
-    m_product = new char[strlen(product) + 1];
-    if (m_product != NULL)
-        strcpy(m_product, product);
-    m_version = new char[strlen(version) + 1];
-    if (m_version != NULL)
-        strcpy(m_version, version);
-    if (m_company != NULL && m_product != NULL && m_version != NULL) {
-        char key[128];
-        DWORD disposition;
-        strcpy(key, "SOFTWARE\\");
-        strcat(key, m_company);
-        strcat(key, "\\");
-        strcat(key, m_product);
-        strcat(key, "\\");
-        strcat(key, m_version);
-        // REVIEW-QUIRK R-SCO-30: if HKCU works but HKLM does not (the game was never installed for the machine),
-        // the whole Open fails, so even the per-user settings are unavailable; the HKCU handle stays open until
-        // the destructor.
-        if (RegCreateKeyExA(HKEY_CURRENT_USER, key, 0, (LPSTR)"", REG_OPTION_NON_VOLATILE, KEY_ALL_ACCESS, NULL, &m_hUser,
-                            &disposition) == ERROR_SUCCESS &&
-            RegOpenKeyExA(HKEY_LOCAL_MACHINE, key, 0, KEY_READ, &m_hMachine) == ERROR_SUCCESS) {
-            m_valid = TRUE;
-            return TRUE;
+    if (m_hMachine != NULL) {
+        RegCloseKey(m_hMachine);
+        m_hMachine = NULL;
+    }
+    if (m_hUser != NULL) {
+        RegCloseKey(m_hUser);
+        m_hUser = NULL;
+    }
+    if (m_company != NULL) {
+        ::operator delete(m_company);
+        m_company = NULL;
+    }
+    if (m_product != NULL) {
+        ::operator delete(m_product);
+        m_product = NULL;
+    }
+    if (m_version != NULL) {
+        ::operator delete(m_version);
+        m_version = NULL;
+    }
+    m_valid = FALSE;
+
+    if (company == NULL || product == NULL || version == NULL) {
+        return FALSE;
+    }
+
+    size_t cLen = strlen(company) + 1;
+    size_t pLen = strlen(product) + 1;
+    size_t vLen = strlen(version) + 1;
+    m_company = new char[cLen];
+    m_product = new char[pLen];
+    m_version = new char[vLen];
+    if (m_company == NULL || m_product == NULL || m_version == NULL) {
+        return FALSE;
+    }
+    memcpy(m_company, company, cLen);
+    memcpy(m_product, product, pLen);
+    memcpy(m_version, version, vLen);
+
+    char key[MAX_PATH];
+    int n = _snprintf(key, sizeof(key), "SOFTWARE\\%s\\%s\\%s", m_company, m_product, m_version);
+    if (n < 0 || n >= (int)sizeof(key)) {
+        key[sizeof(key) - 1] = '\0';
+        return FALSE;
+    }
+
+    DWORD disposition = 0;
+    BOOL hasUser = (RegCreateKeyExA(HKEY_CURRENT_USER, key, 0, (LPSTR)"", REG_OPTION_NON_VOLATILE,
+                                    KEY_ALL_ACCESS, NULL, &m_hUser, &disposition) == ERROR_SUCCESS);
+    if (!hasUser) {
+        m_hUser = NULL;
+    }
+
+    BOOL hasMachine = (RegOpenKeyExA(HKEY_LOCAL_MACHINE, key, 0, KEY_ALL_ACCESS, &m_hMachine) == ERROR_SUCCESS);
+    if (!hasMachine) {
+        m_hMachine = NULL;
+        hasMachine = (RegOpenKeyExA(HKEY_LOCAL_MACHINE, key, 0, KEY_READ, &m_hMachine) == ERROR_SUCCESS);
+        if (!hasMachine) {
+            m_hMachine = NULL;
         }
+    }
+
+    if (hasUser || hasMachine) {
+        m_valid = TRUE;
+        return TRUE;
     }
     return FALSE;
 }
@@ -120,36 +164,59 @@ BOOL CRegistryHandler::Open(LPCSTR company, LPCSTR product, LPCSTR version)
 // 0x004053a0
 BOOL CRegistryHandler::OpenUser(LPCSTR company, LPCSTR product, LPCSTR version)
 {
-    DWORD disposition;
-    char key[128];
-
-    m_company = new char[strlen(company) + 1];
+    if (m_hMachine != NULL) {
+        RegCloseKey(m_hMachine);
+        m_hMachine = NULL;
+    }
+    if (m_hUser != NULL) {
+        RegCloseKey(m_hUser);
+        m_hUser = NULL;
+    }
     if (m_company != NULL) {
-        strcpy(m_company, company);
+        ::operator delete(m_company);
+        m_company = NULL;
     }
-    m_product = new char[strlen(product) + 1];
     if (m_product != NULL) {
-        strcpy(m_product, product);
+        ::operator delete(m_product);
+        m_product = NULL;
     }
-    m_version = new char[strlen(version) + 1];
     if (m_version != NULL) {
-        strcpy(m_version, version);
+        ::operator delete(m_version);
+        m_version = NULL;
+    }
+    m_valid = FALSE;
+
+    if (company == NULL || product == NULL || version == NULL) {
+        return FALSE;
     }
 
-    if (m_company != NULL && m_product != NULL && m_version != NULL) {
-        strcpy(key, "SOFTWARE\\");
-        strcat(key, m_company);
-        strcat(key, "\\");
-        strcat(key, m_product);
-        strcat(key, "\\");
-        strcat(key, m_version);
-
-        if (RegCreateKeyExA(HKEY_CURRENT_USER, key, 0, (LPSTR)"", REG_OPTION_NON_VOLATILE,
-                            KEY_ALL_ACCESS, NULL, &m_hUser, &disposition) == ERROR_SUCCESS) {
-            m_valid = TRUE;
-            return TRUE;
-        }
+    size_t cLen = strlen(company) + 1;
+    size_t pLen = strlen(product) + 1;
+    size_t vLen = strlen(version) + 1;
+    m_company = new char[cLen];
+    m_product = new char[pLen];
+    m_version = new char[vLen];
+    if (m_company == NULL || m_product == NULL || m_version == NULL) {
+        return FALSE;
     }
+    memcpy(m_company, company, cLen);
+    memcpy(m_product, product, pLen);
+    memcpy(m_version, version, vLen);
+
+    char key[MAX_PATH];
+    int n = _snprintf(key, sizeof(key), "SOFTWARE\\%s\\%s\\%s", m_company, m_product, m_version);
+    if (n < 0 || n >= (int)sizeof(key)) {
+        key[sizeof(key) - 1] = '\0';
+        return FALSE;
+    }
+
+    DWORD disposition = 0;
+    if (RegCreateKeyExA(HKEY_CURRENT_USER, key, 0, (LPSTR)"", REG_OPTION_NON_VOLATILE,
+                        KEY_ALL_ACCESS, NULL, &m_hUser, &disposition) == ERROR_SUCCESS) {
+        m_valid = TRUE;
+        return TRUE;
+    }
+    m_hUser = NULL;
     return FALSE;
 }
 
@@ -158,12 +225,15 @@ BOOL CRegistryHandler::OpenUser(LPCSTR company, LPCSTR product, LPCSTR version)
 // 0x00405610
 BOOL CRegistryHandler::Query(BOOL machine, LPCSTR name, BYTE* data, DWORD size)
 {
-    if (!m_valid) {
+    if (!m_valid || name == NULL || data == NULL) {
+        return FALSE;
+    }
+    HKEY key = machine ? m_hMachine : m_hUser;
+    if (key == NULL) {
         return FALSE;
     }
     DWORD cb = size;
-    HKEY key = machine ? m_hMachine : m_hUser;
-    DWORD type;
+    DWORD type = 0;
     return RegQueryValueExA(key, name, NULL, &type, data, &cb) == ERROR_SUCCESS;
 }
 
@@ -171,7 +241,7 @@ BOOL CRegistryHandler::Query(BOOL machine, LPCSTR name, BYTE* data, DWORD size)
 // 0x00405670
 BOOL CRegistryHandler::QueryInt(BOOL machine, LPCSTR name, int* value)
 {
-    if (!m_valid) {
+    if (!m_valid || value == NULL) {
         return FALSE;
     }
     return Query(machine, name, (BYTE*)value, 4);
@@ -181,53 +251,58 @@ BOOL CRegistryHandler::QueryInt(BOOL machine, LPCSTR name, int* value)
 // 0x004056a0
 BOOL CRegistryHandler::QueryPoint(BOOL machine, LPCSTR name, POINT* value)
 {
-    if (!m_valid) {
+    if (!m_valid || value == NULL) {
         return FALSE;
     }
     return Query(machine, name, (BYTE*)value, 8);
 }
 
-// Reads a string; if it is missing (or does not fit in the buffer), writes the default to the registry
-// and copies the default into the buffer.
-// REVIEW-QUIRK R-SCO-31: a stored string longer than the buffer counts as "missing", so it is replaced
-// by the default in the registry. For the HKLM key (opened read-only) the write back fails silently.
-// When the handler is not open the buffer is left untouched (callers must pre-fill it).
+// Reads a string; if missing, writes the default to the registry and copies it into buffer.
+// On ERROR_MORE_DATA the stored registry value is NOT overwritten; a truncated prefix is returned.
 // 0x004056d0
 void CRegistryHandler::GetString(BOOL machine, LPCSTR name, char* buffer, DWORD size, LPCSTR def)
 {
-    if (m_valid != 0) {
-        if (Query(machine, name, (BYTE*)buffer, size) == 0) {
-            SetString(machine, name, def);
-
-            // The two loops below are the compiler's inline strcpy(buffer, def): measure, then copy.
-            // inlined strlen (repne scasb), length includes the terminator
-            DWORD count = 0xffffffff;
-            const char* scan = def;
-            const char* next;
-            char c;
-            do {
-                next = scan;
-                if (count == 0) break;
-                count = count - 1;
-                next = scan + 1;
-                c = *scan;
-                scan = next;
-            } while (c != '\0');
-            count = ~count;
-
-            // inlined strcpy (rep movsd, then rep movsb)
-            const char* src = next - count;
-            for (DWORD words = count >> 2; words != 0; words = words - 1) {
-                *(DWORD*)buffer = *(const DWORD*)src;
-                src = src + 4;
-                buffer = buffer + 4;
-            }
-            for (DWORD rest = count & 3; rest != 0; rest = rest - 1) {
-                *buffer = *src;
-                src = src + 1;
-                buffer = buffer + 1;
-            }
+    if (buffer == NULL || size == 0) {
+        return;
+    }
+    if (!m_valid) {
+        return;
+    }
+    HKEY key = machine ? m_hMachine : m_hUser;
+    if (key != NULL && name != NULL) {
+        DWORD cb = size;
+        DWORD type = 0;
+        LONG err = RegQueryValueExA(key, name, NULL, &type, (BYTE*)buffer, &cb);
+        if (err == ERROR_SUCCESS) {
+            buffer[size - 1] = '\0';
+            return;
         }
+        if (err == ERROR_MORE_DATA) {
+            if (cb > size && cb <= 65536) {
+                char* tmp = new char[cb];
+                if (tmp != NULL) {
+                    DWORD cb2 = cb;
+                    if (RegQueryValueExA(key, name, NULL, &type, (BYTE*)tmp, &cb2) == ERROR_SUCCESS) {
+                        tmp[cb - 1] = '\0';
+                        lstrcpynA(buffer, tmp, (int)size);
+                        ::operator delete(tmp);
+                        return;
+                    }
+                    ::operator delete(tmp);
+                }
+            }
+            if (def != NULL)
+                lstrcpynA(buffer, def, (int)size);
+            else
+                buffer[0] = '\0';
+            return;
+        }
+    }
+    if (def != NULL) {
+        SetString(machine, name, def);
+        lstrcpynA(buffer, def, (int)size);
+    } else {
+        buffer[0] = '\0';
     }
 }
 
@@ -235,7 +310,7 @@ void CRegistryHandler::GetString(BOOL machine, LPCSTR name, char* buffer, DWORD 
 // 0x00405740
 void CRegistryHandler::GetInt(BOOL machine, LPCSTR name, int* value, int def)
 {
-    if (m_valid) {
+    if (m_valid && value != NULL) {
         if (!QueryInt(machine, name, value)) {
             SetInt(machine, name, def);
             *value = def;
@@ -247,7 +322,7 @@ void CRegistryHandler::GetInt(BOOL machine, LPCSTR name, int* value, int def)
 // 0x00405780
 void CRegistryHandler::GetPoint(BOOL machine, LPCSTR name, POINT* value, const POINT* def)
 {
-    if (m_valid) {
+    if (m_valid && value != NULL && def != NULL) {
         if (!QueryPoint(machine, name, value)) {
             SetPoint(machine, name, def);
             *value = *def;
@@ -259,20 +334,25 @@ void CRegistryHandler::GetPoint(BOOL machine, LPCSTR name, POINT* value, const P
 // 0x004057d0
 BOOL CRegistryHandler::SetString(BOOL machine, LPCSTR name, LPCSTR value)
 {
-    if (!m_valid)
+    if (!m_valid || name == NULL || value == NULL)
         return FALSE;
     HKEY key = machine ? m_hMachine : m_hUser;
-    return RegSetValueExA(key, name, 0, REG_SZ, (const BYTE*)value, strlen(value) + 1) == ERROR_SUCCESS;
+    if (key == NULL)
+        return FALSE;
+    return RegSetValueExA(key, name, 0, REG_SZ, (const BYTE*)value, (DWORD)strlen(value) + 1) == ERROR_SUCCESS;
 }
 
 // Writes a 4-byte integer (REG_DWORD).
 // 0x00405820
 BOOL CRegistryHandler::SetInt(BOOL machine, LPCSTR name, int value)
 {
-    if (!m_valid) {
+    if (!m_valid || name == NULL) {
         return FALSE;
     }
     HKEY key = machine ? m_hMachine : m_hUser;
+    if (key == NULL) {
+        return FALSE;
+    }
     return RegSetValueExA(key, name, 0, REG_DWORD, (const BYTE*)&value, 4) == ERROR_SUCCESS;
 }
 
@@ -280,9 +360,12 @@ BOOL CRegistryHandler::SetInt(BOOL machine, LPCSTR name, int value)
 // 0x00405860
 BOOL CRegistryHandler::SetPoint(BOOL machine, LPCSTR name, const POINT* value)
 {
-    if (!m_valid) {
+    if (!m_valid || name == NULL || value == NULL) {
         return FALSE;
     }
     HKEY key = machine ? m_hMachine : m_hUser;
+    if (key == NULL) {
+        return FALSE;
+    }
     return RegSetValueExA(key, name, 0, REG_BINARY, (const BYTE*)value, 8) == ERROR_SUCCESS;
 }

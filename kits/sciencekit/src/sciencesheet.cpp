@@ -104,6 +104,8 @@ const AFX_MSGMAP* CScienceSheet::GetMessageMap() const
 CScienceSheet::CScienceSheet(LPCSTR caption, CFont* font, CWnd* pParentWnd, UINT iSelectPage)
     : CPropSheet(caption, font, pParentWnd, iSelectPage)
 {
+    m_pagePaused = FALSE;
+    m_iconPaused = FALSE;
     InitSheet(font);
 }
 
@@ -162,8 +164,9 @@ BOOL CScienceSheet::OnInitDialog()
 void CScienceSheet::OnTimer(UINT nIDEvent)
 {
     // m_unknown220 is the UINT start-timer id at +0x220 declared in CPropSheet (src/propsheet.h); that header is locked, so the name stays.
-    if (m_unknown220 == nIDEvent) {
+    if (m_unknown220 != 0 && m_unknown220 == nIDEvent) {
         ::KillTimer(m_hWnd, nIDEvent);
+        m_unknown220 = 0;
         AddPages();
         return;
     }
@@ -261,14 +264,18 @@ BOOL CScienceSheet::IsSheetPaused()
 // 0x00408870
 void CScienceSheet::OnResume()
 {
-    ((CScienceKitApp*)AfxGetApp())->PlayMusic();
+    CScienceKitApp* app = (CScienceKitApp*)AfxGetApp();
+    if (app != NULL)
+        app->PlayMusic();
 }
 
 // The game paused the kit: stop the music.
 // 0x00408880
 void CScienceSheet::OnPause()
 {
-    ((CScienceKitApp*)AfxGetApp())->StopMusic();
+    CScienceKitApp* app = (CScienceKitApp*)AfxGetApp();
+    if (app != NULL)
+        app->StopMusic();
 }
 
 // Pause state changed: flip the flag and freeze / unfreeze four pages (the
@@ -297,21 +304,25 @@ void CScienceSheet::OnPauseChange()
 void CScienceSheet::OnSize(UINT nType, int cx, int cy)
 {
     Default();
-    if (IsPaused()) {
+    if (nType == SIZE_MINIMIZED) {
+        if (!m_iconPaused) {
+            if (!IsPaused()) {
+                EnableAutoPause(TRUE);
+                OnPauseChange();
+                OnPause();
+                ShowPausedTitle();
+            }
+            m_iconPaused = TRUE;
+        }
         return;
     }
-    if (nType == SIZE_MINIMIZED && !m_iconPaused) {
-        EnableAutoPause(TRUE);
-        OnPauseChange();
-        ShowPausedTitle();
-        m_iconPaused = TRUE;
-    }
-    if (m_pagePaused == TRUE && nType != SIZE_MINIMIZED) {
-        if (!IsIconic()) {
+    if (m_iconPaused && !IsIconic()) {
+        m_iconPaused = FALSE;
+        if (!IsPaused()) {
             EnableAutoPause(FALSE);
             OnPauseChange();
+            OnResume();
             ShowTitle();
-            m_iconPaused = FALSE;
         }
     }
 }

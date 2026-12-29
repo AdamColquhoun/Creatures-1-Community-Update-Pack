@@ -16,6 +16,7 @@
 #include "object.h"
 #include "creature.h"
 #include "mapdata.h"
+#include "display.h"
 
 extern unsigned int g_tickCount;  // 0x004391b4 (src/sfcdoc.cpp)
 
@@ -113,18 +114,21 @@ Message* PopMessage()
     }
     if (!found)
         return NULL;
-    // REVIEW-QUIRK R-GC-59: the slot is marked free before the caller has handled the message it returns, so a
-    // delayed message posted while handling it (creatures post delayed speech messages) can reuse the same slot
-    // and overwrite the message still being processed.
+    // FIXED (R-GC-59): copy the delayed message to a small static ring before freeing its slot so a delayed
+    // message posted while handling it cannot overwrite the message currently being processed.
+    static Message s_poppedDelayed[8];
+    static int s_poppedIndex = 0;
+    Message* out = &s_poppedDelayed[s_poppedIndex];
+    s_poppedIndex = (s_poppedIndex + 1) & 7;
+    *out = g_delayedMessages[i];
     g_delayedMessageCount--;
     g_delayedMessages[i].m_delay = 0;
-    return &g_delayedMessages[i];
+    return out;
 }
 
 // Removes every queued message sent by or to the given object, so no message is delivered to, or names, it
-// after it is gone. Its only caller is Creature::Kill: other objects, and the world switch (SFCDoc::
-// DeleteContents), leave their messages queued (QUIRK-7). The ring is compacted in place, walking from the
-// newest message back to the oldest and sliding the kept ones towards the head.
+// after it is gone. Called by Object::Kill, Object::~Object and Creature::Kill (QUIRK-7). The ring is
+// compacted in place, walking from the newest message back to the oldest and sliding the kept ones towards the head.
 // 0x004070d0
 void PurgeMessages(Object* object)
 {
@@ -146,11 +150,11 @@ void PurgeMessages(Object* object)
             if (from < g_messages)
                 from = g_messages + 39;
         } while (more);
-        // REVIEW-BUG R-GC-60: when the head is at slot 0 (it has just wrapped round) and every queued message is
-        // removed, "to" is still slot 39, so the tail becomes one past the end of the ring (g_messages + 40, which
-        // is g_delayedMessages[0]). The next PopMessage then delivers that bogus entry as a message, with whatever
-        // target it holds (possibly NULL or a deleted object), before wrapping. PurgeStimuli has the same flaw.
-        g_messageTail = to + 1;
+        // FIXED (R-GC-60): wrap tail back to g_messages when head is at slot 0 and every message was purged.
+        Message* newTail = to + 1;
+        if (newTail >= g_messages + 40)
+            newTail = g_messages;
+        g_messageTail = newTail;
     }
     if (g_delayedMessageCount > 0) {
         for (int i = 0; i < 40; i++) {
@@ -167,6 +171,8 @@ void PurgeMessages(Object* object)
 // 0x004071a0
 void PostMessageToCreatures(Object* from, int type, int param1, int param2, int delay)
 {
+    if (from == NULL)
+        return;
     for (int i = 0; i < g_creatures.GetSize(); i++) {
         Creature* creature = (Creature*)g_creatures[i];
         if (from != creature && creature->CanSee(from))
@@ -178,6 +184,8 @@ void PostMessageToCreatures(Object* from, int type, int param1, int param2, int 
 // 0x00407200
 void PostMessageToCreaturesInEarshot(Object* from, int type, int param1, int param2, int delay)
 {
+    if (from == NULL)
+        return;
     for (int i = 0; i < g_creatures.GetSize(); i++) {
         Creature* creature = (Creature*)g_creatures[i];
         if (from != creature && creature->CanHear(from))
@@ -190,7 +198,9 @@ void PostMessageToCreaturesInEarshot(Object* from, int type, int param1, int par
 // 0x00407260
 void PostMessageToTouchingCreatures(Object* from, int type, int param1, int param2, int delay)
 {
-    RECT rect, other, overlap;
+    if (from == NULL)
+        return;
+    RECT rect, other;
     from->GetRect(&rect);
     for (int i = 0; i < g_creatures.GetSize(); i++) {
         Creature* creature = (Creature*)g_creatures[i];
@@ -198,9 +208,8 @@ void PostMessageToTouchingCreatures(Object* from, int type, int param1, int para
             continue;
         if (!(from->m_attributes & 8) || creature->m_carrier != from) {
             creature->GetRect(&other);
-            // REVIEW-QUIRK R-GC-61: plain IntersectRect does not know that the world wraps round, unlike
-            // WorldRectsOverlap used elsewhere, so creatures on the other side of the left / right seam are missed.
-            if (!IntersectRect(&overlap, &rect, &other))
+            // FIXED (R-GC-61): use WorldRectsOverlap so creatures across the horizontal wrap seam are included.
+            if (!WorldRectsOverlap(&rect, &other))
                 continue;
         }
         PostObjectMessage(from, creature, type, param1, param2, delay);
@@ -246,7 +255,11 @@ void PurgeStimuli(Object* object)
         if (from < g_stimulusQueue)
             from = g_stimulusQueue + 39;
     } while (more);
-    g_stimulusTail = to + 1;
+    // FIXED (R-GC-60): wrap tail back to g_stimulusQueue when head is at slot 0 and every stimulus was purged.
+    Stimulus* newTail = to + 1;
+    if (newTail >= g_stimulusQueue + 40)
+        newTail = g_stimulusQueue;
+    g_stimulusTail = newTail;
 }
 
 // Gives one creature stimulus number `stimulus` (from its genome's list of 36 stimulus reactions) caused by the
@@ -254,10 +267,9 @@ void PurgeStimuli(Object* object)
 // 0x00407680
 void StimulateCreature(Object* object, Object* creature, int stimulus)
 {
-    // REVIEW-BUG R-GC-62: only the upper bound is checked (a negative number from a script indexes before
-    // m_stimuli), and creature is used without a NULL check (e.g. SND# WRIT with a 0 object, or a message whose
-    // sender is NULL).
-    if (stimulus < 36 && (creature->m_classifier & 0xff000000) == 0x04000000) {
+    // FIXED (R-GC-62): check creature != NULL and reject negative stimulus indices as well as >= 36.
+    if (creature != NULL && stimulus >= 0 && stimulus < 36 &&
+        (creature->m_classifier & 0xff000000) == 0x04000000) {
         ((Creature*)creature)->m_stimuli[stimulus].Post(object, creature);
     }
 }
@@ -266,7 +278,7 @@ void StimulateCreature(Object* object, Object* creature, int stimulus)
 // 0x004076c0
 void StimulateCreaturesThatSee(Object* object, int stimulus)
 {
-    if (stimulus >= 36)
+    if (object == NULL || stimulus < 0 || stimulus >= 36)
         return;
     for (int i = 0; i < g_creatures.GetSize(); i++) {
         Creature* creature = (Creature*)g_creatures[i];
@@ -279,7 +291,7 @@ void StimulateCreaturesThatSee(Object* object, int stimulus)
 // 0x00407720
 void StimulateCreaturesThatHear(Object* object, int stimulus)
 {
-    if (stimulus >= 36)
+    if (object == NULL || stimulus < 0 || stimulus >= 36)
         return;
     for (int i = 0; i < g_creatures.GetSize(); i++) {
         Creature* creature = (Creature*)g_creatures[i];
@@ -292,7 +304,7 @@ void StimulateCreaturesThatHear(Object* object, int stimulus)
 // 0x00407780
 void StimulateCreaturesTouching(Object* object, int stimulus)
 {
-    if (stimulus >= 36)
+    if (object == NULL || stimulus < 0 || stimulus >= 36)
         return;
     for (int i = 0; i < g_creatures.GetSize(); i++) {
         Creature* creature = (Creature*)g_creatures[i];

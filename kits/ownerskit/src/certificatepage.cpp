@@ -165,10 +165,11 @@ BOOL CCertificatePage::OnInitDialog()
     // from the game). If that is still empty, the kit's stored record of the selected moniker is used.
     CCreatureRegister* record = &m_pSheet->m_register;
     m_strings[0].operator=(record->m_strings[0]);
-    if (_mbscmp((const unsigned char*)(LPCSTR)m_strings[0], (const unsigned char*)"") == 0)
-        // ORIGINAL BUG (see header): FindRecord returns NULL for an unregistered moniker, and the loop
-        // below then reads through a NULL pointer.
+    if (_mbscmp((const unsigned char*)(LPCSTR)m_strings[0], (const unsigned char*)"") == 0) {
         record = m_pSheet->FindRecord(m_pSheet->ReadMoniker());
+        if (record == NULL)
+            return FALSE;
+    }
 
     for (int i = 0; i < 10; i++)
         m_strings[i].operator=(record->m_strings[i]);
@@ -223,11 +224,15 @@ BOOL CCertificatePage::Setup(COwnerSheet* sheet, LPCSTR title)
 // 0x0040ca90
 BOOL CCertificatePage::DrawCertificate()
 {
+    if (m_picture.m_hBitmap == NULL)
+        return FALSE;
+
     // A memory DC with the picture's bitmap selected into it: whatever is drawn here changes the
     // picture itself.
     CDC dc;
     CClientDC clientDC(this);
-    dc.CreateCompatibleDC(&clientDC);
+    if (!dc.CreateCompatibleDC(&clientDC))
+        return FALSE;
     HGDIOBJ oldBitmap = ::SelectObject(dc.m_hDC, m_picture.m_hBitmap);
     CFont* oldFont = dc.SelectObject(&m_font);
     dc.SetBkMode(TRANSPARENT);
@@ -252,9 +257,8 @@ BOOL CCertificatePage::DrawCertificate()
     CString motherName;
     CString fatherName;
 
-    // Uses | rather than ||, so all six comparisons are always made (harmless).
-    if ((decoded == "dad5") | (decoded == "dad4") | (decoded == "dad3") |
-        (decoded == "dad2") | (decoded == "dad1") | (decoded == "dad6"))
+    if (decoded == "dad5" || decoded == "dad4" || decoded == "dad3" ||
+        decoded == "dad2" || decoded == "dad1" || decoded == "dad6")
     {
         dc.TextOut(90, 141, unknown1);
         dc.TextOut(90, 165, unknown2);
@@ -263,7 +267,6 @@ BOOL CCertificatePage::DrawCertificate()
     {
         // SelectRecord(..., FALSE) only checks that the register has the parent; nothing is shown.
         if (m_pSheet->SelectRecord(mother, FALSE))
-        // ORIGINAL BUG (see header): GetRecordName returns a pointer into an already freed string.
             motherName = m_pSheet->GetRecordName(mother);
         else
             motherName = unregistered;
@@ -281,14 +284,15 @@ BOOL CCertificatePage::DrawCertificate()
     // character 5 (the space) is blanked too, and TrimLeft leaves just the date part.
     CString date(m_strings[4]);
     CString time("     ");
-    CString unused("    ");
+    int dateLen = date.GetLength();
     int i;
-    for (i = 0; i < 5; i++)
+    for (i = 0; i < 5 && i < dateLen; i++)
     {
         time.SetAt(i, date[i]);
         date.SetAt(i, ' ');
     }
-    date.SetAt(i, ' ');
+    if (i < dateLen)
+        date.SetAt(i, ' ');
     date.TrimLeft();
     dc.TextOut(90, 188, date);
     dc.TextOut(90, 258, time);
@@ -305,9 +309,9 @@ BOOL CCertificatePage::DrawCertificate()
 // 0x0040ced0
 void CCertificatePage::DecodeMoniker(LPCSTR hex, char* moniker)
 {
-    // The 0x5a is the reconstruction's stand-in for the original's uninitialised variable (header).
-    DWORD value = 0x5a;
-    sscanf(hex, "%lx", &value);
+    DWORD value = 0;
+    if (hex == NULL || sscanf(hex, "%lx", &value) != 1)
+        value = 0;
     int n = 4;
     do {
         *moniker = (char)value;
@@ -337,7 +341,8 @@ BOOL CCertificatePage::OnSetActive()
 // 0x0040cf30
 void CCertificatePage::PostNcDestroy()
 {
-    m_font.Detach();
+    if (m_font.GetSafeHandle() != NULL)
+        m_font.DeleteObject();
     CPropertyPage::PostNcDestroy();
 }
 

@@ -188,11 +188,8 @@ CGallery::~CGallery()
 // Returns a gallery for these pictures: an existing one with the same file and first
 // picture is shared (its user count goes up); otherwise a new one is made. A locked
 // request always makes a new, private gallery.
-// REVIEW-BUG R-GE-23: the search compares only the file and the first picture
-// number, not count, and does not skip private (locked) galleries. Asking for more
-// pictures than an existing gallery holds returns the smaller gallery, and drawing
-// picture numbers past its end reads outside the m_images array. An ordinary
-// request can also share a blackboard's or bubble's private, drawn-on copy.
+// FIXED (R-GE-23): require m_count >= count and skip locked (private, drawn-on)
+// galleries when sharing a cached gallery.
 // 0x00413680
 CGallery* CGallery::Get(int fileId, int index, int count, BOOL locked)
 {
@@ -203,7 +200,10 @@ CGallery* CGallery::Get(int fileId, int index, int count, BOOL locked)
         if (0 < g_galleries.m_nSize) {
             do {
                 gallery = (CGallery*)*p;
-                if (gallery->m_fileId == fileId && gallery->m_index == index) {
+                BOOL isLocked = (gallery->m_count > 0 && gallery->m_images != NULL &&
+                                 (gallery->m_images[0].m_flags & CImage::BITS_LOCKED) != 0);
+                if (!isLocked && gallery->m_fileId == fileId && gallery->m_index == index &&
+                    gallery->m_count >= count) {
                     gallery->m_refCount = gallery->m_refCount + 1;
                     return gallery;
                 }

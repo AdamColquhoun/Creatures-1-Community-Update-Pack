@@ -28,10 +28,32 @@
 // 0x0040402d / 0x0040403f (ShowTitle's two CStrings), and the inline copies 0x00404140 .. 0x004042c7 (~CException, ~CWaitCursor,
 // ~COleException with their scalar deleting destructors and funclets; the CException / COleException vtables 0x004089f8 / 0x004089d8).
 #include <windows.h>
+#include <stdio.h>
 #include <string.h>
 #include "overviewsheet.h"
 #include "detailspage.h"
 #include "optionspage.h"
+
+enum { OBS_REPLY_BUFFER_SIZE = 16384 };
+
+static char* ResizeReplyBuffer(char* oldBuf, UINT minSize)
+{
+    if (oldBuf != NULL && ::SysStringByteLen((BSTR)oldBuf) >= minSize)
+        return oldBuf;
+    char* newBuf = (char*)::SysAllocStringByteLen(NULL, minSize);
+    if (newBuf == NULL)
+        return oldBuf;
+    newBuf[0] = '\0';
+    if (oldBuf != NULL) {
+        UINT oldLen = ::SysStringByteLen((BSTR)oldBuf);
+        UINT copyLen = (oldLen < minSize) ? oldLen : (minSize - 1);
+        if (copyLen > 0)
+            memcpy(newBuf, oldBuf, copyLen);
+        newBuf[copyLen] = '\0';
+        ::SysFreeString((BSTR)oldBuf);
+    }
+    return newBuf;
+}
 
 // RE_CLASS(COverviewSheet)
 // RE_HOOK(GetRuntimeClass, 0x00403020)
@@ -135,15 +157,23 @@ COverviewSheet::COverviewSheet(LPCSTR caption, CFont* font, CWnd* pParentWnd, UI
     m_alertBirth = TRUE;
     m_warnLevel = 25;
     m_ignoreActivate = TRUE;
-    // m_buffer, m_closing, m_quitCode and m_timerId are not set here (see R-OBS-05).
+    m_timerId = 0;
+    m_buffer = NULL;
+    m_closing = FALSE;
+    m_macro = 0;
+    m_quitCode = 6;
     m_detailsPage = new CDetailsPage;
     m_optionsPage = new COptionsPage;
 }
 
-// Destructor: empty. The two pages made by the constructor are never deleted (see R-OBS-20).
+// Destructor: frees the two working pages created by the constructor (R-OBS-20).
 // 0x00403270
 COverviewSheet::~COverviewSheet()
 {
+    delete m_detailsPage;
+    m_detailsPage = NULL;
+    delete m_optionsPage;
+    m_optionsPage = NULL;
 }
 
 // Returns the message table.
@@ -210,9 +240,13 @@ BOOL COverviewSheet::FreeMacro(LONG macro)
 // 0x004034c0
 BOOL COverviewSheet::LoadScript(LONG macro, LPCSTR text)
 {
-    // No length or NULL check: m_buffer is 0x400 bytes, or NULL / garbage if OpenLink never allocated it
-    // (see R-OBS-05). The only caller passes the short GETB OVVD script.
-    strcpy(m_buffer, text);
+    if (m_buffer == NULL || text == NULL || m_sfc.m_lpDispatch == NULL)
+        return FALSE;
+    UINT bufLen = ::SysStringByteLen((BSTR)m_buffer);
+    size_t textLen = strlen(text);
+    if (bufLen == 0 || textLen >= (size_t)bufLen)
+        return FALSE;
+    memcpy(m_buffer, text, textLen + 1);
     VARIANT macroVar;
     VARIANT scriptVar;
     macroVar.vt = VT_I4;
@@ -228,11 +262,18 @@ BOOL COverviewSheet::LoadScript(LONG macro, LPCSTR text)
 // 0x00403540
 BOOL COverviewSheet::SendMacro(LPCSTR script)
 {
+    if (m_buffer == NULL || script == NULL || m_sfc.m_lpDispatch == NULL)
+        return FALSE;
+    UINT bufLen = ::SysStringByteLen((BSTR)m_buffer);
+    size_t scriptLen = strlen(script);
+    if (bufLen == 0 || scriptLen >= (size_t)bufLen)
+        return FALSE;
+
     LONG macro = InitMacro(0, 0);
     if (macro == 0)
         return FALSE;
 
-    strcpy(m_buffer, script);
+    memcpy(m_buffer, script, scriptLen + 1);
 
     VARIANT macroVar;
     VARIANT scriptVar;
@@ -259,11 +300,13 @@ BOOL COverviewSheet::SendMacro(LPCSTR script)
 
 // Runs the holder's stored script (method 1) and lets the game write the reply text into the string
 // it is given. The kit runs in its own process, so the BSTR is copied to the game and back by COM;
-// the reply comes back as the VARIANT's (possibly new) string, which m_buffer then adopts. Its length
-// stays 0x400 bytes, so later strcpy calls still fit.
+// the reply comes back as the VARIANT's (possibly new) string, which m_buffer then adopts.
 // 0x00403600
 BOOL COverviewSheet::RequestReply(LONG macro)
 {
+    if (m_buffer == NULL || m_sfc.m_lpDispatch == NULL)
+        return FALSE;
+
     VARIANT macroVar;
     VARIANT request;
 
@@ -273,14 +316,22 @@ BOOL COverviewSheet::RequestReply(LONG macro)
     macroVar.lVal = macro;
     if (!m_sfc.RequestMacro(&macroVar, &request))
         return FALSE;
-    // LoadScript and SendMacro pass m_buffer the same way but do not re-read the pointer afterwards. That
-    // works because COM reallocates a same-size string in place in practice.
-    m_buffer = (char*)request.bstrVal;
+    if (request.vt == VT_BSTR) {
+        m_buffer = (char*)request.bstrVal;
+        if (m_buffer != NULL) {
+            UINT bufLen = ::SysStringByteLen((BSTR)m_buffer);
+            if (bufLen < OBS_REPLY_BUFFER_SIZE) {
+                m_buffer = ResizeReplyBuffer(m_buffer, OBS_REPLY_BUFFER_SIZE);
+            } else if (bufLen > 0) {
+                m_buffer[bufLen - 1] = '\0';
+            }
+        }
+    }
     return TRUE;
 }
 
-// Started by the 30 ms timer after the window appears: connects to the game, allocates the 1 KB
-// text buffer and adds the creature list and options pages (each told about the sheet).
+// Started by the 30 ms timer after the window appears: connects to the game, allocates a 16 KB
+// text buffer (R-OBS-03) and adds the creature list and options pages (each told about the sheet).
 // 0x00403660
 BOOL COverviewSheet::OpenLink()
 {
@@ -290,18 +341,37 @@ BOOL COverviewSheet::OpenLink()
         return FALSE;
 
     m_macro = 0;
-    // REVIEW-BUG R-OBS-03: only 1 KB for replies. GETB OVVD returns about 45 bytes plus the name for every
-    // creature in the world, '&'-separated, and the game writes it with strcat and no size check (game
-    // R-GC-13) into the copy of this string. With about 18-20 creatures, or fewer with long names, the
-    // game's copy overflows: heap corruption in Creatures.exe, not in the kit.
-    m_buffer = (char*)SysAllocStringByteLen(NULL, 0x400);
+    if (m_buffer != NULL) {
+        SysFreeString((BSTR)m_buffer);
+        m_buffer = NULL;
+    }
+    // R-OBS-03: 16 KB reply buffer prevents GETB OVVD from overflowing the game's copy of the BSTR.
+    m_buffer = (char*)SysAllocStringByteLen(NULL, OBS_REPLY_BUFFER_SIZE);
     if (m_buffer == NULL)
+        return FALSE;
+    m_buffer[0] = '\0';
+
+    if (m_optionsPage == NULL || m_detailsPage == NULL)
         return FALSE;
 
     AddPage(m_detailsPage);
-    m_detailsPage->Setup(this, m_optionsPage);
     AddPage(m_optionsPage);
     m_optionsPage->Setup(this);
+    m_detailsPage->Setup(this, m_optionsPage);
+
+    // Keep page pause flags synchronized with sheet state (R-OBS-07).
+    m_pagesPaused = m_paused || m_autoPaused || m_iconPaused;
+    if (m_detailsPage->m_paused != m_pagesPaused)
+        m_detailsPage->TogglePause();
+    if (m_optionsPage->m_paused != m_pagesPaused)
+        m_optionsPage->TogglePause();
+
+    // Restore the saved active page now that all pages exist (R-OBS-15).
+    int page = 0;
+    m_registry.GetInt(FALSE, "Page", &page, 0);
+    if (page < 0 || page >= 3)
+        page = 0;
+    SetActivePage(page);
     return TRUE;
 }
 
@@ -344,57 +414,48 @@ BOOL COverviewSheet::OnEvent1(BYTE* data, VARIANT* argument)
 // 0x004037f0
 BOOL COverviewSheet::OnEvent2(BYTE* data, VARIANT* argument)
 {
-    // REVIEW-BUG R-OBS-02: the game sends 8 when nothing is selected any more or when the SELECTED creature
-    // dies. This was copied from the per-creature kits (Injector: R-INJ-06). The Observation Kit watches
-    // every creature and works without a selection, but it shuts itself whenever the selected norn dies.
-    // That is exactly the moment its near-death warnings are about.
+    // R-OBS-02: event 2/8 means nothing selected or the selected creature died. The Observation Kit
+    // watches all creatures, so refresh the list instead of closing the kit.
     if (data[0] == 8) {
-        ::PostMessage(m_hWnd, WM_CLOSE, 0, 0);
+        if (m_detailsPage != NULL && m_detailsPage->m_hWnd != NULL && !m_closing) {
+            if (m_detailsPage->ReadCreatures())
+                m_detailsPage->RefreshList();
+        }
         return TRUE;
     }
     if (data[0] != 9) {
         return TRUE;
     }
-    // REVIEW-BUG R-OBS-07: while the window has auto-paused itself (see WindowProc), the game's pause
-    // toggle is dropped completely, so m_paused no longer matches the game. Pause the game while
-    // auto-paused, unpause it later, and the "play" event is taken as a pause: the list freezes and the
-    // title says paused while the game runs, until the next toggle.
-    if (m_autoPaused != 0) {
-        return TRUE;
-    }
-    if (m_paused == 0) {
-        if (!::IsIconic(m_hWnd)) {
-            OnPauseChange();
-        }
-        ShowPausedTitle();
-        m_paused = TRUE;
-        return TRUE;
-    }
-    if (!::IsIconic(m_hWnd)) {
+    // R-OBS-07: always track the game's pause state independently of auto-pause / minimize state.
+    m_paused = !m_paused;
+    BOOL wantPaused = m_paused || m_autoPaused || m_iconPaused;
+    if (wantPaused != m_pagesPaused) {
         OnPauseChange();
+    }
+    if (wantPaused) {
+        ShowPausedTitle();
+    } else {
         ShowTitle();
     }
-    m_paused = FALSE;
     return TRUE;
 }
 
-// WM_CLOSE (the system menu, the Options page's Close button, or event 2 / 8): tells the game to
-// close the kit's slot with APP: QUIT. Without a game link it just quits the program.
+// WM_CLOSE (the system menu, the Options page's Close button, or game release): tells the game to
+// close the kit's slot with APP: QUIT at most once (R-OBS-06). Without a game link it just quits.
 // 0x004038a0
 void COverviewSheet::OnClose()
 {
+    BOOL alreadyClosing = m_closing;
     m_closing = TRUE;
     if (m_sfc.m_lpDispatch != NULL) {
-        char macro[96];
-        // "inst,app: quit 6,endm" runs the game's CloseApplet(6): it releases this kit's CToolOLE and lowers
-        // the game's open-kit count. Releasing the last OLE object normally makes MFC destroy this window
-        // (AfxOleOnReleaseAllObjects), since the kit was started for automation.
-        // REVIEW-BUG R-OBS-06: the same also happens when the GAME closes the kit (its toolbar button). If an
-        // alert box is open then, the main window is disabled, MFC does not destroy it and the kit stays
-        // open, still polling. When the user closes it later, this sends APP: QUIT 6 for a slot the game has
-        // already closed: CloseApplet runs twice and the game's "at most 4 kits" counter drifts (as R-INJ-02).
-        wsprintf(macro, "inst,app: quit %d,endm", m_quitCode);
-        SendMacro(macro);
+        if (!alreadyClosing) {
+            char macro[96];
+            int n = _snprintf(macro, sizeof(macro), "inst,app: quit %d,endm", (int)m_quitCode);
+            if (n >= 0 && n < (int)sizeof(macro)) {
+                macro[sizeof(macro) - 1] = '\0';
+                SendMacro(macro);
+            }
+        }
     } else {
         WinHelp(0, HELP_QUIT);
         ::PostMessage(m_hWnd, WM_COMMAND, ID_APP_EXIT, 0);
@@ -420,6 +481,11 @@ int COverviewSheet::OnCreate(LPCREATESTRUCT lpCreateStruct)
 // 0x00403980
 void COverviewSheet::OnDestroy()
 {
+    if (m_timerId != 0 && m_hWnd != NULL) {
+        KillTimer(m_timerId);
+        m_timerId = 0;
+    }
+
     m_sfc.ReleaseDispatch();
 
     CRect rect;
@@ -451,10 +517,11 @@ void COverviewSheet::OnDestroy()
     m_registry.SetInt(FALSE, "Warn Level", m_warnLevel);
     m_registry.SetInt(FALSE, "Page", GetActiveIndex());
 
-    // REVIEW-BUG R-OBS-05: m_buffer is never initialised (the sheet comes from new). If OpenLink never got
-    // as far as the allocation (window closed within the first 30 ms, or Connect failed), this frees a
-    // garbage pointer. LoadScript / SendMacro would also strcpy into it, but they cannot run then.
-    SysFreeString((BSTR)m_buffer);
+    // R-OBS-05: m_buffer is initialized to NULL in the constructor and cleared after free.
+    if (m_buffer != NULL) {
+        SysFreeString((BSTR)m_buffer);
+        m_buffer = NULL;
+    }
 
     Default();
 }
@@ -490,13 +557,7 @@ BOOL COverviewSheet::OnInitDialog()
     m_registry.GetInt(FALSE, "Message Box", &m_messageBox, m_messageBox);
     m_registry.GetInt(FALSE, "Warn Level", &m_warnLevel, m_warnLevel);
 
-    int page = 0;
-    m_registry.GetInt(FALSE, "Page", &page, 0);
-    // REVIEW-QUIRK R-OBS-15: the saved page cannot be restored. Only the cover page exists at this point
-    // (the other two are added by OpenLink later), so selecting page 1 or 2 fails quietly and the kit
-    // always opens on the cover page. The "Page" value is saved on exit but has no effect.
-    SetActivePage(page);
-
+    // R-OBS-15: the saved active page is restored in OpenLink after the list and options pages exist.
     const CWnd* after = m_onTop ? &wndTopMost : &wndNoTopMost;
 
     // Only the right / bottom edges are clamped here; OnDestroy already kept the saved values non-negative.
@@ -516,11 +577,13 @@ BOOL COverviewSheet::OnInitDialog()
 // 0x00403c80
 void COverviewSheet::OnTimer(UINT nIDEvent)
 {
-    if (nIDEvent == m_timerId) {
+    if (m_timerId != 0 && nIDEvent == m_timerId) {
         KillTimer(m_timerId);
-        // REVIEW-QUIRK R-OBS-19: the result is ignored. If the link fails (after Connect's message box) the kit
-        // stays open showing just the cover page, with no list and no way to retry except closing it.
-        OpenLink();
+        m_timerId = 0;
+        // R-OBS-19: close cleanly if connecting to the game failed instead of stranding the cover page.
+        if (!OpenLink() && m_hWnd != NULL) {
+            ::PostMessage(m_hWnd, WM_CLOSE, 0, 0);
+        }
     }
     Default();
 }
@@ -605,48 +668,41 @@ BOOL COverviewSheet::GetMessageBox()
 // 0x00403da0
 LRESULT COverviewSheet::WindowProc(UINT message, WPARAM wParam, LPARAM lParam)
 {
-    if (!::IsIconic(m_hWnd) && !m_paused) {
-        // REVIEW-QUIRK R-OBS-16: here this is visible. Switching to the kit with the keyboard stops the creature
-        // list (and its alerts) and the title says paused, although the game runs on, until the mouse moves
-        // over the window. WM_CONTEXTMENU is tested twice below (harmless). Same code as R-INJ-08.
-        if (message == WM_ACTIVATE && !m_activatePaused && wParam == WA_ACTIVE) {
-            if (!m_ignoreActivate) {
-                OnPauseChange();
-                ShowPausedTitle();
-                m_autoPaused = TRUE;
-                m_activatePaused = TRUE;
-            } else {
-                m_ignoreActivate = FALSE;
-            }
-        }
-        if ((message == WM_LBUTTONDOWN || message == WM_CONTEXTMENU || message == WM_SYSCOMMAND ||
-             message == WM_MOUSEACTIVATE || message == WM_CONTEXTMENU ||
-             (message == WM_ACTIVATE && wParam == WA_CLICKACTIVE) ||
-             message == WM_MOUSEMOVE) && m_activatePaused) {
+    // R-OBS-16: do not auto-pause the monitoring kit on keyboard activation (Alt+Tab).
+    if (m_activatePaused &&
+        (message == WM_LBUTTONDOWN || message == WM_CONTEXTMENU || message == WM_SYSCOMMAND ||
+         message == WM_MOUSEACTIVATE || (message == WM_ACTIVATE && wParam == WA_CLICKACTIVE) ||
+         message == WM_MOUSEMOVE)) {
+        m_activatePaused = FALSE;
+        m_autoPaused = FALSE;
+        BOOL wantPaused = m_paused || m_iconPaused;
+        if (wantPaused != m_pagesPaused) {
             OnPauseChange();
-            ShowTitle();
-            m_activatePaused = FALSE;
-            m_autoPaused = FALSE;
+            if (wantPaused)
+                ShowPausedTitle();
+            else
+                ShowTitle();
         }
     }
     return CPropertySheet::WindowProc(message, wParam, lParam);
 }
 
-// TRUE while the game is paused (as far as the kit knows: see R-OBS-07).
+// TRUE while the game is paused.
 // 0x00403ea0
 BOOL COverviewSheet::IsPaused()
 {
     return m_paused;
 }
 
-// Flips the pause state of the sheet and both pages. A toggle, not a set: the callers must keep it in
-// step (game pause, minimise and activation all use it).
+// Flips the pause state of the sheet and both pages.
 // 0x00403eb0
 void COverviewSheet::OnPauseChange()
 {
     m_pagesPaused = !m_pagesPaused;
-    m_detailsPage->TogglePause();
-    m_optionsPage->TogglePause();
+    if (m_detailsPage != NULL && m_detailsPage->m_sheet != NULL)
+        m_detailsPage->TogglePause();
+    if (m_optionsPage != NULL && m_optionsPage->m_sheet != NULL)
+        m_optionsPage->TogglePause();
 }
 
 // Shows the title with the "paused" suffix (strings 0x67 + 0x74).
@@ -679,33 +735,20 @@ void COverviewSheet::ShowTitle()
 void COverviewSheet::OnSize(UINT nType, int cx, int cy)
 {
     Default();
-    if (!m_paused) {
-        if (nType == SIZE_MINIMIZED && !m_iconPaused) {
-            m_ignoreActivate = FALSE;
-            OnPauseChange();
-            ShowPausedTitle();
-            m_iconPaused = TRUE;
-        }
-        if (m_pagesPaused == TRUE && nType != SIZE_MINIMIZED) {
-            if (!IsIconic()) {
-                m_ignoreActivate = TRUE;
-                OnPauseChange();
-                ShowTitle();
-                m_iconPaused = FALSE;
-                return;
-            }
-        }
-    } else {
-        if (!m_pagesPaused) {
-            OnPauseChange();
-            ShowPausedTitle();
-        }
-        if (nType == SIZE_MINIMIZED) {
-            m_iconPaused = TRUE;
-            m_ignoreActivate = FALSE;
-            return;
-        }
+    if (nType == SIZE_MINIMIZED) {
+        m_iconPaused = TRUE;
+        m_ignoreActivate = FALSE;
+    } else if (!IsIconic()) {
+        if (m_iconPaused)
+            m_ignoreActivate = TRUE;
         m_iconPaused = FALSE;
-        m_ignoreActivate = TRUE;
+    }
+    BOOL wantPaused = m_paused || m_autoPaused || m_iconPaused;
+    if (wantPaused != m_pagesPaused) {
+        OnPauseChange();
+        if (wantPaused)
+            ShowPausedTitle();
+        else
+            ShowTitle();
     }
 }

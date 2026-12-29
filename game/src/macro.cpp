@@ -20,6 +20,7 @@
 // AFX_CLASSINIT initializer (static object below), EH unwind funclets 0x004164c5 / 0x0041681a / 0x00416adc /
 // 0x00416d19 / 0x00416e12 / 0x00416ec7 / 0x00416f2a / 0x0041717a / 0x00417345 / 0x004174d1 / 0x004175d0 / 0x004176b6.
 #include <windows.h>
+#include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include "macro.h"
@@ -86,6 +87,85 @@ int g_macroCount;       // 0x004394a0
 int g_scriptCount;      // 0x004394a4
 // Default EXEC register for new macros (EXEC is the object that "executes" a script; rarely used).
 Object* g_defaultExec;  // 0x004394a8
+
+// Output capacity of Macro::ExecuteToBuffer (matches DdeTopic::RunMacro's 0x1000-byte buffer).
+static const int kDdeOutputSize = 0x1000;
+
+static BOOL IsObjectKindOf(const Object* obj, const CRuntimeClass* target)
+{
+    if (obj == NULL || target == NULL)
+        return FALSE;
+    const CRuntimeClass* cls = obj->GetRuntimeClass();
+    while (cls != NULL) {
+        if (cls == target)
+            return TRUE;
+        cls = cls->m_pfnGetBaseClass != NULL ? cls->m_pfnGetBaseClass() : NULL;
+    }
+    return FALSE;
+}
+
+// Copies a bracketed [string] argument from ip into out, bounded to outSize bytes (always NUL-terminated),
+// and stops safely at '\0' if the closing ']' is missing.
+static void ReadStringBounded(char*& ip, char* out, int outSize)
+{
+    if (out != NULL && outSize > 0)
+        out[0] = '\0';
+    if (ip == NULL)
+        return;
+    if (*ip == '[')
+        ip++;
+    int written = 0;
+    while (*ip != ']' && *ip != '\0') {
+        if (out != NULL && written < outSize - 1) {
+            out[written++] = *ip;
+        }
+        ip++;
+    }
+    if (out != NULL && outSize > 0)
+        out[written] = '\0';
+    if (*ip == ']') {
+        ip++;
+        if (*ip != '\0')
+            ip++;
+    }
+}
+
+static void AppendDdeBytes(char*& out, int& outLen, const char* data, int len)
+{
+    if (out == NULL || data == NULL || len <= 0)
+        return;
+    int avail = (kDdeOutputSize - 1) - outLen;
+    if (avail <= 0)
+        return;
+    if (len > avail)
+        len = avail;
+    memcpy(out, data, (size_t)len);
+    out += len;
+    outLen += len;
+    *out = '\0';
+}
+
+static void AppendDdeString(char*& out, int& outLen, const char* text)
+{
+    if (text == NULL)
+        return;
+    AppendDdeBytes(out, outLen, text, (int)strlen(text));
+}
+
+// FIXED (R-GC-35): never delete a non-event macro (owned by DdeConversation / CMacroHolder) on fatal script error.
+static void StopMacro(Macro* macro)
+{
+    if (macro->m_deleteWhenDone != 0) {
+        macro->Kill();
+    } else {
+        macro->RemoveFromRunning();
+        if (macro->m_script != NULL) {
+            macro->m_ip = macro->m_script + strlen(macro->m_script);
+        } else {
+            macro->m_ip = NULL;
+        }
+    }
+}
 
 // MFC run-time type plumbing (IMPLEMENT_SERIAL boilerplate): lets the save-file loader create a Macro by name.
 static CRuntimeClass* __stdcall Macro_GetBaseClass()  // 0x004164d0
@@ -207,18 +287,27 @@ void Macro::Serialize(CArchive& ar)
             ar.FillBuffer(4 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
         m_scriptSize = *(DWORD*)ar.m_lpBufCur;
         ar.m_lpBufCur += 4;
+        if (m_scriptSize < 0)
+            m_scriptSize = 0;
 
         CString script;
         ar >> script;
 
+        int textLen = (int)strlen(script);
+        int allocSize = m_scriptSize;
+        if (allocSize < textLen + 1)
+            allocSize = textLen + 1;
         // +4 gives room for the ",endm" that SetScript may append (only matters if the macro is reused later).
-        m_script = new char[m_scriptSize + 4];
+        m_script = new char[allocSize + 4];
+        m_scriptSize = allocSize;
         strcpy(m_script, script);
 
         if (ar.m_lpBufCur + 4 > ar.m_lpBufMax)
             ar.FillBuffer(4 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
         int offset = *(DWORD*)ar.m_lpBufCur;
         ar.m_lpBufCur += 4;
+        if (offset < 0 || offset > textLen)
+            offset = textLen;
         m_ip = m_script + offset;
 
         int i = 20;
@@ -236,6 +325,8 @@ void Macro::Serialize(CArchive& ar)
             ar.FillBuffer(4 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
         int spOffset = *(DWORD*)ar.m_lpBufCur;
         ar.m_lpBufCur += 4;
+        if (spOffset < 0 || spOffset > 20)
+            spOffset = 0;
         m_sp = m_stack + spOffset;
 
         i = 10;
@@ -265,6 +356,8 @@ void Macro::Serialize(CArchive& ar)
             ar.FillBuffer(4 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
         int loopOffset = *(DWORD*)ar.m_lpBufCur;
         ar.m_lpBufCur += 4;
+        if (loopOffset < 0 || loopOffset > textLen)
+            loopOffset = 0;
         m_loopStart = m_script + loopOffset;
 
         if (ar.m_lpBufCur + 4 > ar.m_lpBufMax)
@@ -275,18 +368,18 @@ void Macro::Serialize(CArchive& ar)
 }
 
 // Called once per game tick: gives every running macro a turn to execute its script.
-// REVIEW-QUIRK R-GC-01: the loop index is not adjusted when a macro finishes and removes itself from
-// g_macros during its turn; the list shifts down, so the macro that moved into its slot is skipped this tick.
+// FIXED (R-GC-01): only advance i when the same macro is still at slot i after Run(), so removing a macro
+// (self or earlier) does not skip the macro that shifted into slot i.
 // 0x00416af0
 void Macro::RunAll()
 {
     int i = 0;
-    if (0 < g_macroCount) {
-        do {
-            Macro* macro = g_macros[i];
+    while (i < g_macroCount) {
+        Macro* macro = g_macros[i];
+        macro->Run();
+        if (i < g_macroCount && g_macros[i] == macro) {
             i++;
-            macro->Run();
-        } while (i < g_macroCount);
+        }
     }
 }
 
@@ -341,6 +434,7 @@ void Macro::KillOwnedBy(Object* owner)
 BOOL Macro::Fire(Object* owner, Object* from, DWORD classifier, BOOL force)
 {
     Macro* macro = NULL;
+    BOOL created = FALSE;
     int script;
     int exact = -1;
     int genus = -1;
@@ -400,8 +494,14 @@ found:
     if (macro == NULL || force != 0) {
         macro = NULL;
         Macro* memory = (Macro*)::operator new(sizeof(Macro));
-        if (memory != NULL)
+        if (memory != NULL) {
             macro = new (memory) Macro(TRUE);
+            created = TRUE;
+        }
+    }
+    if (macro == NULL) {
+        result = 0;
+        goto done;
     }
 
     // Scripts fired by nobody in particular run as if owned by the selected creature (g_pointer).
@@ -410,9 +510,13 @@ found:
         macro->m_owner = g_pointer;
     macro->m_from = from;
     macro->SetScript(g_scripts[script].text);
-    // REVIEW-BUG R-GC-02: if g_macros is full (320 entries), Start() shows a message and does not add the
-    // macro, which was just created with new: nothing ever deletes it, so it leaks (with its script copy).
-    macro->Start();
+    // FIXED (R-GC-02): if g_macros is full (320 entries), delete the newly allocated event macro instead of leaking it.
+    macro->Reset();
+    if (macro->AddToRunning()) {
+        macro->Run();
+    } else if (created) {
+        delete macro;
+    }
     result = 1;
 done:
     return result;
@@ -423,13 +527,20 @@ done:
 // 0x00416d40
 int Macro::ExecuteToBuffer(char* buffer)
 {
+    if (buffer == NULL) {
+        return 0;
+    }
     Reset();
     m_toBuffer = TRUE;
     m_deleteWhenDone = FALSE;
     m_output = buffer;
+    buffer[0] = '\0';
     Run();
     if (m_outputLength < 1) {
         return 0;
+    }
+    if (m_outputLength > kDdeOutputSize) {
+        m_outputLength = kDdeOutputSize;
     }
     // The last character written is the reply's final separator: it becomes the string terminator.
     buffer[m_outputLength - 1] = '\0';
@@ -508,19 +619,11 @@ void Macro::Kill()
 // 0x00416fd0
 void Macro::SetScript(const char* text)
 {
-    // The loops below are the compiler's inlined strlen / memcpy (x86 "repne scasb" and "rep movsd/movsb");
-    // len counts down from 0xffffffff, so ~len is the length including the terminator.
-    unsigned int len = 0xffffffff;
-    const char* p = text;
-    char c;
-    do {
-        if (len == 0) break;
-        len = len - 1;
-        c = *p;
-        p = p + 1;
-    } while (c != '\0');
+    if (text == NULL)
+        text = "";
+    size_t textLen = strlen(text);
     // length + 1 terminator + 5 spare bytes for ",endm" (5 characters; the old terminator is overwritten).
-    int newSize = ~len + 5;
+    int newSize = (int)textLen + 6;
     if (m_scriptSize < newSize) {
         operator delete(m_script);  // xpvalidate F07: MSVC 4 calls operator delete (MFC40 #731) unguarded for a type without a destructor
         char* buffer = new char[newSize];
@@ -529,99 +632,19 @@ void Macro::SetScript(const char* text)
         m_scriptSize = newSize;
     }
 
-    unsigned int copyLen = 0xffffffff;
-    const char* scan = text;
-    const char* end;
-    do {
-        end = scan;
-        if (copyLen == 0) break;
-        copyLen = copyLen - 1;
-        end = scan + 1;
-        c = *scan;
-        scan = end;
-    } while (c != '\0');
-    copyLen = ~copyLen;
-    const char* src = end - copyLen;
-    char* dst = m_script;
-    for (unsigned int n = copyLen >> 2; n != 0; n = n - 1) {
-        *(unsigned int*)dst = *(const unsigned int*)src;
-        src = src + 4;
-        dst = dst + 4;
-    }
-    for (unsigned int n = copyLen & 3; n != 0; n = n - 1) {
-        *dst = *src;
-        src = src + 1;
-        dst = dst + 1;
-    }
+    memcpy(m_script, text, textLen + 1);
 
     char* script = m_script;
     if (*script != '\0') {
-        // 0x6d646e65 is "endm" read as a little-endian int: are the last four characters "endm"?
-        // REVIEW-BUG R-GC-03: for a script of 1 to 3 characters this reads up to 3 bytes before the start of the
-        // buffer (heap memory that does not belong to it). Harmless in practice, but an out-of-bounds read.
-        if (*(int*)(script + (~len - 5)) != 0x6d646e65) {
-            unsigned int litLen = 0xffffffff;
-            const char* lit = ",endm";
-            const char* litEnd;
-            do {
-                litEnd = lit;
-                if (litLen == 0) break;
-                litLen = litLen - 1;
-                litEnd = lit + 1;
-                c = *lit;
-                lit = litEnd;
-            } while (c != '\0');
-            litLen = ~litLen;
-            int remaining = -1;
-            char* tail;
-            do {
-                tail = script;
-                if (remaining == 0) break;
-                remaining = remaining - 1;
-                tail = script + 1;
-                c = *script;
-                script = tail;
-            } while (c != '\0');
-            const char* from = litEnd - litLen;
-            char* to = tail - 1;
-            for (unsigned int n = litLen >> 2; n != 0; n = n - 1) {
-                *(unsigned int*)to = *(const unsigned int*)from;
-                from = from + 4;
-                to = to + 4;
-            }
-            for (unsigned int n = litLen & 3; n != 0; n = n - 1) {
-                *to = *from;
-                from = from + 1;
-                to = to + 1;
-            }
+        // FIXED (R-GC-03): require textLen >= 4 before checking the last four bytes for "endm" (0x6d646e65).
+        if (textLen < 4 || *(DWORD*)(script + textLen - 4) != 0x6d646e65) {
+            memcpy(script + textLen, ",endm", 6);
         }
         return;
     }
 
     // Empty script: it becomes just "endm".
-    unsigned int endLen = 0xffffffff;
-    const char* endLit = "endm";
-    const char* endLitEnd;
-    do {
-        endLitEnd = endLit;
-        if (endLen == 0) break;
-        endLen = endLen - 1;
-        endLitEnd = endLit + 1;
-        c = *endLit;
-        endLit = endLitEnd;
-    } while (c != '\0');
-    endLen = ~endLen;
-    const char* from = endLitEnd - endLen;
-    for (unsigned int n = endLen >> 2; n != 0; n = n - 1) {
-        *(unsigned int*)script = *(const unsigned int*)from;
-        from = from + 4;
-        script = script + 4;
-    }
-    for (unsigned int n = endLen & 3; n != 0; n = n - 1) {
-        *script = *from;
-        from = from + 1;
-        script = script + 1;
-    }
+    memcpy(script, "endm", 5);
 }
 
 // Starts (or restarts) the macro from the top: resets it, puts it on the running list and runs its first
@@ -720,6 +743,8 @@ char* Macro::FindScript(DWORD id)
 // 0x00417240
 void Macro::AddScript(DWORD id, const char* text)
 {
+    if (text == NULL)
+        return;
     int i = 0;
     if (0 < g_scriptCount) {
         do {
@@ -928,19 +953,12 @@ void Macro::LoadScripts(CArchive& ar)
 
 // Copies a bracketed string argument, e.g. [hello], from the script into out and steps past it.
 // On entry m_ip points at '['; afterwards it points past the closing ']' and the separator after it.
-// REVIEW-BUG R-GC-04: there is no length limit: a string longer than the caller's buffer (32 to 256 bytes,
-// all on the stack) overflows it, and a missing ']' runs on through memory. Script authors are trusted.
+// FIXED (R-GC-04): bounded copy via ReadStringBounded (callers inside macro.cpp pass their exact buffer sizes;
+// this public method defaults to 256 bytes and stops safely if ']' is missing).
 // 0x00418590
 void Macro::ReadString(char* out)
 {
-    m_ip++;
-    while (*m_ip != ']') {
-        *out = *m_ip;
-        m_ip++;
-        out++;
-    }
-    *out = '\0';
-    m_ip += 2;
+    ReadStringBounded(m_ip, out, 256);
 }
 
 // TRUE if any of this macro's object registers (OWNR, FROM, EXEC, _IT_, TARG) refers to the object.
@@ -983,13 +1001,12 @@ void Macro::ForgetObject(Object* object)
 // 0x0041bda0
 void Macro::Censor()
 {
+    if (m_script == NULL)
+        return;
     char* found = m_script;
     while ((found = strstr(found, "f**k")) != NULL) {
         strncpy(found, "mate", 4);
-        // Intentionally +5, not +4: this mirrors the original binary, so a
-        // directly following occurrence is skipped (and a match at the very
-        // end of the string steps one byte past the terminator).
-        found += 5;
+        found += 4;
     }
 }
 
@@ -1011,34 +1028,39 @@ void Macro::AppCommand()
 // 0x00419740
 void Macro::BlackboardCommand()
 {
-    // REVIEW-BUG R-GC-05: nothing checks that TARG really is a Blackboard (or is not NULL); on any other
-    // object these commands write into or call through unrelated memory.
-    Blackboard* board = (Blackboard*)m_targ;
+    // FIXED (R-GC-05): verify TARG is a non-NULL Blackboard before operating on it.
+    Blackboard* board = IsObjectKindOf(m_targ, RUNTIME_CLASS(Blackboard)) ? (Blackboard*)m_targ : NULL;
     DWORD token = *(DWORD*)m_ip;
     m_ip += 5;
     switch (token) {
     case 'tide': {  // edit
-        board->SetEditing(ReadValue());
+        int editing = ReadValue();
+        if (board != NULL)
+            board->SetEditing(editing);
         return;
     }
     case 'drow': {  // word: index, id, text
         int index = ReadValue();
         int id = ReadValue();
         char text[100];
-        ReadString(text);
-        // REVIEW-BUG R-GC-06: index is not range-checked (the board has 16 words), and the text may be up to the
-        // 99 characters ReadString allows, but each word slot is only 11 bytes: a long word overwrites the next
-        // words and then the word ids.
-        strcpy(board->m_words[index], text);
-        board->m_wordIds[index] = id;
+        ReadStringBounded(m_ip, text, (int)sizeof(text));
+        // FIXED (R-GC-06): range-check index (0..15) and copy at most 10 chars + NUL into the 11-byte word slot.
+        if (board != NULL && index >= 0 && index < 16) {
+            lstrcpynA(board->m_words[index], text, (int)sizeof(board->m_words[index]));
+            board->m_wordIds[index] = id;
+        }
         return;
     }
     case 'time': {  // emit
-        board->TellCreatures(ReadValue());
+        int withBubble = ReadValue();
+        if (board != NULL)
+            board->TellCreatures(withBubble);
         return;
     }
     case 'wohs': {  // show
-        board->Draw(ReadValue());
+        int withText = ReadValue();
+        if (board != NULL)
+            board->Draw(withText);
         return;
     }
     }
@@ -1060,23 +1082,34 @@ void Macro::SyntaxError(const char* type)
     }
     Censor();
     // Start the excerpt 20 (0x14) characters before the current position, but not before the script start.
-    char* start = m_ip - 0x14;
-    if (start < m_script) {
-        start = m_script;
+    const char* start = "";
+    char tok0 = ' ', tok1 = ' ', tok2 = ' ', tok3 = ' ';
+    if (m_script != NULL && m_ip != NULL) {
+        const char* p = m_ip - 0x14;
+        if (p < m_script) {
+            p = m_script;
+        }
+        start = p;
+        if (m_ip - m_script >= 5) {
+            tok0 = m_ip[-5];
+            tok1 = m_ip[-4];
+            tok2 = m_ip[-3];
+            tok3 = m_ip[-2];
+        }
     }
-    char portion[50] = "";
-    strncpy(portion, start, 0x30);
-    portion[49] = 0;
-    char text[200];
-    wsprintf(text,
+    char portion[50];
+    memset(portion, 0, sizeof(portion));
+    lstrcpynA(portion, start, 49);
+    char text[512];
+    _snprintf(text, sizeof(text),
              "A macro script contains a syntax error and will be aborted!\nToken: %c%c%c%c, Type: %s. Owning obj: %2.2d %2.2d %2.2d\nPortion of script: %s\n",
-             // m_ip has already moved past the bad token, so the token's four characters are at m_ip-5 .. m_ip-2.
-             (int)m_ip[-5], (int)m_ip[-4], (int)m_ip[-3], (int)m_ip[-2],
-             type,
-             classifier >> 24,
-             (classifier & 0xff0000) >> 16,
-             (classifier >> 8) & 0xff,
+             (int)tok0, (int)tok1, (int)tok2, (int)tok3,
+             type != NULL ? type : "",
+             (int)(classifier >> 24),
+             (int)((classifier & 0xff0000) >> 16),
+             (int)((classifier >> 8) & 0xff),
              portion);
+    text[sizeof(text) - 1] = '\0';
     StopWorldTimer();
     AfxMessageBox(text, MB_ICONEXCLAMATION, 0);
     StartWorldTimer();
@@ -1088,15 +1121,24 @@ void Macro::SyntaxError(const char* type)
 // 0x004183a0: assigns a CAOS lvalue. VARn and OBVn are matched on their first three characters (n is the top byte);
 // the rest are whole four-character tokens.
 void Macro::SetVariable(DWORD token, int value) {
-    // REVIEW-BUG R-GC-08: the digit is not checked: VAR followed by anything other than 0-9 writes outside the
-    // ten variables, and OBVn writes outside TARG's three object variables. Unlike ReadValue, OBVn here does not
-    // check that TARG is not NULL.
+    // FIXED (R-GC-08): range-check VARn (0..9) and OBVn (0..2), and NULL-check TARG / OWNR.
     if ((token & 0xffffff) == 0x726176) {  // "var"
-        m_vars[(token >> 24) - '0'] = value;
+        int idx = (int)((token >> 24) - '0');
+        if (idx < 0 || idx >= 10) {
+            SyntaxError("Lvalue");
+            return;
+        }
+        m_vars[idx] = value;
         return;
     }
     if ((token & 0xffffff) == 0x76626f) {  // "obv"
-        m_targ->m_objectVars[(token >> 24) - '0'] = value;
+        int idx = (int)((token >> 24) - '0');
+        if (idx < 0 || idx >= 3) {
+            SyntaxError("Lvalue");
+            return;
+        }
+        if (m_targ != NULL)
+            m_targ->m_objectVars[idx] = value;
         return;
     }
     switch (token) {
@@ -1109,33 +1151,41 @@ void Macro::SetVariable(DWORD token, int value) {
         g_view->m_worldWnd->m_maxViewSize.cx = value < 0x20a0 ? value : 0x2090;
         break;
     case 0x63657678:  // "xvec"
-        ((Vehicle*)m_targ)->m_velocityX = value;
+        if (IsObjectKindOf(m_targ, RUNTIME_CLASS(Vehicle)))
+            ((Vehicle*)m_targ)->m_velocityX = value;
         break;
     case 0x63657679:  // "yvec"
-        ((Vehicle*)m_targ)->m_velocityY = value;
+        if (IsObjectKindOf(m_targ, RUNTIME_CLASS(Vehicle)))
+            ((Vehicle*)m_targ)->m_velocityY = value;
         break;
     // OBJP is stored on the OWNER, not on TARG (it is a spare object-pointer slot per object).
     case 0x706a626f:  // "objp"
-        m_owner->m_value1e = (Object*)value;
+        if (m_owner != NULL)
+            m_owner->m_value1e = (Object*)value;
         break;
     // NORN makes the given creature the selected one (the creature the player is looking after).
     case 0x6e726f6e:  // "norn"
         g_doc->SelectCreature((Object*)value, TRUE);
         break;
     case 0x73616c63:  // "clas"
-        m_targ->m_classifier = value;
+        if (m_targ != NULL)
+            m_targ->m_classifier = value;
         break;
     case 0x72747461:  // "attr"
-        m_targ->m_attributes = (BYTE)value;
+        if (m_targ != NULL)
+            m_targ->m_attributes = (BYTE)value;
         break;
     case 0x76746361:  // "actv"
-        m_targ->m_value22 = (BYTE)value;
+        if (m_targ != NULL)
+            m_targ->m_value22 = (BYTE)value;
         break;
     case 0x73766f6d:  // "movs"
-        m_targ->m_movementStatus = (BYTE)value;
+        if (m_targ != NULL)
+            m_targ->m_movementStatus = (BYTE)value;
         break;
     case 0x79626162:  // "baby"
-        ((Creature*)m_targ)->m_child = value;
+        if (IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)))
+            ((Creature*)m_targ)->m_child = value;
         break;
     default:
         SyntaxError("Lvalue");
@@ -1153,7 +1203,7 @@ void Macro::SystemCommand()
     switch (token) {
     case 'dlrw': {  // wrld: open a world file
         char name[100];
-        ReadString(name);
+        ReadStringBounded(m_ip, name, (int)sizeof(name));
         g_app->OpenDocumentFile(name);
         return;
     }
@@ -1167,25 +1217,32 @@ void Macro::SystemCommand()
     case 'dnrg': {  // grnd column level
         int column = ReadValue();
         int level = ReadValue();
-        // REVIEW-BUG R-GC-10: the column is not range-checked, so a bad value writes outside the ground table.
-        g_mapData->m_ground[column] = level;
+        // FIXED (R-GC-10): range-check column against g_mapData->m_ground[0x105].
+        if (column >= 0 && column < 0x105) {
+            g_mapData->m_ground[column] = level;
+        }
         return;
     }
     case 'dnmc':  // cmnd id: a menu command to the main frame
         SendMessage(g_mainFrame->m_hWnd, WM_COMMAND, ReadValue(), 0);
         return;
-    // REVIEW-BUG R-GC-11: MoveWindow wants a width and a height, but it is given the right and bottom edges
-    // (left + width, top + height). Whenever left or top is not 0, the window comes out larger than asked.
+    // FIXED (R-GC-11): pass width and height (not right and bottom) to MoveWindow, clamped to screen size.
     case 'sopw': {  // wpos left top width height
         int left = ReadValue();
         int top = ReadValue();
-        int right = left + ReadValue();
-        int bottom = top + ReadValue();
-        if (right > GetSystemMetrics(SM_CXSCREEN))
-            right = GetSystemMetrics(SM_CXSCREEN);
-        if (bottom > GetSystemMetrics(SM_CYSCREEN))
-            bottom = GetSystemMetrics(SM_CYSCREEN);
-        g_mainFrame->MoveWindow(left, top, right, bottom, TRUE);
+        int width = ReadValue();
+        int height = ReadValue();
+        int maxW = GetSystemMetrics(SM_CXSCREEN);
+        int maxH = GetSystemMetrics(SM_CYSCREEN);
+        if (left + width > maxW)
+            width = maxW - left;
+        if (top + height > maxH)
+            height = maxH - top;
+        if (width < 0)
+            width = 0;
+        if (height < 0)
+            height = 0;
+        g_mainFrame->MoveWindow(left, top, width, height, TRUE);
         return;
     }
     case 'potw':  // wtop
@@ -1209,8 +1266,10 @@ void Macro::SystemCommand()
         return;
     }
     case 'tmac':  // camt: the camera on TARG
-        g_view->SuspendFollowing(TRUE);
-        g_view->m_worldWnd->JumpToObject(m_targ);
+        if (m_targ != NULL) {
+            g_view->SuspendFollowing(TRUE);
+            g_view->m_worldWnd->JumpToObject(m_targ);
+        }
         return;
     // REVIEW-QUIRK R-GC-12: ABRT (abort) does exactly the same as QUIT: it closes the whole game.
     case 'trba':  // abrt
@@ -1320,8 +1379,10 @@ void Macro::NewCommand()
         int dy = ReadValue();
         int pose = ReadValue();
         int plane = ReadValue();
-        ((CompoundObject*)m_targ)->AddPart(part, dx, dy, (BYTE)pose, plane);
-        m_part = part;
+        if (IsObjectKindOf(m_targ, RUNTIME_CLASS(CompoundObject))) {
+            ((CompoundObject*)m_targ)->AddPart(part, dx, dy, (BYTE)pose, plane);
+            m_part = part;
+        }
         return;
     }
     }
@@ -1330,9 +1391,7 @@ void Macro::NewCommand()
 
 // In plain words: DDE: commands, used by scripts that the kit applets send through DDE. They either change the
 // game (PUTB, HATC / NEGG / DIED / LIVE score counters, PANC) or append a text reply to m_output.
-// REVIEW-BUG R-GC-13: none of the replies checks the size of the output buffer (0x1000 bytes from
-// DdeTopic::RunMacro). GETB OVVD with many creatures, SCRP with a long script, or several replies in one
-// request can write past the end of the buffer.
+// FIXED (R-GC-13): all DDE reply writes are bounded against kDdeOutputSize (0x1000 bytes, matching DdeTopic::RunMacro).
 // 0x004185d0: DDE: commands, the replies to a DDE request (ExecuteToBuffer). GETB fills m_output and sets
 // m_outputLength to its length + 1; the others append "...|" at m_output and move it on.
 void Macro::DdeCommand()
@@ -1343,59 +1402,85 @@ void Macro::DdeCommand()
     // PUTB [text] DATA stores the creature's register text; PUTB [text] CNAM sets its name (string 1).
     case 'btup': {  // putb [text] data / cnam
         char text[256];
-        ReadString(text);
+        ReadStringBounded(m_ip, text, (int)sizeof(text));
         DWORD what = *(DWORD*)m_ip;
         m_ip += 5;
-        if (what == 'atad')
-            ((Creature*)m_targ)->SetRegisterText(text);
-        else if (what == 'manc')
-            ((Creature*)m_targ)->m_register.m_strings[1] = text;
+        if (IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature))) {
+            if (what == 'atad')
+                ((Creature*)m_targ)->SetRegisterText(text);
+            else if (what == 'manc')
+                ((Creature*)m_targ)->m_register.m_strings[1] = text;
+        }
         return;
     }
     // GETB replaces the whole buffer with one block of data about TARG (or about every creature).
     case 'bteg': {  // getb ovvd / data / monk / cnam / ctim
         DWORD what = *(DWORD*)m_ip;
         m_ip += 5;
+        if (m_output == NULL)
+            return;
+        char* outStart = m_output - m_outputLength;
+        m_output = outStart;
+        m_outputLength = 0;
+        *m_output = '\0';
         switch (what) {
-        case 'dvvo':  // every creature's status, '&' separated
-            m_outputLength = 0;
-            *m_output = '\0';
+        case 'dvvo': {  // every creature's status, '&' separated
             for (int i = 0; i < g_population.GetSize(); i++) {
+                Object* obj = (Object*)g_population[i];
+                if (!IsObjectKindOf(obj, RUNTIME_CLASS(Creature)))
+                    continue;
+                char line[2048];
+                line[0] = '\0';
+                ((Creature*)obj)->GetStatusText(line);
+                int lineLen = (int)strlen(line);
+                int need = lineLen + (m_outputLength != 0 ? 1 : 0);
+                if (m_outputLength + need >= kDdeOutputSize)
+                    break;
                 if (m_outputLength != 0) {
-                    strcat(m_output, "&");
-                    m_outputLength++;
+                    AppendDdeBytes(m_output, m_outputLength, "&", 1);
                 }
-                m_outputLength += ((Creature*)g_population[i])->GetStatusText(m_output);
+                AppendDdeBytes(m_output, m_outputLength, line, lineLen);
             }
-            m_outputLength = strlen(m_output) + 1;
+            if (m_outputLength < kDdeOutputSize)
+                m_outputLength++;
             break;
+        }
         case 'atad': {  // the register strings, '|' terminated
-            char* out = m_output;
-            *out = '\0';
+            if (!IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)))
+                break;
             for (int i = 0; i < 10; i++) {
-                strcat(out, ((Creature*)m_targ)->m_register.m_strings[i]);
-                strcat(out, "|");
+                AppendDdeString(m_output, m_outputLength, (const char*)((Creature*)m_targ)->m_register.m_strings[i]);
+                AppendDdeBytes(m_output, m_outputLength, "|", 1);
             }
-            m_outputLength = strlen(out) + 1;
+            if (m_outputLength < kDdeOutputSize)
+                m_outputLength++;
             break;
         }
         case 'knom':
-            wsprintf(m_output, "%lx", ((Creature*)m_targ)->m_moniker);
-            m_outputLength = strlen(m_output) + 1;
+            if (!IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)))
+                break;
+            _snprintf(outStart, kDdeOutputSize, "%lx", ((Creature*)m_targ)->m_moniker);
+            outStart[kDdeOutputSize - 1] = '\0';
+            m_outputLength = (int)strlen(outStart) + 1;
             break;
         case 'manc':
-            strcpy(m_output, ((Creature*)m_targ)->m_register.m_strings[1]);
-            m_outputLength = strlen(m_output) + 1;
+            if (!IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)))
+                break;
+            lstrcpynA(outStart, (const char*)((Creature*)m_targ)->m_register.m_strings[1], kDdeOutputSize);
+            m_outputLength = (int)strlen(outStart) + 1;
             break;
-        // REVIEW-QUIRK R-GC-14: 600 ticks are one game MINUTE (see the HOUR and MINS values in ReadValue), so this
-        // actually shows hours:minutes. Only the second field gets a leading zero (" 1:05"). It also adds
-        // length + 2 to m_outputLength, where every other reply sets strlen + 1: the reply is one byte too long.
-        case 'mitc': {  // the age as minutes:seconds
-            int seconds = ((Creature*)m_targ)->m_ageTicks / 600;
-            int length = wsprintf(m_output, "%2d:%2d", seconds / 60, seconds % 60);
-            if (m_output[length - 2] == ' ')
-                m_output[length - 2] = '0';
-            m_outputLength += length + 2;
+        // FIXED (R-GC-14): zero-pad minutes field cleanly and report exact length + 1 (not + 2).
+        case 'mitc': {  // the age as hours:minutes
+            if (!IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)))
+                break;
+            int minutes = ((Creature*)m_targ)->m_ageTicks / 600;
+            int n = _snprintf(outStart, kDdeOutputSize, "%2d:%02d", minutes / 60, minutes % 60);
+            if (n < 0 || n >= kDdeOutputSize) {
+                outStart[kDdeOutputSize - 1] = '\0';
+                m_outputLength = kDdeOutputSize;
+            } else {
+                m_outputLength = n + 1;
+            }
             break;
         }
         }
@@ -1412,18 +1497,21 @@ void Macro::DdeCommand()
         g_view->m_worldWnd->JumpToPointer();
         return;
     case 'drow': {  // word index: the blackboard word id and text
-        Blackboard* board = (Blackboard*)m_targ;
         int index = ReadValue();
-        int length = wsprintf(m_output, "%d|", board->m_wordIds[index]);
-        m_output += length;
-        m_outputLength += length;
-        char* word = board->m_words[index];
-        strcpy(m_output, word);
-        length = strlen(word);
-        m_output += length;
-        *m_output = '|';
-        m_output++;
-        m_outputLength += length + 1;
+        if (m_output == NULL || !IsObjectKindOf(m_targ, RUNTIME_CLASS(Blackboard)) || index < 0 || index >= 16)
+            return;
+        Blackboard* board = (Blackboard*)m_targ;
+        char tmp[32];
+        int n = _snprintf(tmp, sizeof(tmp), "%d|", board->m_wordIds[index]);
+        if (n > 0) {
+            if (n >= (int)sizeof(tmp))
+                n = (int)sizeof(tmp) - 1;
+            AppendDdeBytes(m_output, m_outputLength, tmp, n);
+        }
+        char word[11];
+        lstrcpynA(word, board->m_words[index], (int)sizeof(word));
+        AppendDdeString(m_output, m_outputLength, word);
+        AppendDdeBytes(m_output, m_outputLength, "|", 1);
         return;
     }
     case 'deid':  // died
@@ -1431,42 +1519,51 @@ void Macro::DdeCommand()
         theScore->Notify();
         return;
     // The 14 numbers are the selected creature's gene counts by gene type, for the Genetics kit.
-    // (g_pointer is assumed to be a creature here.)
     case 'eneg':  // gene: the selected creature's gene counts
-        if (g_pointer != NULL) {
+        if (m_output != NULL && IsObjectKindOf(g_pointer, RUNTIME_CLASS(Creature))) {
             int counts[14];
             ((Creature*)g_pointer)->GetGeneCounts(counts);
             for (int i = 0; i < 14; i++) {
-                int length = wsprintf(m_output, "%d|", counts[i]);
-                m_output += length;
-                m_outputLength += length;
+                char tmp[32];
+                int n = _snprintf(tmp, sizeof(tmp), "%d|", counts[i]);
+                if (n > 0) {
+                    if (n >= (int)sizeof(tmp))
+                        n = (int)sizeof(tmp) - 1;
+                    AppendDdeBytes(m_output, m_outputLength, tmp, n);
+                }
             }
         }
         return;
     // Used by the Science kit to draw the brain's lobes. Bytes are written raw, not as text.
-    case 'ebol': {  // lobe: the count, then x, y, width, height and flags of each lobe as bytes, then 0xff (length count * 4 + 1)
+    case 'ebol': {  // lobe: the count, then x, y, width, height and flags of each lobe as bytes, then 0xff
+        if (m_output == NULL || !IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)))
+            return;
         CBrain* brain = ((Creature*)m_targ)->m_brain;
+        if (brain == NULL)
+            return;
         int count = brain->m_lobeCount;
-        *m_output = (char)count;
-        m_output++;
+        if (count < 0)
+            count = 0;
+        if (count > 16)
+            count = 16;
+        int avail = kDdeOutputSize - m_outputLength;
+        if (avail < 2)
+            return;
+        if (count * 5 + 2 > avail)
+            count = (avail - 2) / 5;
+        *m_output++ = (char)count;
         for (int i = 0; i < count; i++) {
             Lobe* lobe = &brain->m_lobes[i];
-            *m_output = (char)lobe->m_x;
-            m_output++;
-            *m_output = (char)lobe->m_y;
-            m_output++;
-            *m_output = (char)lobe->m_width;
-            m_output++;
-            *m_output = (char)lobe->m_height;
-            m_output++;
-            *m_output = (char)lobe->m_neuronGene.m_flags;
-            m_output++;
+            *m_output++ = (char)lobe->m_x;
+            *m_output++ = (char)lobe->m_y;
+            *m_output++ = (char)lobe->m_width;
+            *m_output++ = (char)lobe->m_height;
+            *m_output++ = (char)lobe->m_neuronGene.m_flags;
         }
-        *m_output = (char)0xff;
-        // REVIEW-BUG R-GC-15: each lobe writes 5 bytes (x, y, width, height, flags), plus the count byte and the
-        // 0xff end marker, but the reported length is count * 4 + 1. The reply is cut short, and ExecuteToBuffer then
-        // overwrites the last byte it thinks belongs to the reply with a 0, inside the lobe data.
-        m_outputLength = count * 4 + 1;
+        *m_output++ = (char)0xff;
+        // FIXED (R-GC-15): report the exact byte count written (count * 5 + 2) so all lobe data is intact
+        // when ExecuteToBuffer replaces the trailing byte with '\0'.
+        m_outputLength += count * 5 + 2;
         return;
     }
     case 'ggen':  // negg
@@ -1482,10 +1579,16 @@ void Macro::DdeCommand()
         int lobe = ReadValue();
         int neuron = ReadValue();
         int type = ReadValue();
-        ((Creature*)m_targ)->m_brain->GetNeuronInfo(lobe, neuron, type, m_output);
-        int length = strlen(m_output);
-        m_output += length;
-        m_outputLength += length;
+        if (m_output == NULL || !IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)))
+            return;
+        CBrain* brain = ((Creature*)m_targ)->m_brain;
+        if (brain == NULL || lobe < 0 || lobe >= brain->m_lobeCount || (type != 0 && type != 1) ||
+            neuron < 0 || neuron >= brain->m_lobes[lobe].m_neuronCount)
+            return;
+        char tmp[256];
+        tmp[0] = '\0';
+        brain->GetNeuronInfo(lobe, neuron, type, tmp);
+        AppendDdeString(m_output, m_outputLength, tmp);
         return;
     }
     // Builds the script id from family, genus, species and event, and replies with that script's text.
@@ -1494,27 +1597,22 @@ void Macro::DdeCommand()
         id |= ReadValue() << 16;
         id |= ReadValue() << 8;
         id |= ReadValue();
+        if (m_output == NULL)
+            return;
         char* text = FindScript(id);
-        int length = 0;
         if (text != NULL) {
-            strcpy(m_output, text);
-            length = strlen(text);
-            m_output += length;
+            AppendDdeString(m_output, m_outputLength, text);
         }
-        *m_output = '|';
-        m_output++;
-        m_outputLength += length + 1;
+        AppendDdeBytes(m_output, m_outputLength, "|", 1);
         return;
     }
     case 'stup': {  // puts [text]
         char text[256];
-        ReadString(text);
-        strcpy(m_output, text);
-        int length = strlen(text);
-        m_output += length;
-        *m_output = '|';
-        m_output++;
-        m_outputLength += length + 1;
+        ReadStringBounded(m_ip, text, (int)sizeof(text));
+        if (m_output == NULL)
+            return;
+        AppendDdeString(m_output, m_outputLength, text);
+        AppendDdeBytes(m_output, m_outputLength, "|", 1);
         return;
     }
     // Width and height are single characters (bytes) in the script, each followed by a separator.
@@ -1524,21 +1622,33 @@ void Macro::DdeCommand()
         m_ip += 2;
         BYTE height = *m_ip;
         m_ip += 2;
+        if (m_output == NULL)
+            return;
+        char* outStart = m_output - m_outputLength;
+        m_output = outStart;
+        m_outputLength = 0;
         CString path = g_app->GetPath(0, TRUE);
         path += "temp.spr";
-        if (!g_doc->SaveObjectPicture(width, height, m_targ, path)) {
+        if (m_targ == NULL || !g_doc->SaveObjectPicture(width, height, m_targ, path)) {
             *m_output = '\0';
             m_outputLength = 0;
         } else {
-            strcpy(m_output, path);
-            m_outputLength = strlen(m_output) + 1;
+            lstrcpynA(outStart, (const char*)path, kDdeOutputSize);
+            m_outputLength = (int)strlen(outStart) + 1;
         }
         return;
     }
     case 'vtup': {  // putv value
-        int length = wsprintf(m_output, "%d|", ReadValue());
-        m_output += length;
-        m_outputLength += length;
+        int val = ReadValue();
+        if (m_output == NULL)
+            return;
+        char tmp[32];
+        int n = _snprintf(tmp, sizeof(tmp), "%d|", val);
+        if (n > 0) {
+            if (n >= (int)sizeof(tmp))
+                n = (int)sizeof(tmp) - 1;
+            AppendDdeBytes(m_output, m_outputLength, tmp, n);
+        }
         return;
     }
     }
@@ -1552,33 +1662,45 @@ void Macro::DdeCommand()
 // a variable, or a four-character rvalue (object, creature, world and time properties; most are 0 without TARG).
 int Macro::ReadValue()
 {
-    // Anything whose first character is at or below '9' is treated as a number (digits and '-').
-    // REVIEW-QUIRK R-GC-16: the digit loops accept any character >= '0' (letters too) as a digit, and stop at
-    // (and swallow) the first character below '0', normally the separator. "12ab" would parse as a strange number.
-    if (*m_ip <= '9') {
-        int value;
-        int c;
+    // FIXED (R-GC-16): accept only decimal digits '0'..'9' (and optional leading '-').
+    if ((*m_ip >= '0' && *m_ip <= '9') || *m_ip == '-') {
+        int value = 0;
         if (*m_ip == '-') {
             m_ip++;
-            value = '0' - *m_ip++;
-            while ((c = *m_ip++) >= '0')
-                value = value * 10 - c + '0';
+            while (*m_ip >= '0' && *m_ip <= '9') {
+                value = value * 10 - (*m_ip - '0');
+                m_ip++;
+            }
         } else {
-            value = *m_ip++ - '0';
-            while ((c = *m_ip++) >= '0')
-                value = value * 10 + c - '0';
+            while (*m_ip >= '0' && *m_ip <= '9') {
+                value = value * 10 + (*m_ip - '0');
+                m_ip++;
+            }
         }
+        if (*m_ip != '\0')
+            m_ip++;
         return value;
     }
     int token = *(int*)m_ip;
     m_ip += 5;
-    // See R-GC-08: the variable digit is not checked here either.
-    if ((token & 0xffffff) == 0x726176)  // "var"
-        return m_vars[(token >> 24) - '0'];
+    // FIXED (R-GC-08): range-check VARn (0..9) and OBVn (0..2).
+    if ((token & 0xffffff) == 0x726176) {  // "var"
+        int idx = (int)((token >> 24) - '0');
+        if (idx < 0 || idx >= 10) {
+            SyntaxError("Rvalue");
+            return 0;
+        }
+        return m_vars[idx];
+    }
     if ((token & 0xffffff) == 0x76626f) {  // "obv"
+        int idx = (int)((token >> 24) - '0');
+        if (idx < 0 || idx >= 3) {
+            SyntaxError("Rvalue");
+            return 0;
+        }
         if (m_targ == NULL)
             return 0;
-        return m_targ->m_objectVars[(token >> 24) - '0'];
+        return m_targ->m_objectVars[idx];
     }
     switch (token) {
     // GND# is the number of ground-level columns (0x105 = 261 entries); GNDW (below) is their spacing, 32 pixels.
@@ -1616,38 +1738,46 @@ int Macro::ReadValue()
     case 'cexe':  // exec
         return (int)m_exec;
     case 'cevx':  // xvec
-        if (m_targ == NULL)
+        if (!IsObjectKindOf(m_targ, RUNTIME_CLASS(Vehicle)))
             return 0;
         return ((Vehicle*)m_targ)->m_velocityX;
     case 'cevy':  // yvec
-        if (m_targ == NULL)
+        if (!IsObjectKindOf(m_targ, RUNTIME_CLASS(Vehicle)))
             return 0;
         return ((Vehicle*)m_targ)->m_velocityY;
     case 'daed':  // dead
-        if (m_targ == NULL)
+        if (!IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)))
             return 0;
         return ((Creature*)m_targ)->m_dead;
     // TOUC obj1 obj2: 1 if the two objects' rectangles overlap.
-    // REVIEW-BUG R-GC-17: neither object is checked for NULL (for example TOUC with an empty TARG or a 0
-    // variable): GetRect is called through a NULL pointer and the script crashes.
+    // FIXED (R-GC-17): NULL-check both objects before calling GetRect.
     case 'cuot':  // touc
         {
+        Object* obj1 = (Object*)ReadValue();
+        Object* obj2 = (Object*)ReadValue();
+        if (obj1 == NULL || obj2 == NULL)
+            return 0;
         RECT a, b;
-        ((Object*)ReadValue())->GetRect(&a);
-        ((Object*)ReadValue())->GetRect(&b);
+        obj1->GetRect(&a);
+        obj2->GetRect(&b);
         return WorldRectsOverlap(&a, &b) != 0;
     }
-    // REVIEW-BUG R-GC-18: GEND reads OWNR as a creature with no check that it is one (or that OWNR is not NULL);
-    // in a script owned by any other object it returns an unrelated byte.
+    // FIXED (R-GC-18): verify OWNR is a non-NULL Creature before reading m_sex.
     case 'dneg':  // gend
+        if (!IsObjectKindOf(m_owner, RUNTIME_CLASS(Creature)))
+            return 0;
         return ((Creature*)m_owner)->m_sex;
     case 'dien':  // neid
         if (m_targ == NULL)
             return 0;
         return m_targ->GetCategory();
-    // See R-GC-10: the column is not range-checked here either.
-    case 'dnrg':  // grnd
-        return g_mapData->m_ground[ReadValue()];
+    // FIXED (R-GC-10): range-check column against g_mapData->m_ground[0x105].
+    case 'dnrg': {  // grnd
+        int column = ReadValue();
+        if (column < 0 || column >= 0x105)
+            return 0;
+        return g_mapData->m_ground[column];
+    }
     case 'dniw':  // wind
         if (m_targ == NULL)
             return 0;
@@ -1660,7 +1790,7 @@ int Macro::ReadValue()
             return 0;
         return m_targ->GetPose(m_part);
     case 'egac':  // cage
-        if (m_targ == NULL)
+        if (!IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)))
             return 0;
         return ((Creature*)m_targ)->m_age;
     case 'hniw':  // winh
@@ -1705,8 +1835,8 @@ int Macro::ReadValue()
         {
         int room = ReadValue();
         int what = ReadValue();
-        // REVIEW-BUG R-GC-19: only the upper bound is checked; a negative room number reads before the room table.
-        if (room >= g_mapData->m_roomCount)
+        // FIXED (R-GC-19): reject negative room indices (and >= 40) as well as >= m_roomCount.
+        if (room < 0 || room >= g_mapData->m_roomCount || room >= 40)
             return 0;
         switch (what) {
         case 0:
@@ -1723,12 +1853,14 @@ int Macro::ReadValue()
     }
     // CHEM n: the level of chemical n in TARG's bloodstream. The biochemistry object keeps one 2-byte record per
     // chemical starting at offset 8; the first byte is the concentration (0-255).
-    // REVIEW-BUG R-GC-20: n is not range-checked (there are 256 chemicals); this also applies to DRIV below.
+    // FIXED (R-GC-20): range-check chemical (0..255) and biochemistry != NULL (and drive 0..15 below).
     case 'mehc':  // chem
         {
         int chemical = ReadValue();
+        if (chemical < 0 || chemical >= 256 || !IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)))
+            return 0;
         Creature* creature = (Creature*)m_targ;
-        if (creature == NULL || (creature->m_classifier & 0xff000000) != 0x4000000)
+        if (creature->m_biochemistry == NULL)
             return 0;
         return *((BYTE*)creature->m_biochemistry + 8 + chemical * 2);
     }
@@ -1745,22 +1877,24 @@ int Macro::ReadValue()
         return (int)g_pointer;
     // CAMN: TARG's age in game minutes (600 ticks each).
     case 'nmac':  // camn
-        if (m_targ == NULL)
+        if (!IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)))
             return 0;
         return ((Creature*)m_targ)->m_ageTicks / 600;
     case 'ntta':  // attn
         return (int)m_it;
     case 'nsrv':  // vrsn
         return g_0043b064;
-    // ASLP: whether TARG (a creature, accessed as its Skeleton base) is asleep; no check that it is a creature.
+    // ASLP: whether TARG (a creature, accessed as its Skeleton base) is asleep.
     case 'plsa':  // aslp
-        if (m_targ == NULL)
+        if (!IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)))
             return 0;
         return ((Skeleton*)m_targ)->m_value115;
     case 'pjbo':  // objp
+        if (m_owner == NULL)
+            return 0;
         return (int)m_owner->m_value1e;
     case 'pmub':  // bump
-        if (m_targ == NULL)
+        if (!IsObjectKindOf(m_targ, RUNTIME_CLASS(Vehicle)))
             return 0;
         return ((Vehicle*)m_targ)->m_bumps;
     case 'pmet':  // temp
@@ -1787,6 +1921,8 @@ int Macro::ReadValue()
             return 0;
         return m_targ->GetX() + m_targ->GetWidth();
     case 'rrac':  // carr
+        if (m_owner == NULL)
+            return 0;
         return (int)m_owner->m_carrier;
     case 'rtta':  // attr
         if (m_targ == NULL)
@@ -1832,10 +1968,9 @@ int Macro::ReadValue()
     case 'vird':  // driv
         {
         int drive = ReadValue();
-        Creature* creature = (Creature*)m_targ;
-        if (creature == NULL || (creature->m_classifier & 0xff000000) != 0x4000000)
+        if (drive < 0 || drive >= 16 || !IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)))
             return 0;
-        return creature->m_drives[drive];
+        return ((Creature*)m_targ)->m_drives[drive];
     }
     case 'tsop':  // post
         if (m_targ == NULL)
@@ -1850,7 +1985,7 @@ int Macro::ReadValue()
     case 'wniw':  // winw
         return g_view->m_worldWnd->m_maxViewSize.cx;
     case 'ybab':  // baby
-        if (m_targ == NULL)
+        if (!IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)))
             return 0;
         return ((Creature*)m_targ)->m_child;
     case 'ylmf':  // fmly
@@ -1872,17 +2007,27 @@ int Macro::ReadValue()
 // it keeps going. Instant commands set `instant`. An exception aborts with ScriptException's message box.
 void Macro::Run()
 {
+    if (m_script == NULL || m_ip == NULL)
+        return;
+    char* scriptEnd = m_script + strlen(m_script);
     try {
         for (;;) {
+            if (m_ip < m_script || m_ip + 4 > scriptEnd) {
+                RemoveFromRunning();
+                return;
+            }
             BOOL instant = FALSE;
             DWORD token = *(DWORD*)m_ip;
             m_ip += 5;
             switch (token) {
             // SAY# n: TARG (a creature) speaks vocabulary word n.
-            case '#yas':
-                ((Creature*)m_targ)->SayWord(ReadValue());
+            case '#yas': {
+                int word = ReadValue();
+                if (IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)))
+                    ((Creature*)m_targ)->SayWord(word);
                 instant = TRUE;
                 break;
+            }
             // SND# TACT/SIGN/WRIT/SHOU n: sends a simple stimulus n to creatures touching / hearing / one creature /
             // seeing OWNR. (Stimuli are what teach the creatures' brains and change their chemistry.)
             case '#mts': {
@@ -1914,16 +2059,20 @@ void Macro::Run()
             // SAY$ [text]: TARG speaks a free-form sentence in a speech bubble.
             case '$yas': {
                 char text[32];
-                ReadString(text);
-                ((Creature*)m_targ)->Speak(text);
+                ReadStringBounded(m_ip, text, (int)sizeof(text));
+                if (IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)))
+                    ((Creature*)m_targ)->Speak(text);
                 instant = TRUE;
                 break;
             }
             // AIM: n: which part of its target the creature reaches for.
-            case ':mia':
-                ((Creature*)m_targ)->m_targetPart = ReadValue();
+            case ':mia': {
+                int part = ReadValue();
+                if (IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)))
+                    ((Creature*)m_targ)->m_targetPart = part;
                 instant = TRUE;
                 break;
+            }
             case ':edd':
                 DdeCommand();
                 break;
@@ -1940,122 +2089,165 @@ void Macro::Run()
             // and rewrites the token in the script to "APPR"; "APPR" then repeats every tick until the creature's foot is
             // within 55 (0x37) pixels of its target, and finally writes "appr" back so the script can run again later.
             case 'RPPA': {  // approach: until near the target, then appr (walk on)
+                if (!IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature))) {
+                    memcpy(m_ip - 5, "appr", 4);
+                    break;
+                }
                 Creature* creature = (Creature*)m_targ;
                 if (abs(creature->m_footX - creature->m_targetX) < 0x37) {
                     memcpy(m_ip - 5, "appr", 4);
                     creature->m_animation[0] = '\0';
                     creature->m_animCursor = creature->m_animation;
                 } else {
-                    m_ip -= 5;
+                    // FIXED (R-GC-33): drop out of INST mode when waiting (or don't spin in DDE ExecuteToBuffer).
+                    if (m_output == NULL) {
+                        m_toBuffer = FALSE;
+                        m_ip -= 5;
+                    } else {
+                        memcpy(m_ip - 5, "appr", 4);
+                    }
                 }
                 break;
             }
             case 'rppa':
-                ((Creature*)m_targ)->StartGait();
-                m_ip -= 5;
-                memcpy(m_ip, "APPR", 4);
+                if (IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature))) {
+                    ((Creature*)m_targ)->StartGait();
+                    // FIXED (R-GC-33): drop out of INST mode when waiting (or don't spin in DDE ExecuteToBuffer).
+                    if (m_output == NULL) {
+                        m_toBuffer = FALSE;
+                        m_ip -= 5;
+                        memcpy(m_ip, "APPR", 4);
+                    }
+                }
                 break;
             // KNOB n m: hotspot function n of TARG (a compound object, e.g. a machine with buttons) triggers event m.
             case 'bonk': {
                 int function = ReadValue();
-                ((CompoundObject*)m_targ)->m_hotspotFunctions[function] = ReadValue();
+                int spot = ReadValue();
+                if (IsObjectKindOf(m_targ, RUNTIME_CLASS(CompoundObject)) && function >= 0 && function < 6)
+                    ((CompoundObject*)m_targ)->m_hotspotFunctions[function] = spot;
                 instant = TRUE;
                 break;
             }
             // DREA n: how many instincts the creature should process while dreaming (sleep).
-            case 'aerd':
-                ((Creature*)m_targ)->m_instinctsToProcess = ReadValue();
+            case 'aerd': {
+                int count = ReadValue();
+                if (IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)))
+                    ((Creature*)m_targ)->m_instinctsToProcess = count;
                 instant = TRUE;
                 break;
+            }
             // SNDC / SNDL: play a sound that follows the object (L = looping); SNDE: play once; SNDQ: play after a
             // delay; SNDV: the same as SNDE with the name given as a [string].
             case 'cdns': {
                 DWORD id = *(DWORD*)m_ip;
                 m_ip += 5;
-                m_targ->PlayControlledSound(id, FALSE);
+                if (m_targ != NULL)
+                    m_targ->PlayControlledSound(id, FALSE);
                 instant = TRUE;
                 break;
             }
             case 'ldns': {
                 DWORD id = *(DWORD*)m_ip;
                 m_ip += 5;
-                m_targ->PlayControlledSound(id, TRUE);
+                if (m_targ != NULL)
+                    m_targ->PlayControlledSound(id, TRUE);
                 instant = TRUE;
                 break;
             }
             case 'edns': {
                 DWORD id = *(DWORD*)m_ip;
                 m_ip += 5;
-                m_targ->PlaySound(id, 0);
+                if (m_targ != NULL)
+                    m_targ->PlaySound(id, 0);
                 instant = TRUE;
                 break;
             }
             case 'qdns': {
                 DWORD id = *(DWORD*)m_ip;
                 m_ip += 5;
-                m_targ->PlaySound(id, ReadValue());
+                int delay = ReadValue();
+                if (m_targ != NULL)
+                    m_targ->PlaySound(id, delay);
                 instant = TRUE;
                 break;
             }
             case 'vdns': {  // the sound name as a string
+                // FIXED (R-GC-21): zero-initialise text so names shorter than 4 chars do not pack stack garbage.
                 char text[32];
-                ReadString(text);
+                memset(text, 0, sizeof(text));
+                ReadStringBounded(m_ip, text, (int)sizeof(text));
                 DWORD id = 0;
-                // Packs the first four characters into a token, the same as the 4-character sound names elsewhere.
-                // REVIEW-BUG R-GC-21: if the string is shorter than 3 characters, text[3] (and maybe text[2]) are
-                // uninitialised stack bytes after the terminator; the sound id then contains garbage.
                 for (int i = 3; i >= 0; i--)
-                    id = id * 0x100 + text[i];
-                m_targ->PlaySound(id, 0);
+                    id = id * 0x100 + (unsigned char)text[i];
+                if (m_targ != NULL)
+                    m_targ->PlaySound(id, 0);
                 instant = TRUE;
                 break;
             }
             // STPC stops the object's controlled (looping) sound; FADE fades it out.
             case 'cpts':
-                m_targ->StopSound(0);
+                if (m_targ != NULL)
+                    m_targ->StopSound(0);
                 instant = TRUE;
                 break;
             case 'edaf':
-                m_targ->StopSound(1);
+                if (m_targ != NULL)
+                    m_targ->StopSound(1);
                 instant = TRUE;
                 break;
             // PLDS name: preload a sound so it plays without a delay later, but only if TARG is visible.
-            // REVIEW-BUG R-GC-22: when TARG is not visible, the sound name is NOT skipped. The next loop then reads the
-            // four-letter sound name as if it were a command: usually a "syntax error" box and the script is killed,
-            // or a stray command if the name happens to match one.
-            case 'sdlp':
-                if (m_targ->GetVisibility()) {
-                    DWORD id = *(DWORD*)m_ip;
-                    m_ip += 5;
+            // FIXED (R-GC-22): always skip the sound-name token even when TARG is invisible (or NULL).
+            case 'sdlp': {
+                DWORD id = *(DWORD*)m_ip;
+                m_ip += 5;
+                if (m_targ != NULL && m_targ->GetVisibility()) {
                     g_soundManager->Preload(id);
                 }
                 instant = TRUE;
                 break;
+            }
             // GSUB label: call a subroutine. The return position goes on the stack; the matching "SUBR label" is found
             // by scanning the script from the top. m_loopCount / m_loopStart cache the last label found, so a repeated
             // call to the same subroutine skips the scan (these two fields are only used for this).
-            // REVIEW-BUG R-GC-23: the stack (20 entries) is never checked: deep or runaway GSUB / LOOP / REPS / ENUM
-            // nesting writes past m_stack into the macro's variables and registers, and RETN without GSUB reads below it.
+            // FIXED (R-GC-23, R-GC-24): bounds-check the 20-entry stack and stop safely if SUBR label is missing.
             case 'busg': {
-                *m_sp++ = m_ip + 5 - m_script;
+                if (m_sp >= m_stack + 20) {
+                    SyntaxError("Stack overflow");
+                    StopMacro(this);
+                    return;
+                }
+                *m_sp++ = (int)(m_ip + 5 - m_script);
                 DWORD label = *(DWORD*)m_ip;
                 m_ip += 5;
-                if (m_loopCount == (int)label) {
+                if (m_loopCount == (int)label && m_loopStart >= m_script && m_loopStart <= scriptEnd) {
                     m_ip = m_loopStart;
                 } else {
-                    m_ip = m_script;
-                    DWORD found;
-                    // REVIEW-BUG R-GC-24: if there is no SUBR with this label, the scan runs off the end of the script into
-                    // whatever memory follows, until it crashes or finds the bytes "subr" somewhere.
-                    do {
-                        while (*(DWORD*)m_ip++ != 'rbus')
-                            ;
-                        m_ip += 4;
-                        found = *(DWORD*)m_ip;
-                        m_ip += 5;
-                    } while (label != found);
-                    m_loopCount = label;
-                    m_loopStart = m_ip;
+                    char* scan = m_script;
+                    BOOL foundSubr = FALSE;
+                    while (scan + 9 <= scriptEnd) {
+                        if (*(DWORD*)scan == 'rbus') {
+                            DWORD found = *(DWORD*)(scan + 5);
+                            if (label == found) {
+                                m_ip = scan + 10;
+                                if (m_ip > scriptEnd)
+                                    m_ip = scriptEnd;
+                                m_loopCount = (int)label;
+                                m_loopStart = m_ip;
+                                foundSubr = TRUE;
+                                break;
+                            }
+                            scan += 10;
+                        } else {
+                            scan++;
+                        }
+                    }
+                    if (!foundSubr) {
+                        m_sp--;
+                        SyntaxError("Missing SUBR");
+                        StopMacro(this);
+                        return;
+                    }
                 }
                 instant = TRUE;
                 break;
@@ -2069,33 +2261,60 @@ void Macro::Run()
                 RemoveFromRunning();
                 return;
             // RETN: return from GSUB to the saved position.
-            case 'nter':
+            case 'nter': {
+                if (m_sp < m_stack + 1) {
+                    SyntaxError("Stack underflow");
+                    StopMacro(this);
+                    return;
+                }
                 m_sp--;
-                m_ip = m_script + *m_sp;
+                int offset = *m_sp;
+                if (offset < 0 || m_script + offset > scriptEnd) {
+                    StopMacro(this);
+                    return;
+                }
+                m_ip = m_script + offset;
                 instant = TRUE;
                 break;
+            }
             // EXEC [a] [b]: the arguments are read and ignored; the command does nothing (but still uses up the tick).
             case 'cexe': {
                 char a[32];
                 char b[128];
-                ReadString(a);
-                ReadString(b);
+                ReadStringBounded(m_ip, a, (int)sizeof(a));
+                ReadStringBounded(m_ip, b, (int)sizeof(b));
                 break;
             }
             // PRLD and ANIM pass the rest of the line to TARG, which parses the animation string itself and returns
             // where the script continues.
             case 'dlrp':
-                m_ip = m_targ->TouchAnimation(m_ip, m_part);
+                if (m_targ != NULL)
+                    m_ip = m_targ->TouchAnimation(m_ip, m_part);
+                else {
+                    while (*m_ip != ']' && *m_ip != '\0') m_ip++;
+                    if (*m_ip == ']') { m_ip++; if (*m_ip != '\0') m_ip++; }
+                }
                 instant = TRUE;
                 break;
             case 'mina':
-                m_ip = m_targ->SetAnimation(m_ip, m_part);
+                if (m_targ != NULL)
+                    m_ip = m_targ->SetAnimation(m_ip, m_part);
+                else {
+                    while (*m_ip != ']' && *m_ip != '\0') m_ip++;
+                    if (*m_ip == ']') { m_ip++; if (*m_ip != '\0') m_ip++; }
+                }
                 break;
             // TOUC: the creature reaches out to touch its target; 0 = still reaching (repeat next tick), -1 = gave up.
             case 'cuot': {
+                if (!IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)))
+                    break;
                 int result = ((Skeleton*)m_targ)->ReachForTarget(FALSE);
                 if (result == 0) {
-                    m_ip -= 5;
+                    // FIXED (R-GC-33): drop out of INST mode when waiting (or don't spin in DDE ExecuteToBuffer).
+                    if (m_output == NULL) {
+                        m_toBuffer = FALSE;
+                        m_ip -= 5;
+                    }
                 } else if (result == -1) {
                     ((Creature*)m_targ)->ClearAction();
                     RemoveFromRunning();
@@ -2105,27 +2324,38 @@ void Macro::Run()
             }
             // POIN: like TOUC but only points at the target.
             case 'niop':
-                if (((Skeleton*)m_targ)->ReachForTarget(TRUE) == 0)
-                    m_ip -= 5;
+                if (IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)) &&
+                    ((Skeleton*)m_targ)->ReachForTarget(TRUE) == 0) {
+                    if (m_output == NULL) {
+                        m_toBuffer = FALSE;
+                        m_ip -= 5;
+                    }
+                }
                 break;
             // DONE: the creature's current action has finished. If it was a voluntary action (chosen by its brain),
             // the decision neuron in lobe 6 is cleared so the brain picks again; an involuntary action is just ended.
             case 'enod': {
-                Creature* creature = (Creature*)m_targ;
-                if (creature->m_involuntary < 0) {
-                    creature->m_brain->SetNeuronOutput(6, creature->m_action, 0);
-                    creature->m_actionBoost = 0;
-                } else {
-                    creature->m_involuntary = -1;
+                if (IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature))) {
+                    Creature* creature = (Creature*)m_targ;
+                    if (creature->m_involuntary < 0) {
+                        if (creature->m_brain != NULL)
+                            creature->m_brain->SetNeuronOutput(6, creature->m_action, 0);
+                        creature->m_actionBoost = 0;
+                    } else {
+                        creature->m_involuntary = -1;
+                    }
                 }
                 instant = TRUE;
                 break;
             }
             // IMPT n: how strongly the creature is pushed to keep doing the current action.
-            case 'tpmi':
-                ((Creature*)m_targ)->m_actionBoost = ReadValue();
+            case 'tpmi': {
+                int boost = ReadValue();
+                if (IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)))
+                    ((Creature*)m_targ)->m_actionBoost = boost;
                 instant = TRUE;
                 break;
+            }
             // TELE x y: teleports every creature that TARG (a vehicle such as a lift) is carrying.
             case 'elet': {  // moves the creatures TARG carries
                 int x = ReadValue();
@@ -2154,24 +2384,30 @@ void Macro::Run()
             case 'trcm': {
                 int x = ReadValue();
                 int y = ReadValue();
-                m_targ->m_carrier = NULL;
-                m_targ->m_movementStatus = 2;
-                m_targ->RecalcLimits();
-                m_targ->MoveToAndRedraw(x, y);
-                m_targ->m_movementStatus = 0;
-                m_targ->RecalcLimits();
+                if (m_targ != NULL) {
+                    m_targ->m_carrier = NULL;
+                    m_targ->m_movementStatus = 2;
+                    m_targ->RecalcLimits();
+                    m_targ->MoveToAndRedraw(x, y);
+                    m_targ->m_movementStatus = 0;
+                    m_targ->RecalcLimits();
+                }
                 instant = TRUE;
                 break;
             }
             // MVTO x y and MVBY dx dy: move TARG to / by a position.
             case 'otvm': {
                 int x = ReadValue();
-                m_targ->MoveToAndRedraw(x, ReadValue());
+                int y = ReadValue();
+                if (m_targ != NULL)
+                    m_targ->MoveToAndRedraw(x, y);
                 break;
             }
             case 'ybvm': {
                 int dx = ReadValue();
-                m_targ->MoveByAndRedraw(dx, ReadValue());
+                int dy = ReadValue();
+                if (m_targ != NULL)
+                    m_targ->MoveByAndRedraw(dx, dy);
                 break;
             }
             // FIRE x y n and TRIG lobe neuron n: poke values into the creature's brain directly.
@@ -2179,7 +2415,8 @@ void Macro::Run()
                 int x = ReadValue();
                 int y = ReadValue();
                 int value = ReadValue();
-                ((Creature*)m_targ)->m_brain->SetNeuronStateAt(x, y, value);
+                if (IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)) && ((Creature*)m_targ)->m_brain != NULL)
+                    ((Creature*)m_targ)->m_brain->SetNeuronStateAt(x, y, value);
                 instant = TRUE;
                 break;
             }
@@ -2187,16 +2424,15 @@ void Macro::Run()
                 int lobe = ReadValue();
                 int neuron = ReadValue();
                 int value = ReadValue();
-                ((Creature*)m_targ)->m_brain->SetNeuronOutput(lobe, neuron, (BYTE)value);
+                if (IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)) && ((Creature*)m_targ)->m_brain != NULL)
+                    ((Creature*)m_targ)->m_brain->SetNeuronOutput(lobe, neuron, (BYTE)value);
                 instant = TRUE;
                 break;
             }
             // DOIF a op b: the two-letter operator is read as a 16-bit value (EQ NE GT LT GE LE, and BT / BF meaning
             // "these bits are set / clear"). If the condition is false, skip forward to the matching ELSE or ENDI,
             // counting nested DOIFs.
-            // REVIEW-QUIRK R-GC-25: the skip searches byte by byte, not token by token, so the letters "endi", "else" or
-            // "doif" inside a [string] or a 4-character name also match, and there is no end-of-script check: an
-            // unterminated DOIF runs off the end of the script.
+            // FIXED (R-GC-25): skip bracketed [...] strings and stop safely at scriptEnd.
             case 'fiod': {
                 int a = ReadValue();
                 int op = *(short*)m_ip;
@@ -2204,16 +2440,31 @@ void Macro::Run()
                 int b = ReadValue();
                 if (!((op == 'qe' && a == b) || (op == 'en' && a != b) || (op == 'tg' && a > b) || (op == 'tl' && a < b) || (op == 'eg' && a >= b) || (op == 'el' && a <= b) || (op == 'tb' && (a & b) != 0) || (op == 'fb' && (a & b) == 0))) {  // skip to the matching else / endi
                     int depth = 1;
-                    do {
-                        while (*(DWORD*)m_ip != 'idne' && *(DWORD*)m_ip != 'esle' && *(DWORD*)m_ip != 'fiod')
+                    while (depth > 0 && m_ip + 4 <= scriptEnd) {
+                        if (*m_ip == '[') {
                             m_ip++;
+                            while (m_ip < scriptEnd && *m_ip != ']')
+                                m_ip++;
+                            if (m_ip < scriptEnd)
+                                m_ip++;
+                            continue;
+                        }
                         DWORD found = *(DWORD*)m_ip;
-                        if (found == 'fiod')
+                        if (found == 'fiod') {
                             depth++;
-                        else if (found == 'idne' || (depth == 1 && found == 'esle'))
+                            m_ip += 5;
+                        } else if (found == 'idne' || (depth == 1 && found == 'esle')) {
                             depth--;
-                        m_ip += 5;
-                    } while (depth > 0);
+                            m_ip += 5;
+                        } else {
+                            m_ip++;
+                        }
+                    }
+                    if (depth > 0 || m_ip > scriptEnd) {
+                        m_ip = scriptEnd;
+                        RemoveFromRunning();
+                        return;
+                    }
                 }
                 instant = TRUE;
                 break;
@@ -2221,16 +2472,31 @@ void Macro::Run()
             // Reaching ELSE means the DOIF branch ran: skip the else-branch to the matching ENDI.
             case 'esle': {  // the doif part ran: skip to the matching endi
                 int depth = 1;
-                do {
-                    while (*(DWORD*)m_ip != 'idne' && *(DWORD*)m_ip != 'fiod')
+                while (depth > 0 && m_ip + 4 <= scriptEnd) {
+                    if (*m_ip == '[') {
                         m_ip++;
+                        while (m_ip < scriptEnd && *m_ip != ']')
+                            m_ip++;
+                        if (m_ip < scriptEnd)
+                            m_ip++;
+                        continue;
+                    }
                     DWORD found = *(DWORD*)m_ip;
-                    if (found == 'fiod')
+                    if (found == 'fiod') {
                         depth++;
-                    else if (found == 'idne')
+                        m_ip += 5;
+                    } else if (found == 'idne') {
                         depth--;
-                    m_ip += 5;
-                } while (depth > 0);
+                        m_ip += 5;
+                    } else {
+                        m_ip++;
+                    }
+                }
+                if (depth > 0 || m_ip > scriptEnd) {
+                    m_ip = scriptEnd;
+                    RemoveFromRunning();
+                    return;
+                }
                 instant = TRUE;
                 break;
             }
@@ -2239,7 +2505,12 @@ void Macro::Run()
                 break;
             // LOOP ... UNTL a op b: remember the loop start; UNTL jumps back while the condition is false.
             case 'pool':
-                *m_sp++ = m_ip - m_script;
+                if (m_sp >= m_stack + 20) {
+                    SyntaxError("Stack overflow");
+                    StopMacro(this);
+                    return;
+                }
+                *m_sp++ = (int)(m_ip - m_script);
                 instant = TRUE;
                 break;
             case 'ltnu': {
@@ -2247,38 +2518,74 @@ void Macro::Run()
                 int op = *(short*)m_ip;
                 m_ip += 3;
                 int b = ReadValue();
+                if (m_sp < m_stack + 1) {
+                    SyntaxError("Stack underflow");
+                    StopMacro(this);
+                    return;
+                }
                 m_sp--;
                 if (!((op == 'qe' && a == b) || (op == 'en' && a != b) || (op == 'tg' && a > b) || (op == 'tl' && a < b) || (op == 'eg' && a >= b) || (op == 'el' && a <= b) || (op == 'tb' && (a & b) != 0) || (op == 'fb' && (a & b) == 0))) {
-                    m_ip = m_script + *m_sp;
-                    *m_sp = m_ip - m_script;
+                    int offset = *m_sp;
+                    if (offset < 0 || m_script + offset > scriptEnd) {
+                        StopMacro(this);
+                        return;
+                    }
+                    m_ip = m_script + offset;
+                    *m_sp = offset;
                     m_sp++;
                 }
                 instant = TRUE;
                 break;
             }
             // EVER: the end of LOOP ... EVER, an endless loop. It peeks the loop start and jumps back.
-            case 'reve':
+            case 'reve': {
+                if (m_sp < m_stack + 1) {
+                    SyntaxError("Stack underflow");
+                    StopMacro(this);
+                    return;
+                }
                 m_sp--;
-                m_ip = m_script + *m_sp;
-                *m_sp = m_ip - m_script;
+                int offset = *m_sp;
+                if (offset < 0 || m_script + offset > scriptEnd) {
+                    StopMacro(this);
+                    return;
+                }
+                m_ip = m_script + offset;
+                *m_sp = offset;
                 m_sp++;
                 instant = TRUE;
                 break;
+            }
             // REPS n ... REPE: repeat n times. The stack holds the loop start and the remaining count.
             // (A REPS 0 loop still runs its body once: REPE only checks after the first pass.)
             case 'sper': {
                 int count = ReadValue();
-                *m_sp++ = m_ip - m_script;
+                if (m_sp > m_stack + 18) {
+                    SyntaxError("Stack overflow");
+                    StopMacro(this);
+                    return;
+                }
+                *m_sp++ = (int)(m_ip - m_script);
                 *m_sp++ = count;
                 instant = TRUE;
                 break;
             }
             case 'eper': {
+                if (m_sp < m_stack + 2) {
+                    SyntaxError("Stack underflow");
+                    StopMacro(this);
+                    return;
+                }
                 int count = *--m_sp - 1;
                 m_sp--;
                 if (count >= 1) {
-                    m_ip = m_script + *m_sp;
-                    *m_sp = m_ip - m_script;
+                    int offset = *m_sp;
+                    if (offset < 0 || m_script + offset > scriptEnd) {
+                        StopMacro(this);
+                        return;
+                    }
+                    m_ip = m_script + offset;
+                    *m_sp = offset;
                     m_sp++;
                     *m_sp++ = count;
                 }
@@ -2286,25 +2593,39 @@ void Macro::Run()
                 break;
             }
             // BASE n: TARG's base sprite image; POSE n: show image base + n (retried next tick until it can).
-            case 'esab':
-                m_targ->SetBasePose(ReadValue(), m_part);
+            case 'esab': {
+                int pose = ReadValue();
+                if (m_targ != NULL)
+                    m_targ->SetBasePose(pose, m_part);
                 instant = TRUE;
                 break;
+            }
             case 'esop': {
                 char* start = m_ip;
-                if (!m_targ->SetPose(ReadValue(), m_part))
-                    m_ip = start - 5;
+                int pose = ReadValue();
+                if (m_targ != NULL && !m_targ->SetPose(pose, m_part)) {
+                    // FIXED (R-GC-33): drop out of INST mode when waiting (or don't spin in DDE ExecuteToBuffer).
+                    if (m_output == NULL) {
+                        m_toBuffer = FALSE;
+                        m_ip = start - 5;
+                    }
+                }
                 break;
             }
             // OVER: wait until TARG's current animation has finished.
             case 'revo':
-                if (!m_targ->IsAnimationDone(m_part))
-                    m_ip -= 5;
+                if (m_targ != NULL && !m_targ->IsAnimationDone(m_part)) {
+                    // FIXED (R-GC-33): drop out of INST mode when waiting (or don't spin in DDE ExecuteToBuffer).
+                    if (m_output == NULL) {
+                        m_toBuffer = FALSE;
+                        m_ip -= 5;
+                    }
+                }
                 break;
             // MATE: TARG (if a creature) mates. "f**k" is accepted as a synonym (see Censor).
             case 'etam':
             case 'k**f':
-                if ((m_targ->m_classifier & 0xff000000) == 0x4000000)
+                if (IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)))
                     ((Creature*)m_targ)->Mate();
                 instant = TRUE;
                 break;
@@ -2339,23 +2660,24 @@ void Macro::Run()
             }
             // DBUG, DBGV and DBGM: debug output. The text is formatted but never shown (the output was removed from the
             // released game).
-            // REVIEW-QUIRK R-GC-26: DBUG also sets m_toBuffer, which switches the rest of the script into "never
-            // yield" mode, the same as INST, for the rest of this run. That changes the script's timing, and any
-            // command that waits (WAIT, OVER, ...) then spins without the world advancing.
+            // FIXED (R-GC-26): do not force m_toBuffer = TRUE on DBUG so waiting commands still yield normally.
             case 'gubd': {
                 char text[32];
-                wsprintf(text, "Debug: %d\n", ReadValue());
-                m_toBuffer = TRUE;
+                _snprintf(text, sizeof(text), "Debug: %d\n", ReadValue());
+                text[sizeof(text) - 1] = '\0';
+                instant = TRUE;
                 break;
             }
             case 'vgbd': {
                 char text[32];
-                wsprintf(text, "Debug Value: %d\n", ReadValue());
+                _snprintf(text, sizeof(text), "Debug Value: %d\n", ReadValue());
+                text[sizeof(text) - 1] = '\0';
+                instant = TRUE;
                 break;
             }
             case 'mgbd': {
                 char text[32];
-                ReadString(text);
+                ReadStringBounded(m_ip, text, (int)sizeof(text));
                 instant = TRUE;
                 break;
             }
@@ -2392,12 +2714,19 @@ void Macro::Run()
             }
             // WALK: the creature starts walking.
             case 'klaw':
-                ((Creature*)m_targ)->StartGait();
+                if (IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)))
+                    ((Creature*)m_targ)->StartGait();
                 break;
             // TICK n: TARG's timer: fires its timer script (event 9) every n ticks; 0 = off.
-            case 'kcit':
-                m_targ->m_value43 = ReadValue();
-                m_targ->m_value3f = m_targ->m_value43;
+            case 'kcit': {
+                int rate = ReadValue();
+                if (m_targ != NULL) {
+                    m_targ->m_value43 = rate;
+                    m_targ->m_value3f = rate;
+                }
+                instant = TRUE;
+                break;
+            }
                 instant = TRUE;
                 break;
             // KILL obj: removes the object from the world. If it is this script's owner, this macro has been deleted
@@ -2416,33 +2745,40 @@ void Macro::Run()
                 char name[32];
                 char a[32];
                 char b[64];
-                ReadString(name);
-                ReadString(a);
-                ReadString(b);
+                ReadStringBounded(m_ip, name, (int)sizeof(name));
+                ReadStringBounded(m_ip, a, (int)sizeof(a));
+                ReadStringBounded(m_ip, b, (int)sizeof(b));
                 InstallApplet(name, a, b, ReadValue());
                 g_mainFrame->SetAppletState(name, 1);
                 break;
             }
-            // CHEM n amount: adds to chemical n in a creature's bloodstream, capped at 255. Chemical 0 is "none".
-            // REVIEW-QUIRK R-GC-27: only the low byte of amount is added, so a negative amount cannot reduce a level:
-            // -1 is added as 255 and fills the chemical to the maximum instead. TARG is also not checked for NULL.
+            // CHEM n amount: adds to chemical n in a creature's bloodstream, clamped to 0..255. Chemical 0 is "none".
+            // FIXED (R-GC-27): check TARG is a Creature with biochemistry, range-check chemical (1..255), and use
+            // signed addition so negative amounts reduce the chemical instead of filling it.
             case 'mehc': {
                 int chemical = ReadValue();
                 int amount = ReadValue();
-                if ((m_targ->m_classifier & 0xff000000) == 0x4000000 && chemical != 0) {
-                    BYTE* level = (BYTE*)((Creature*)m_targ)->m_biochemistry + 8 + chemical * 2;
-                    unsigned int value = *level + (amount & 0xff);
-                    if (value > 0xfe)
-                        value = 0xff;
-                    *level = (BYTE)value;
+                if (IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)) && chemical > 0 && chemical < 256) {
+                    CBiochemistry* bio = ((Creature*)m_targ)->m_biochemistry;
+                    if (bio != NULL) {
+                        BYTE* level = (BYTE*)bio + 8 + chemical * 2;
+                        int value = (int)*level + amount;
+                        if (value < 0)
+                            value = 0;
+                        if (value > 0xff)
+                            value = 0xff;
+                        *level = (BYTE)value;
+                    }
                 }
                 instant = TRUE;
                 break;
             }
             // SLIM: TARG goes back to normal movement inside its room limits.
             case 'mils':
-                m_targ->m_movementStatus = 0;
-                m_targ->RecalcLimits();
+                if (m_targ != NULL) {
+                    m_targ->m_movementStatus = 0;
+                    m_targ->RecalcLimits();
+                }
                 instant = TRUE;
                 break;
             // STIM TACT/SIGN/WRIT/SHOU [creature] significance input intensity features, then 4 chemical / amount pairs:
@@ -2503,28 +2839,66 @@ void Macro::Run()
                         break;
                 }
                 if (i < g_objects.GetSize()) {
+                    if (m_sp > m_stack + 16) {
+                        SyntaxError("Stack overflow");
+                        StopMacro(this);
+                        return;
+                    }
                     m_targ = (Object*)g_objects[i];
-                    *m_sp++ = m_ip - m_script;
+                    *m_sp++ = (int)(m_ip - m_script);
                     *m_sp++ = classifier;
                     *m_sp++ = mask;
                     *m_sp++ = i;
                 } else {
-                    // No match: skip the body. REVIEW-QUIRK R-GC-29: this stops at the FIRST "next" found, byte by byte, so a
-                    // nested ENUM inside the body makes it resume in the middle of the outer body.
-                    while (*(DWORD*)m_ip != 'txen')
-                        m_ip++;
-                    m_ip += 5;
+                    // No match: skip the body. FIXED (R-GC-29): track nested ENUM/NEXT depth, skip strings, and
+                    // stop safely at scriptEnd.
+                    int depth = 1;
+                    while (depth > 0 && m_ip + 4 <= scriptEnd) {
+                        if (*m_ip == '[') {
+                            m_ip++;
+                            while (m_ip < scriptEnd && *m_ip != ']')
+                                m_ip++;
+                            if (m_ip < scriptEnd)
+                                m_ip++;
+                            continue;
+                        }
+                        DWORD found = *(DWORD*)m_ip;
+                        if (found == 'mune') {
+                            depth++;
+                            m_ip += 5;
+                        } else if (found == 'txen') {
+                            depth--;
+                            m_ip += 5;
+                        } else {
+                            m_ip++;
+                        }
+                    }
+                    if (depth > 0 || m_ip > scriptEnd) {
+                        m_ip = scriptEnd;
+                        RemoveFromRunning();
+                        return;
+                    }
                 }
                 instant = TRUE;
                 break;
             }
             // NEXT: move to the next matching object; when none is left, TARG goes back to OWNR.
             case 'txen': {
+                if (m_sp < m_stack + 4) {
+                    SyntaxError("Stack underflow");
+                    StopMacro(this);
+                    return;
+                }
                 int i = *--m_sp;
                 DWORD mask = *--m_sp;
                 DWORD classifier = *--m_sp;
                 m_sp--;
-                char* start = m_script + *m_sp;
+                int offset = *m_sp;
+                if (offset < 0 || m_script + offset > scriptEnd) {
+                    StopMacro(this);
+                    return;
+                }
+                char* start = m_script + offset;
                 for (i++; i < g_objects.GetSize(); i++) {
                     Object* object = (Object*)g_objects[i];
                     if ((object->m_classifier & mask) == classifier && !object->IsBelowWorld())
@@ -2533,7 +2907,7 @@ void Macro::Run()
                 if (i < g_objects.GetSize()) {
                     m_targ = (Object*)g_objects[i];
                     m_ip = start;
-                    *m_sp++ = start - m_script;
+                    *m_sp++ = offset;
                     *m_sp++ = classifier;
                     *m_sp++ = mask;
                     *m_sp++ = i;
@@ -2557,6 +2931,11 @@ void Macro::Run()
                 if (species != 0)
                     mask |= 0xff00;
                 int size = g_objects.GetSize();
+                if (size <= 0) {
+                    m_targ = NULL;
+                    instant = TRUE;
+                    break;
+                }
                 Object** found = new Object*[size];
                 int count = 0;
                 for (int i = 0; i < size; i++) {
@@ -2569,26 +2948,28 @@ void Macro::Run()
                 else
                     m_targ = NULL;
                 instant = TRUE;
-                operator delete(found);  // xpvalidate F07: MSVC 4 calls operator delete (MFC40 #731) unguarded for a type without a destructor
+                delete[] found;
                 break;
             }
             // ROOM n left top right bottom type: defines (or redefines) a room of the world map.
-            // REVIEW-BUG R-GC-30: n is not range-checked at all (only the room count is raised), so a large or negative
-            // n writes outside the room table.
+            // FIXED (R-GC-30): range-check room index against [0, 40).
             case 'moor': {
                 int room = ReadValue();
                 int left = ReadValue();
                 int top = ReadValue();
                 int right = ReadValue();
                 int bottom = ReadValue();
-                RECT* rect = &g_mapData->m_rooms[room].m_rect;
-                rect->left = left;
-                rect->top = top;
-                rect->right = right;
-                rect->bottom = bottom;
-                g_mapData->m_rooms[room].m_type = ReadValue();
-                if (room >= g_mapData->m_roomCount)
-                    g_mapData->m_roomCount = room + 1;
+                int type = ReadValue();
+                if (room >= 0 && room < 40) {
+                    RECT* rect = &g_mapData->m_rooms[room].m_rect;
+                    rect->left = left;
+                    rect->top = top;
+                    rect->right = right;
+                    rect->bottom = bottom;
+                    g_mapData->m_rooms[room].m_type = type;
+                    if (room >= g_mapData->m_roomCount)
+                        g_mapData->m_roomCount = room + 1;
+                }
                 break;
             }
             // CABN: the part of a vehicle where passengers ride.
@@ -2597,11 +2978,13 @@ void Macro::Run()
                 int top = ReadValue();
                 int right = ReadValue();
                 int bottom = ReadValue();
-                RECT* cabin = &((Vehicle*)m_targ)->m_cabin;
-                cabin->left = left;
-                cabin->top = top;
-                cabin->right = right;
-                cabin->bottom = bottom;
+                if (IsObjectKindOf(m_targ, RUNTIME_CLASS(Vehicle))) {
+                    RECT* cabin = &((Vehicle*)m_targ)->m_cabin;
+                    cabin->left = left;
+                    cabin->top = top;
+                    cabin->right = right;
+                    cabin->bottom = bottom;
+                }
                 instant = TRUE;
                 break;
             }
@@ -2612,16 +2995,18 @@ void Macro::Run()
                 int top = ReadValue();
                 int right = ReadValue();
                 int bottom = ReadValue();
-                RECT* rect = &((CompoundObject*)m_targ)->m_hotspots[spot];
-                rect->left = left;
-                rect->top = top;
-                rect->right = right;
-                rect->bottom = bottom;
+                if (IsObjectKindOf(m_targ, RUNTIME_CLASS(CompoundObject)) && spot >= 0 && spot < 6) {
+                    RECT* rect = &((CompoundObject*)m_targ)->m_hotspots[spot];
+                    rect->left = left;
+                    rect->top = top;
+                    rect->right = right;
+                    rect->bottom = bottom;
+                }
                 instant = TRUE;
                 break;
             }
             // VRSN n: the script needs game version n (the minor version, 4 in this build); if this game is older,
-            // warn and kill the script.
+            // warn and stop the script (without deleting non-event macros).
             case 'nsrv': {
                 int version = ReadValue();
                 if (version <= g_0043b064) {
@@ -2629,26 +3014,34 @@ void Macro::Run()
                     break;
                 }
                 char text[1024];
-                wsprintf(text, "This version of Creatures (version %s.%s) needs to be updated to version %s.%d\n to run this macro script."
-                               "Contact the CyberLife website for Creatures updates.\nThis script will be aborted and removed.\n",
-                         g_versionMajor, g_versionMinor, g_versionMajor, version);
+                _snprintf(text, sizeof(text),
+                          "This version of Creatures (version %s.%s) needs to be updated to version %s.%d\n to run this macro script."
+                          "Contact the CyberLife website for Creatures updates.\nThis script will be aborted and removed.\n",
+                          g_versionMajor, g_versionMinor, g_versionMajor, version);
+                text[sizeof(text) - 1] = '\0';
                 StopWorldTimer();
                 AfxMessageBox(text, MB_ICONEXCLAMATION, 0);
                 StartWorldTimer();
-                Kill();
+                // FIXED (R-GC-35): never delete a non-event macro on VRSN mismatch.
+                StopMacro(this);
                 return;
             }
             // SAYN: the creature says what it needs.
             case 'nyas':
-                ((Creature*)m_targ)->ExpressNeed();
+                if (IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)))
+                    ((Creature*)m_targ)->ExpressNeed();
                 instant = TRUE;
                 break;
-            case 'plsa':
-                ((Creature*)m_targ)->SetAsleep(ReadValue());
+            case 'plsa': {
+                int asleep = ReadValue();
+                if (IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)))
+                    ((Creature*)m_targ)->SetAsleep(asleep);
                 instant = TRUE;
                 break;
+            }
             case 'pord':
-                ((Creature*)m_targ)->DropCarried();
+                if (IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)))
+                    ((Creature*)m_targ)->DropCarried();
                 instant = TRUE;
                 break;
             // SCRP family genus species event: everything after this command is the text of a new event script, which
@@ -2664,7 +3057,7 @@ void Macro::Run()
             }
             // SCRX family genus species event: removes an event script.
             // REVIEW-QUIRK R-GC-31: unlike SCRP this does not end the macro; it only ends this tick's turn, and the
-            // script carries on after the SCRX next tick.
+            // script carries on after the SCRX next tick (kept intentionally so chained SCRX remover scripts work).
             case 'xrcs': {
                 DWORD id = ReadValue() << 24;
                 id |= ReadValue() << 16;
@@ -2677,32 +3070,50 @@ void Macro::Run()
             case 'rvhb': {
                 int set = ReadValue();
                 int flags = ReadValue();
-                if ((m_targ->m_classifier & 0xff000000) == 0x2000000)
+                if (IsObjectKindOf(m_targ, RUNTIME_CLASS(SimpleObject)))
                     ((SimpleObject*)m_targ)->SetStatePoses(set, (BYTE)flags);
                 instant = TRUE;
                 break;
             }
             // GPAS / DPAS: a vehicle picks up / drops its passengers.
             case 'sapg':
-                ((Vehicle*)m_targ)->PickUpPassengers();
+                if (IsObjectKindOf(m_targ, RUNTIME_CLASS(Vehicle)))
+                    ((Vehicle*)m_targ)->PickUpPassengers();
                 instant = TRUE;
                 break;
             case 'sapd':
-                ((Vehicle*)m_targ)->DropPassengers();
+                if (IsObjectKindOf(m_targ, RUNTIME_CLASS(Vehicle)))
+                    ((Vehicle*)m_targ)->DropPassengers();
                 instant = TRUE;
                 break;
             // WAIT n: wait n ticks. m_unknownB4 is the countdown: loaded on the first visit, decremented each tick, and
             // the command repeats until it reaches 0.
-            // REVIEW-BUG R-GC-32: WAIT 0 (or a negative value) loads 0 or less, the first decrement goes below 0 and it
-            // never reaches 0 again for about 4 billion ticks: the script hangs for good.
+            // FIXED (R-GC-32, R-GC-33): WAIT <= 0 finishes immediately without hanging; waiting inside INST drops
+            // out of INST mode (or finishes immediately during DDE ExecuteToBuffer).
             case 'tiaw':  // m_unknownB4 counts the ticks down
-                if (m_unknownB4 == 0) {
+                if (m_unknownB4 <= 0) {
                     char* start = m_ip;
-                    m_unknownB4 = ReadValue();
+                    int ticks = ReadValue();
+                    if (ticks <= 0) {
+                        instant = TRUE;
+                        break;
+                    }
+                    if (m_toBuffer && m_output != NULL) {
+                        instant = TRUE;
+                        break;
+                    }
+                    m_unknownB4 = ticks;
                     m_ip = start;
                 }
                 m_ip -= 5;
-                if (--m_unknownB4 == 0) {
+                if (--m_unknownB4 <= 0) {
+                    m_unknownB4 = 0;
+                    m_ip += 5;
+                    ReadValue();
+                } else if (m_output == NULL) {
+                    m_toBuffer = FALSE;
+                } else {
+                    m_unknownB4 = 0;
                     m_ip += 5;
                     ReadValue();
                 }
@@ -2726,16 +3137,13 @@ void Macro::Run()
                 m_part = ReadValue();
                 instant = TRUE;
                 break;
-            // INST: the rest of this script runs instantly, in one tick. There is no command to turn it off again.
-            // REVIEW-QUIRK R-GC-33: in this mode any command that waits for the world (WAIT, OVER, APPR, TOUC, POSE that
-            // cannot be shown yet) loops without the world ever advancing, so the game freezes. WAIT n is merely
-            // counted down at once.
+            // INST: the rest of this script runs instantly, in one tick. Waiting commands (OVER, APPR, TOUC, POSE, WAIT)
+            // drop back out of INST mode (R-GC-33).
             case 'tsni':
                 m_toBuffer = TRUE;
                 break;
             // SETV var value, and the arithmetic below (ADDV, SUBV, MULV, DIVV, MODV, ANDV, ORRV, NEGV): the first
             // ReadValue in those reads the variable's current value (and steps past its name), the second the operand.
-            // DIVV / MODV by 0 raise a CPU exception, caught by the catch(...) at the end of this function.
             case 'vtes': {
                 DWORD variable = *(DWORD*)m_ip;
                 m_ip += 5;
@@ -2767,14 +3175,22 @@ void Macro::Run()
             case 'vvid': {
                 DWORD variable = *(DWORD*)m_ip;
                 int a = ReadValue();
-                SetVariable(variable, a / ReadValue());
+                int b = ReadValue();
+                if (b != 0)
+                    SetVariable(variable, a / b);
+                else
+                    SyntaxError("Divide by zero");
                 instant = TRUE;
                 break;
             }
             case 'vdom': {
                 DWORD variable = *(DWORD*)m_ip;
                 int a = ReadValue();
-                SetVariable(variable, a % ReadValue());
+                int b = ReadValue();
+                if (b != 0)
+                    SetVariable(variable, a % b);
+                else
+                    SyntaxError("Modulo by zero");
                 instant = TRUE;
                 break;
             }
@@ -2799,14 +3215,14 @@ void Macro::Run()
                 break;
             }
             // RNDV var low high: a random number from low to high.
-            // REVIEW-QUIRK R-GC-34: with high = low - 1 this is a modulo by 0 (an exception, caught below); with high
-            // lower than that the result is outside the range. The same applies to LCTY.
+            // FIXED (R-GC-34): guard against zero / negative range (avoid modulo by 0 and out-of-range results).
             case 'vdnr': {
                 DWORD variable = *(DWORD*)m_ip;
                 m_ip += 5;
                 int low = ReadValue();
                 int high = ReadValue();
-                SetVariable(variable, low + rand() % (high + 1 - low));
+                int range = high - low + 1;
+                SetVariable(variable, range > 0 ? (low + rand() % range) : low);
                 instant = TRUE;
                 break;
             }
@@ -2815,25 +3231,25 @@ void Macro::Run()
                 int locus = ReadValue();
                 int low = ReadValue();
                 int high = ReadValue();
-                ((Creature*)m_targ)->m_involuntaryLoci[locus].m_refractory = (BYTE)low + (BYTE)(rand() % (high + 1 - low));
+                if (IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)) && locus >= 0 && locus < 8) {
+                    int range = high - low + 1;
+                    int delta = range > 0 ? (rand() % range) : 0;
+                    ((Creature*)m_targ)->m_involuntaryLoci[locus].m_refractory = (BYTE)low + (BYTE)delta;
+                }
                 instant = TRUE;
                 break;
             }
             // SNEZ: TARG (a creature) sneezes and spreads its bacteria (disease) to the creatures around it.
             case 'zens':
-                if ((m_targ->m_classifier & 0xff000000) == 0x4000000)
+                if (IsObjectKindOf(m_targ, RUNTIME_CLASS(Creature)))
                     ((Creature*)m_targ)->m_bacterium.Spread((Creature*)m_targ);
                 instant = TRUE;
                 break;
-            // Unknown command: a syntax error, then the macro is killed.
-            // REVIEW-BUG R-GC-35: Kill() deletes the macro even if it is not an event macro. The macros used for DDE
-            // requests (DdeConversation::m_macro, CMacroHolder::m_macro) are kept and reused by their owners, so one
-            // mistyped command from a kit leaves them pointing at freed memory: ExecuteToBuffer then reads
-            // m_outputLength from the deleted object, and the owner later uses or Kill()s it again (double delete).
-            // VRSN above has the same problem.
+            // Unknown command: a syntax error, then stop the macro.
+            // FIXED (R-GC-35): never delete a non-event macro (owned by DdeConversation / CMacroHolder).
             default:
                 SyntaxError("Instruction");
-                Kill();
+                StopMacro(this);
                 return;
             }
             // Keep going if the command was instant or we are in "never yield" mode; otherwise this tick's turn is over.
@@ -2857,21 +3273,31 @@ void Macro::ScriptException()
         classifier = m_owner->m_classifier;
     }
     Censor();
-    char* start = m_ip - 0x14;
-    if (start < m_script) {
-        start = m_script;
+    const char* start = "";
+    char tok0 = ' ', tok1 = ' ', tok2 = ' ', tok3 = ' ';
+    if (m_script != NULL && m_ip != NULL) {
+        const char* p = m_ip - 0x14;
+        if (p < m_script) {
+            p = m_script;
+        }
+        start = p;
+        if (m_ip - m_script >= 5) {
+            tok0 = m_ip[-5];
+            tok1 = m_ip[-4];
+            tok2 = m_ip[-3];
+            tok3 = m_ip[-2];
+        }
     }
+    // FIXED (R-GC-36): zero-initialise portion and copy with lstrcpynA so it is always NUL-terminated.
     char portion[52];
-    // REVIEW-BUG R-GC-36: strncpy copies 48 (0x30) characters without a terminator and only portion[49] is
-    // cleared, so portion[48] is uninitialised stack data: a stray character can appear at the end of the
-    // excerpt. (SyntaxError initialises its buffer, so it does not have this problem.)
-    strncpy(portion, start, 0x30);
-    portion[49] = 0;
+    memset(portion, 0, sizeof(portion));
+    lstrcpynA(portion, start, 49);
     char text[1024];
-    wsprintf(text,
-             "Creatures encountered an exception during execution of a macro script,\nmost probably not due to a syntax error.\nOffending portion of the macro: %s\nToken: %c%c%c%c. Owning obj: %2.2d %2.2d %2.2d\nCross your fingers and continue for now....\n",
-             portion, (int)m_ip[-5], (int)m_ip[-4], (int)m_ip[-3], (int)m_ip[-2],
-             classifier >> 24, (classifier & 0xff0000) >> 16, (classifier >> 8) & 0xff);
+    _snprintf(text, sizeof(text),
+              "Creatures encountered an exception during execution of a macro script,\nmost probably not due to a syntax error.\nOffending portion of the macro: %s\nToken: %c%c%c%c. Owning obj: %2.2d %2.2d %2.2d\nCross your fingers and continue for now....\n",
+              portion, (int)tok0, (int)tok1, (int)tok2, (int)tok3,
+              (int)(classifier >> 24), (int)((classifier & 0xff0000) >> 16), (int)((classifier >> 8) & 0xff));
+    text[sizeof(text) - 1] = '\0';
     StopWorldTimer();
     AfxMessageBox(text, MB_ICONEXCLAMATION, 0);
     StartWorldTimer();

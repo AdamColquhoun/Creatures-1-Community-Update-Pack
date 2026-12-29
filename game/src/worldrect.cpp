@@ -98,21 +98,16 @@ BOOL IntersectWorldRect(RECT* a, RECT* b)
             a->right = b->right < right ? b->right : right;
         }
     } else {
-        // REVIEW-QUIRK R-GD-36: in this case (b crosses the seam, a does not) the horizontal result is
-        // written into b, so a keeps its full width and only its top / bottom are clipped below. The
-        // callers (CWorldWnd::RedrawRect / PaintRect) then redraw the whole width of the view instead
-        // of just the changed strip: correct on screen, just slower.
-        // the mirror of the case above, writing into b (as the original does)
+        // FIXED (R-GD-36): clip horizontally into a (not b) so callers only redraw the overlapping strip.
         int right = b->right - 0x20a0;
         if (right <= a->left && a->right <= b->left)
             return FALSE;
         if (a->right > b->left) {
-            b->right = a->right;
-            if (a->left > b->left)
-                b->left = a->left;
+            if (b->left > a->left)
+                a->left = b->left;
         } else {
-            b->left = a->left;
-            b->right = a->right < right ? a->right : right;
+            if (right < a->right)
+                a->right = right;
         }
     }
     if (b->top > a->top)

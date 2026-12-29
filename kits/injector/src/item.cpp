@@ -71,20 +71,25 @@ CItem::~CItem()
 void CItem::Serialize(CArchive& ar)
 {
     if (ar.IsStoring()) {
-        // (no NULL test: an item whose picture failed to load would crash here when saved)
-        m_pSprite->SerializeBits(ar, NULL);
+        // R-INJ-34: NULL-check m_pSprite before saving so a missing sprite does not crash.
+        if (m_pSprite != NULL) {
+            m_pSprite->SerializeBits(ar, NULL);
+        } else {
+            int zero[2] = {0, 0};
+            WORD zeroW = 0;
+            ar.Write(zero, sizeof(zero));
+            ar << zeroW;
+        }
         operator<<(ar, m_name);
         operator<<(ar, m_description);
     } else {
-        // REVIEW-QUIRK R-INJ-34: the old picture is freed only if a canvas is set, but the canvas is set by
-        // CObjectInjectorDlg::AddItem AFTER loading, so during a load this is always NULL. Harmless, since a
-        // freshly made item has no picture yet; the test was probably meant to be "m_pSprite != NULL".
-        if (m_pCanvas != NULL)
+        // R-INJ-34: free old m_pSprite directly instead of checking m_pCanvas.
+        if (m_pSprite != NULL) {
             delete m_pSprite;
+            m_pSprite = NULL;
+        }
         CSprite* pSprite = new CSprite;
         m_pSprite = pSprite;
-        // If the allocation failed, nothing more is read and the rest of the file is misread by the next
-        // record (MFC's new throws on failure anyway, so this cannot really happen).
         if (pSprite != NULL) {
             pSprite->SerializeBits(ar, NULL);
             operator>>(ar, m_name);
@@ -97,5 +102,7 @@ void CItem::Serialize(CArchive& ar)
 // 0x00401300
 void CItem::Draw(CDIB* pDst, POINT* pPos, BOOL transparent)
 {
-    m_pSprite->Draw(pDst, transparent, pPos, NULL);
+    if (m_pSprite != NULL) {
+        m_pSprite->Draw(pDst, transparent, pPos, NULL);
+    }
 }

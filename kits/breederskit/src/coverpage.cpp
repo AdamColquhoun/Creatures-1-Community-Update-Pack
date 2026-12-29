@@ -148,7 +148,7 @@ void CCoverPage::OnSetFont(CFont* pFont)
 BOOL CCoverPage::OnInitDialog()
 {
     CPropertyPage::OnInitDialog();
-    RECT rect;
+    RECT rect = {0, 0, 0, 0};
     m_frame.GetClientRect(&rect);
     m_picture.Create(&m_frame, rect, m_text, 0x474, 1, NULL);
     return TRUE;

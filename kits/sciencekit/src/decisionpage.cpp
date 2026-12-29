@@ -26,6 +26,7 @@
 // reply's NUL; OnTimer's GetSafeHwnd test covers this == NULL.
 // IMPLEMENT_DYNCREATE(CDecisionPage, CPropertyPage) and the message map are written out below (not hooked).
 #include <windows.h>
+#include <stdio.h>
 #include <string.h>
 #include "decisionpage.h"
 #include "sciencesheet.h"
@@ -121,6 +122,18 @@ CDecisionPage::CDecisionPage() : CPropertyPage(CDecisionPage::IDD)
     m_scriptLoaded = FALSE;
     m_pFont = NULL;
     m_barColour = 0x80;
+    m_nextTimerId = 0;
+    m_timer = 0;
+    m_timerRunning = FALSE;
+    m_interval = 1000;
+    m_paused = FALSE;
+    m_running = FALSE;
+    m_row = 1;
+    m_itFlag = 0;
+    m_bar54 = 0;
+    m_bar55 = 0;
+    memset(m_barTable, 0, sizeof(m_barTable));
+    memset(m_values, 0, sizeof(m_values));
 }
 
 // Destructor: nothing to do by hand.
@@ -187,8 +200,8 @@ void CDecisionPage::OnDestroy()
         KillTimer(m_timer);
     if (m_barBrush.GetSafeHandle() != NULL)
         m_barBrush.DeleteObject();
-    if (m_backBrush.GetSafeHandle() != NULL)
-        m_backBrush.DeleteObject();
+    // m_backBrush wraps stock WHITE_BRUSH; clear m_hObject without DeleteObject.
+    m_backBrush.m_hObject = NULL;
     SaveSettings();
     m_title.Empty();
     Default();
@@ -264,7 +277,7 @@ BOOL CDecisionPage::Setup(CScienceSheet* sheet, LPCSTR title, CFont* font)
 // 0x00407260
 BOOL CDecisionPage::InitInterval()
 {
-    if (&m_pSheet->m_registry == NULL)
+    if (m_pSheet == NULL)
         return FALSE;
     m_interval = 1000;
     return TRUE;
@@ -274,7 +287,7 @@ BOOL CDecisionPage::InitInterval()
 // 0x00407280
 BOOL CDecisionPage::SaveSettings()
 {
-    return &m_pSheet->m_registry != NULL;
+    return m_pSheet != NULL;
 }
 
 // Makes the dark red bar brush and takes the stock white brush for the background.
@@ -308,44 +321,28 @@ BOOL CDecisionPage::PrepareValues()
 void CDecisionPage::UpdateDisplay()
 {
     if (ReadReply()) {
+        HBRUSH hBack = (HBRUSH)m_backBrush.m_hObject;
+        HBRUSH hBar = (HBRUSH)m_barBrush.m_hObject;
         for (int i = 0; i < 12; i++) {
             CClientDC dc(m_bars[i]);
-            HBRUSH hBrush = NULL;
-            if (&m_backBrush != NULL)
-                hBrush = (HBRUSH)m_backBrush.m_hObject;
-            ::FillRect(dc.m_hDC, &m_barRect, hBrush);
+            ::FillRect(dc.m_hDC, &m_barRect, hBack);
             RECT rect;
             ::CopyRect(&rect, &m_barRect);
             rect.right = m_values[m_row][i];
-            hBrush = NULL;
-            if (&m_barBrush != NULL)
-                hBrush = (HBRUSH)m_barBrush.m_hObject;
-            ::FillRect(dc.m_hDC, &rect, hBrush);
+            ::FillRect(dc.m_hDC, &rect, hBar);
         }
         CClientDC dc55(m_bars[13]);
-        HBRUSH hBrush55 = NULL;
-        if (&m_backBrush != NULL)
-            hBrush55 = (HBRUSH)m_backBrush.m_hObject;
-        ::FillRect(dc55.m_hDC, &m_barRect, hBrush55);
+        ::FillRect(dc55.m_hDC, &m_barRect, hBack);
         RECT rect55;
         ::CopyRect(&rect55, &m_barRect);
         rect55.right = m_bar55;
-        hBrush55 = NULL;
-        if (&m_barBrush != NULL)
-            hBrush55 = (HBRUSH)m_barBrush.m_hObject;
-        ::FillRect(dc55.m_hDC, &rect55, hBrush55);
+        ::FillRect(dc55.m_hDC, &rect55, hBar);
         CClientDC dc54(m_bars[12]);
-        HBRUSH hBrush54 = NULL;
-        if (&m_backBrush != NULL)
-            hBrush54 = (HBRUSH)m_backBrush.m_hObject;
-        ::FillRect(dc54.m_hDC, &m_barRect, hBrush54);
+        ::FillRect(dc54.m_hDC, &m_barRect, hBack);
         RECT rect54;
         ::CopyRect(&rect54, &m_barRect);
         rect54.right = m_bar54;
-        hBrush54 = NULL;
-        if (&m_barBrush != NULL)
-            hBrush54 = (HBRUSH)m_barBrush.m_hObject;
-        ::FillRect(dc54.m_hDC, &rect54, hBrush54);
+        ::FillRect(dc54.m_hDC, &rect54, hBar);
     }
 }
 
@@ -359,27 +356,33 @@ BOOL CDecisionPage::ReadReply()
 {
     if (m_scriptLoaded != 0)
     {
-        if (m_pSheet->RequestReply(m_macro) != 0)
+        if (m_pSheet->RequestReply(m_macro) != 0 && m_pSheet->m_reply != NULL)
         {
             PrepareValues();
 
             const char* p = (const char*)m_pSheet->m_reply;
-            int length;
+            int length = 0;
 
             int v = ParseNumber(p, &length);
             m_itFlag = (v != 0) ? 1 : 0;
+            if (p[length] == '\0')
+                return TRUE;
             p = p + length + 1;
 
             v = ParseNumber(p, &length);
-            if (254 < v)
-                v = 255;
+            if (v < 0) v = 0;
+            else if (v > 255) v = 255;
             m_bar54 = m_barTable[v];
+            if (p[length] == '\0')
+                return TRUE;
             p = p + length + 1;
 
             v = ParseNumber(p, &length);
-            if (254 < v)
-                v = 255;
+            if (v < 0) v = 0;
+            else if (v > 255) v = 255;
             m_bar55 = m_barTable[v];
+            if (p[length] == '\0')
+                return TRUE;
             p = p + length + 1;
 
             // The reply lists neuron by neuron (7 fields each), so the inner loop steps
@@ -393,10 +396,12 @@ BOOL CDecisionPage::ReadReply()
                 do
                 {
                     v = ParseNumber(p, &length);
-                    if (254 < v)
-                        v = 255;
+                    if (v < 0) v = 0;
+                    else if (v > 255) v = 255;
                     *cell = m_barTable[v];
                     cell += 12;
+                    if (p[length] == '\0')
+                        return TRUE;
                     p = p + length + 1;
                     rowsLeft--;
                 } while (rowsLeft != 0);
@@ -481,16 +486,18 @@ BOOL CDecisionPage::LoadDecisionScript()
         return FALSE;
     }
     char script[0x1000] = {0};
-    wsprintf(script, "inst,");
-    strcat(script, "dde: putv _it_,");
-    strcat(script, "dde: putv chem 54,");
-    strcat(script, "dde: putv chem 55,");
-    strcat(script, "setv var0 0,");
-    strcat(script, "reps 16,");
-    strcat(script, "dde: cell 6 var0 0,");
-    strcat(script, "addv var0 1,");
-    strcat(script, "repe,");
-    strcat(script, "endm");
+    static const char kScript[] =
+        "inst,"
+        "dde: putv _it_,"
+        "dde: putv chem 54,"
+        "dde: putv chem 55,"
+        "setv var0 0,"
+        "reps 16,"
+        "dde: cell 6 var0 0,"
+        "addv var0 1,"
+        "repe,"
+        "endm";
+    lstrcpynA(script, kScript, sizeof(script));
     m_scriptLoaded = m_pSheet->LoadScript(m_macro, script);
     return m_scriptLoaded;
 }

@@ -41,9 +41,8 @@ const AFX_MSGMAP CAlertDlg::messageMap = {&CAlertDlg_GetBaseMessageMap, CAlertDl
 CAlertDlg::CAlertDlg(CString text, int kind, CWnd* pParent) : CDialog(0x90, pParent)
 {
     m_text = text;
-    // REVIEW-QUIRK R-OBS-22: m_bitmap is not initialised here but always deleted by the destructor. Only
-    // OnInitDialog sets it, so a box whose window could not be created (DoModal failing) would delete a
-    // garbage pointer. In practice the dialog resource is always there.
+    // R-OBS-22: initialize m_bitmap so destruction before OnInitDialog is safe.
+    m_bitmap = NULL;
     m_kind = kind;
 }
 
@@ -51,7 +50,10 @@ CAlertDlg::CAlertDlg(CString text, int kind, CWnd* pParent) : CDialog(0x90, pPar
 // 0x00404cd0
 CAlertDlg::~CAlertDlg()
 {
-    delete m_bitmap;
+    if (m_bitmap != NULL) {
+        delete m_bitmap;
+        m_bitmap = NULL;
+    }
 }
 
 // Moves the text into the dialog's static control.
@@ -82,12 +84,18 @@ BOOL CAlertDlg::OnInitDialog()
     else
         m_bitmap = new CPaletteBitmap(0x94);
 
-    CDC* pDC = GetDC();
-    CPalette* pOld = pDC->SelectPalette(m_bitmap->m_palette, TRUE);
-    pDC->RealizePalette();
-    pDC->SelectPalette(pOld, TRUE);
-    pDC->RealizePalette();
-    ReleaseDC(pDC);
+    if (m_bitmap != NULL && m_bitmap->m_palette != NULL) {
+        CDC* pDC = GetDC();
+        if (pDC != NULL) {
+            CPalette* pOld = pDC->SelectPalette(m_bitmap->m_palette, TRUE);
+            pDC->RealizePalette();
+            if (pOld != NULL) {
+                pDC->SelectPalette(pOld, TRUE);
+                pDC->RealizePalette();
+            }
+            ReleaseDC(pDC);
+        }
+    }
 
     SetWindowPos(&wndTopMost, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
     return TRUE;
@@ -99,22 +107,30 @@ void CAlertDlg::OnPaint()
 {
     CPaintDC dc(this);
     CPaletteBitmap* bitmap = m_bitmap;
+    // R-OBS-22: check bitmap for NULL before dereferencing.
+    if (bitmap == NULL)
+        return;
     int h = bitmap->m_height;
     int w = bitmap->m_width;
+    HDC hMem = ::CreateCompatibleDC(dc.m_hDC);
+    if (hMem == NULL)
+        return;
     CDC memDC;
-    CPalette* pOld = dc.SelectPalette(bitmap->m_palette, TRUE);
-    ::RealizePalette(dc.m_hDC);
-    memDC.Attach(::CreateCompatibleDC(dc.m_hDC));
-    HGDIOBJ hBitmap = NULL;
-    // (This NULL test comes after bitmap was already used above, so it protects nothing.)
-    if (bitmap != NULL)
-        hBitmap = bitmap->m_bitmap.m_hObject;
+    CPalette* pOld = NULL;
+    if (bitmap->m_palette != NULL) {
+        pOld = dc.SelectPalette(bitmap->m_palette, TRUE);
+        ::RealizePalette(dc.m_hDC);
+    }
+    memDC.Attach(hMem);
+    HGDIOBJ hBitmap = bitmap->m_bitmap.m_hObject;
     CGdiObject* pOldBitmap = CDC::SelectGdiObject(memDC.m_hDC, hBitmap);
     ::BitBlt(dc.m_hDC, 7, 7, w, h, memDC.m_hDC, 0, 0, SRCCOPY);
     HGDIOBJ hOldBitmap = NULL;
     if (pOldBitmap != NULL)
         hOldBitmap = pOldBitmap->m_hObject;
     CDC::SelectGdiObject(memDC.m_hDC, hOldBitmap);
-    dc.SelectPalette(pOld, TRUE);
-    ::RealizePalette(dc.m_hDC);
+    if (pOld != NULL) {
+        dc.SelectPalette(pOld, TRUE);
+        ::RealizePalette(dc.m_hDC);
+    }
 }

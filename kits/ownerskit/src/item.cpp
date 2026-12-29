@@ -76,8 +76,8 @@ void CItem::Serialize(CArchive& ar)
 {
     if (ar.IsStoring())
     {
-        // (Assumes the item has a picture; an item without one would crash here.)
-        m_pSprite->SerializeBits(ar, NULL);
+        if (m_pSprite != NULL)
+            m_pSprite->SerializeBits(ar, NULL);
         ar << m_name;
         ar << m_description;
     }
@@ -128,5 +128,6 @@ BOOL CItem::LoadFile(LPCSTR pszFileName)
 // 0x00408c00
 void CItem::Draw(CDIB* pDst, POINT* pPos, BOOL transparent)
 {
-    m_pSprite->Draw(pDst, transparent, pPos, NULL);
+    if (m_pSprite != NULL)
+        m_pSprite->Draw(pDst, transparent, pPos, NULL);
 }

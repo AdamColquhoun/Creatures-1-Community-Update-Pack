@@ -15,6 +15,7 @@
 // CWinApp), 0x00404eee / 0x00404f02 (InitInstance: CObject::operator delete 0x00401360 of the sheet / the sound manager; no CString
 // local here), 0x00405046 (RegisterTool: ~CRegistryHandler; no CString locals here).
 #include <windows.h>
+#include <stdio.h>
 #include "injectorapp.h"
 #include "injectorsheet.h"
 #include "registryhandler.h"
@@ -112,11 +113,13 @@ BOOL CInjectorApp::InitInstance()
     if (g_soundManager == NULL)
         g_soundManager = new SoundManager;
 
-    // 64 KB of sound cache: just enough for kito.wav (61,870 bytes); kith.wav needs kito evicted first.
-    g_soundManager->SetCacheSize(64);
-    // 0x6f74696b is "kito" (bytes k i t o in memory order): Sounds\kito.wav, volume -1000 (-10 dB),
-    // centred, looping. The handle goes to m_music.
-    g_soundManager->Play(0x6f74696b, &m_music, -1000, 0, TRUE);
+    if (g_soundManager != NULL) {
+        // 64 KB of sound cache: just enough for kito.wav (61,870 bytes); kith.wav needs kito evicted first.
+        g_soundManager->SetCacheSize(64);
+        // 0x6f74696b is "kito" (bytes k i t o in memory order): Sounds\kito.wav, volume -1000 (-10 dB),
+        // centred, looping. The handle goes to m_music.
+        g_soundManager->Play(0x6f74696b, &m_music, -1000, 0, TRUE);
+    }
     return TRUE;
 }
 
@@ -124,7 +127,7 @@ BOOL CInjectorApp::InitInstance()
 // 0x00404f10
 void CInjectorApp::StopMusic()
 {
-    if (m_music != -1) {
+    if (g_soundManager != NULL && m_music != -1) {
         g_soundManager->Stop(m_music, FALSE);
         m_music = -1;
     }
@@ -135,7 +138,13 @@ void CInjectorApp::StopMusic()
 // 0x00404f40
 void CInjectorApp::PlayMusic()
 {
-    // The handle is overwritten without stopping an older tune first (see R-INJ-07 in propsheet.cpp).
+    if (g_soundManager == NULL)
+        return;
+    // R-INJ-07: stop any existing looping tune before starting a new one.
+    if (m_music != -1) {
+        g_soundManager->Stop(m_music, FALSE);
+        m_music = -1;
+    }
     g_soundManager->Play(0x6874696b, &m_music, -1000, 0, TRUE);
 }
 
@@ -151,13 +160,12 @@ BOOL CInjectorApp::RegisterTool()
 
     char name[96];
     char value[192];
-    wsprintf(name, "Tool%d", 7);
-    wsprintf(value, "%s|%s|%s|%d", "ObjectInjector.OLE", "Object Injector", "Add new objects", 7);
-    // REVIEW-QUIRK R-INJ-12: slot 7 is hard-coded and simply overwritten, whatever kit was registered there,
-    // and the result is ignored (TRUE is returned even if the value could not be written). Running the
-    // exe by hand is the only way this happens.
-    registry.SetString(FALSE, name, value);
-    return TRUE;
+    _snprintf(name, sizeof(name), "Tool%d", 7);
+    name[sizeof(name) - 1] = '\0';
+    _snprintf(value, sizeof(value), "%s|%s|%s|%d", "ObjectInjector.OLE", "Object Injector", "Add new objects", 7);
+    value[sizeof(value) - 1] = '\0';
+    // R-INJ-12: propagate SetString's result (slot 7 is fixed for Creatures.exe's Injector button).
+    return registry.SetString(FALSE, name, value);
 }
 
 // Creates the kit's 12-pixel MS Sans Serif font (used by the sheet and its pages).
@@ -180,13 +188,13 @@ int CInjectorApp::ExitInstance()
             delete g_soundManager;
         g_soundManager = NULL;
     }
-    // (&m_font can never be NULL; the test is the compiler's leftover of an inline GetSafeHandle.)
-    if (&m_font != NULL && m_font.m_hObject != NULL)
+    if (m_font.m_hObject != NULL)
         m_font.DeleteObject();
     if (m_sheet != NULL) {
         m_sheet->DestroyWindow();
-        if (m_sheet != NULL)
-            delete m_sheet;
+        delete m_sheet;
+        m_sheet = NULL;
+        m_pMainWnd = NULL;
     }
     return CWinApp::ExitInstance();
 }

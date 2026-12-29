@@ -51,12 +51,17 @@ CRuntimeClass* CDIBPal::GetRuntimeClass() const
 // 0x004060f0
 CDIBPal::CDIBPal()
 {
+    m_pLogPal = NULL;
 }
 
 // Destructor: deletes the Windows palette if one was made.
 // 0x004061a0
 CDIBPal::~CDIBPal()
 {
+    if (m_pLogPal != NULL) {
+        operator delete(m_pLogPal);
+        m_pLogPal = NULL;
+    }
     if (GetSafeHandle() != NULL) {
         DeleteObject();
     }
@@ -68,6 +73,13 @@ CDIBPal::~CDIBPal()
 // 0x00406210
 BOOL CDIBPal::Create(CDIB* pDIB)
 {
+    if (pDIB == NULL || pDIB->m_pBMI == NULL) {
+        return FALSE;
+    }
+    if (m_pLogPal != NULL) {
+        operator delete(m_pLogPal);
+        m_pLogPal = NULL;
+    }
     RGBQUAD* pRGB = (RGBQUAD*)((BYTE*)pDIB->m_pBMI + sizeof(BITMAPINFOHEADER));
     m_pLogPal = (LOGPALETTE*)operator new(sizeof(LOGPALETTE) + 256 * sizeof(PALETTEENTRY));
     if (m_pLogPal == NULL) {

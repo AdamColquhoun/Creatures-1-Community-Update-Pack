@@ -29,9 +29,8 @@ Sample::Sample()
 Sample::~Sample()
 {
     if (m_buffer != NULL) {
-        // REVIEW-QUIRK R-FUN-24: a DirectSound buffer is a COM object and must be freed with Release(), not
-        // delete. Never reached in practice: SoundManager::DeleteSample releases the buffer and clears the pointer
-        // before deleting the sample.
-        delete m_buffer;
+        // R-FUN-24: release COM DirectSound buffer instead of calling delete.
+        m_buffer->Release();
+        m_buffer = NULL;
     }
 }

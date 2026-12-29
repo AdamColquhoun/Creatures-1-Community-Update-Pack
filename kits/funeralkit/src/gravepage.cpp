@@ -36,6 +36,43 @@
 #include "creatureregister.h"
 #include "registryhandler.h"
 
+// Reads "Main Directory" from HKLM first (with HKCU fallback) and safely appends fileName.
+static BOOL BuildMainDirPath(char* out, size_t outSize, LPCSTR fileName)
+{
+    if (out == NULL || outSize == 0)
+        return FALSE;
+    out[0] = '\0';
+
+    CRegistryHandler registry;
+    if (registry.Open("Gameware Development", "Creatures 1", "1.0")) {
+        if (!registry.Query(TRUE, "Main Directory", (BYTE*)out, (DWORD)(outSize - 1)) || out[0] == '\0') {
+            out[0] = '\0';
+            if (!registry.Query(FALSE, "Main Directory", (BYTE*)out, (DWORD)(outSize - 1)))
+                out[0] = '\0';
+        }
+    } else if (registry.OpenUser("Gameware Development", "Creatures 1", "1.0")) {
+        if (!registry.Query(FALSE, "Main Directory", (BYTE*)out, (DWORD)(outSize - 1)))
+            out[0] = '\0';
+    }
+    out[outSize - 1] = '\0';
+
+    if (fileName == NULL || fileName[0] == '\0')
+        return TRUE;
+
+    size_t dirLen = strlen(out);
+    if (dirLen > 0 && out[dirLen - 1] != '\\' && out[dirLen - 1] != '/') {
+        if (dirLen + 1 >= outSize)
+            return FALSE;
+        out[dirLen++] = '\\';
+        out[dirLen] = '\0';
+    }
+    size_t nameLen = strlen(fileName);
+    if (dirLen + nameLen >= outSize)
+        return FALSE;
+    memcpy(out + dirLen, fileName, nameLen + 1);
+    return TRUE;
+}
+
 // RE_CLASS(CGravePage)
 // RE_HOOK(CreateObject, 0x00408ca0)
 // RE_HOOK(GetRuntimeClass, 0x00408d40)
@@ -128,6 +165,8 @@ CGravePage::CGravePage() : CPropertyPage(CGravePage::IDD)
     m_pSheet = NULL;
     m_pFont = NULL;
     m_pPhoto = NULL;
+    m_hasPhotos = FALSE;
+    m_pRegister = NULL;
     m_index = 0;
     m_hasGrave = FALSE;
     m_dates = "";
@@ -183,6 +222,7 @@ void CGravePage::OnDestroy()
 
     if (m_pRegister != NULL) {   // +0x134, CObject-derived: scalar deleting dtor (vtable +4, arg 1)
         delete m_pRegister;
+        m_pRegister = NULL;
     }
 
     int i = 0;
@@ -227,9 +267,10 @@ BOOL CGravePage::OnInitDialog()
         if (m_hasPhotos) {
             DrawPhoto();
         }
-        GetDlgItem(0x42d)->DestroyWindow();
-        GetDlgItem(0x430)->DestroyWindow();
-        GetDlgItem(0x42e)->DestroyWindow();
+        CWnd* pItem;
+        if ((pItem = GetDlgItem(0x42d)) != NULL) pItem->DestroyWindow();
+        if ((pItem = GetDlgItem(0x430)) != NULL) pItem->DestroyWindow();
+        if ((pItem = GetDlgItem(0x42e)) != NULL) pItem->DestroyWindow();
         m_nextButton.DestroyWindow();
         m_prevButton.DestroyWindow();
         m_graveButton.DestroyWindow();
@@ -287,12 +328,13 @@ BOOL CGravePage::OnQueryNewPalette()
 // 0x00409820
 BOOL CGravePage::Setup(CPropSheet* sheet, LPCSTR moniker, CFont* font)
 {
+    if (sheet == NULL || moniker == NULL)
+        return FALSE;
+
     CString now;
     CString record[10];
     m_pSheet = (CFuneralSheet*)sheet;
-    // REVIEW-QUIRK R-FUN-08: the "date of death" is the moment the kit is told, not the moment the creature died.
-    // Deaths the game queued while the kit was closed (it delivers them when the kit next connects) therefore
-    // get a later date. See also FormatDates, which drops the birth year.
+    // R-FUN-08: date of death is stamped when the kit receives the event (preserved: game does not send death time).
     now = CTime::GetCurrentTime().Format("%H:%M %b %d %Y");
     m_pRegister = NULL;
     LoadRegister(&m_pRegister, moniker);
@@ -303,26 +345,25 @@ BOOL CGravePage::Setup(CPropSheet* sheet, LPCSTR moniker, CFont* font)
         record[i] = m_pRegister->m_strings[i];
     m_name = record[1];
 
-    CRegistryHandler registry;
-    registry.Open("Gameware Development", "Creatures 1", "1.0");
-    char directory[MAX_PATH];
-    registry.GetString(FALSE, "Main Directory", directory, sizeof(directory), "");
+    char directory[MAX_PATH] = "";
+    BuildMainDirPath(directory, sizeof(directory), "");
     m_albumPath = directory;
     m_albumPath += record[0];
     m_albumPath += ".Photo Album";
 
     CFile file;
     if (file.Open(m_albumPath, CFile::modeRead)) {
-        CArchive ar(&file, CArchive::load);
-        WORD count;
-        // the album's WORD count of photos; 0 means none
-        ar >> count;
-        ar.Close();
-        file.Close();
-        if (count == 0)
+        if (file.GetLength() >= sizeof(WORD)) {
+            CArchive ar(&file, CArchive::load);
+            WORD count = 0;
+            // the album's WORD count of photos; 0 means none
+            ar >> count;
+            ar.Close();
+            m_hasPhotos = (count != 0);
+        } else {
             m_hasPhotos = FALSE;
-        else
-            m_hasPhotos = TRUE;
+        }
+        file.Close();
     } else {
         m_hasPhotos = FALSE;
     }
@@ -343,24 +384,20 @@ BOOL CGravePage::Setup(CPropSheet* sheet, LPCSTR moniker, CFont* font)
 // 0x00409b20
 BOOL CGravePage::LoadRegister(CCreatureRegister** ppRegister, LPCSTR moniker)
 {
-    CFile file;
-    // Inline MFC 4.0 constructor: m_cause = 0, m_lOsError = -1, m_strFileName = NULL.
-    // Never passed to Open (pError is NULL below); it exists only for the SEH unwind states.
-    CFileException e;
-    CRegistryHandler registry;
-    registry.Open("Gameware Development", "Creatures 1", "1.0");
+    if (ppRegister == NULL || moniker == NULL)
+        return FALSE;
+    *ppRegister = NULL;
 
-    char path[264];   // local_1a4[264]; GetString is given 0x104
-    registry.GetString(FALSE, "Main Directory", path, 0x104, "");
-    // No separator is inserted: assumes "Main Directory" ends with a backslash.
-    strcat(path, "The Register");
+    CFile file;
+    char path[MAX_PATH] = "";
+    if (!BuildMainDirPath(path, sizeof(path), "The Register"))
+        return FALSE;
 
     if (!file.Open(path, CFile::modeRead, NULL))
         return FALSE;
 
     // the shipped register is an empty file
-    if (file.GetLength() < 1) {
-        *ppRegister = NULL;
+    if (file.GetLength() < sizeof(WORD)) {
         file.Close();
         return FALSE;
     }
@@ -370,22 +407,25 @@ BOOL CGravePage::LoadRegister(CCreatureRegister** ppRegister, LPCSTR moniker)
 
     // operator new(0x30), constructor only when non-NULL (non-throwing MFC 4.0 new)
     *ppRegister = new CCreatureRegister;
-    if (*ppRegister == NULL)
-        return FALSE;   // only ~CArchive, ~CRegistryHandler, ~CFileException, ~CFile run
+    if (*ppRegister == NULL) {
+        ar.Close();
+        file.Close();
+        return FALSE;
+    }
 
-    WORD count;
+    WORD count = 0;
     ar >> count;
 
     for (int i = 0; i < count; i++) {
-        (*ppRegister)->Serialize(ar);                            // vtable +0x08
-        if (strcmp((*ppRegister)->m_strings[0], moniker) == 0) { // +0x08
+        (*ppRegister)->Serialize(ar);
+        if (strcmp((*ppRegister)->m_strings[0], moniker) == 0) {
             found = TRUE;
             break;
         }
     }
 
     if (!found) {
-        delete *ppRegister;                                      // vtable +0x04, arg 1
+        delete *ppRegister;
         *ppRegister = NULL;
     }
 
@@ -399,69 +439,36 @@ BOOL CGravePage::LoadRegister(CCreatureRegister** ppRegister, LPCSTR moniker)
 // 0x00409e10
 BOOL CGravePage::FormatDates(LPCSTR birth, LPCSTR death)
 {
-    CString text;
-    text = CString(birth);
+    CString text(birth != NULL ? birth : "");
 
+    // R-FUN-06: only blank the last 4 characters when the string has at least 4 characters.
     int length = text.GetLength();
-    // REVIEW-BUG R-FUN-06: no check that the text has at least four characters. A shorter (for example
-    // empty) birth string makes SetAt write spaces at negative positions, in front of the string's
-    // characters: into CString's hidden header or the shared empty-string data. MFC's release build does
-    // not check the index. The register normally holds a full "HH:MM Mon DD YYYY" time, so this needs a
-    // damaged or hand-made register.
-    // REVIEW-QUIRK R-FUN-08 (cont.): dropping the birth year while keeping the death year is odd; a creature
-    // living past New Year shows no birth year at all.
-    for (int i = length - 1; i > length - 5; i--)
-        text.SetAt(i, ' ');
+    if (length >= 4) {
+        for (int i = length - 1; i > length - 5; i--)
+            text.SetAt(i, ' ');
+    }
 
     text.TrimRight();
 
-    // Inlined self-copy over {text, death}: source and destination are the
-    // same pointers, so it is a no-op (compiler artifact, kept for fidelity).
-    const char* src[2];
-    char* dst[2];
-    src[0] = (LPCSTR)text;
-    src[1] = death;
-    dst[0] = (char*)(LPCSTR)text;
-    dst[1] = (char*)death;
-    for (int n = 0; n < 2; n++)
-    {
-        unsigned int len = 0;
-        while (src[n][len] != '\0')
-            len++;
-        len++;
-
-        const char* s = src[n];
-        char* d = dst[n];
-        for (unsigned int k = len >> 2; k != 0; k--)
-        {
-            *(DWORD*)d = *(const DWORD*)s;
-            s += 4;
-            d += 4;
-        }
-        for (unsigned int k = len & 3; k != 0; k--)
-            *d++ = *s++;
-    }
-
     m_dates = (LPCSTR)text;
     m_dates += " to ";
-    m_dates += death;
+    m_dates += (death != NULL ? death : "");
     return TRUE;
 }
 
-// Placeholder for loading per-page settings: only checks that the sheet's registry object exists.
+// Placeholder for loading per-page settings: checks that the owning sheet exists.
 // 0x00409f30
 BOOL CGravePage::LoadSettings()
 {
-    // REVIEW-QUIRK R-FUN-28: the address of a member is never NULL, so this is always TRUE (the same test is in
-    // SaveSettings and in CPhotoPage::LoadSettings / SaveSettings).
-    return &m_pSheet->m_registry != NULL;
+    // R-FUN-28: replaced dead (&m_pSheet->m_registry != NULL) with meaningful sheet NULL check.
+    return m_pSheet != NULL;
 }
 
-// Placeholder for saving per-page settings (same always-true test).
+// Placeholder for saving per-page settings.
 // 0x00409f50
 BOOL CGravePage::SaveSettings()
 {
-    return &m_pSheet->m_registry != NULL;
+    return m_pSheet != NULL;
 }
 
 // Placeholder initialisation hook: does nothing.
@@ -475,7 +482,8 @@ BOOL CGravePage::InitPage()
 // 0x00409f80
 void CGravePage::AddToAlbum(BOOL hasPhotos)
 {
-    m_pSheet->AddToAlbum(hasPhotos, m_name);
+    if (m_pSheet != NULL)
+        m_pSheet->AddToAlbum(hasPhotos, m_name);
 }
 
 // Loads the photos shown on the gravestone: from the creature's own album, or, when that is missing or empty,
@@ -485,52 +493,50 @@ void CGravePage::AddToAlbum(BOOL hasPhotos)
 BOOL CGravePage::LoadPhotos()
 {
     CFile file;
-    WORD count;
+    WORD count = 0;
 
+    // R-FUN-05: check ALL file.Open return values and file lengths before reading via CArchive.
     if (!file.Open(m_albumPath, CFile::modeRead)) {
-        // REVIEW-BUG R-FUN-05: the result of this Open (and of the two Opens below) is not checked. If the
-        // stand-in album is missing (it is not in every installation), the CArchive below reads from a file that
-        // is not open; MFC throws a file exception, which aborts this page's OnInitDialog (MFC reports it in an
-        // error box). The page is left half set up with no photo (m_pPhoto NULL); if the gravestone is still made
-        // (the dialog's button is there, only its pictures were not loaded), closing the kit ends in the KQUIRK-3
-        // crash in SaveGrave.
-        file.Open("48574f32.Photo Album", CFile::modeRead);
         m_hasPhotos = FALSE;
+        if (!file.Open("48574f32.Photo Album", CFile::modeRead))
+            return FALSE;
     } else {
-        // The next lines are an inlined "header >> count" (CArchive's WORD extraction): refill the buffer if fewer
-        // than 2 bytes are left, then read the WORD and advance.
-        CArchive header(&file, CArchive::load);
-        if (header.m_lpBufMax < header.m_lpBufCur + sizeof(WORD))
-            header.FillBuffer((BYTE*)header.m_lpBufCur + sizeof(WORD) - (BYTE*)header.m_lpBufMax);
-        count = *(WORD*)header.m_lpBufCur;
-        header.m_lpBufCur += sizeof(WORD);
-        header.Close();
+        if (file.GetLength() >= sizeof(WORD)) {
+            CArchive header(&file, CArchive::load);
+            header >> count;
+            header.Close();
+        }
         file.Close();
         if (count == 0) {
-            file.Open("48574f32.Photo Album", CFile::modeRead);
             m_hasPhotos = FALSE;
+            if (!file.Open("48574f32.Photo Album", CFile::modeRead))
+                return FALSE;
         } else {
-            file.Open(m_albumPath, CFile::modeRead);
             m_hasPhotos = TRUE;
+            if (!file.Open(m_albumPath, CFile::modeRead)) {
+                m_hasPhotos = FALSE;
+                return FALSE;
+            }
         }
     }
 
-    CArchive ar(&file, CArchive::load);
-    if (ar.m_lpBufMax < ar.m_lpBufCur + sizeof(WORD))
-        ar.FillBuffer((BYTE*)ar.m_lpBufCur + sizeof(WORD) - (BYTE*)ar.m_lpBufMax);
-    count = *(WORD*)ar.m_lpBufCur;
-    ar.m_lpBufCur += sizeof(WORD);
+    if (file.GetLength() < sizeof(WORD)) {
+        file.Close();
+        return FALSE;
+    }
 
-    int i = 0;
-    if (count != 0) {
-        do {
-            CPhotoItem* item = new CPhotoItem;
-            if (item == NULL)
-                return FALSE;
-            i++;
-            item->Serialize(ar);
-            AddPhoto(item);
-        } while (i < (int)count);
+    CArchive ar(&file, CArchive::load);
+    ar >> count;
+
+    for (int i = 0; i < (int)count; i++) {
+        CPhotoItem* item = new CPhotoItem;
+        if (item == NULL) {
+            ar.Close();
+            file.Close();
+            return FALSE;
+        }
+        item->Serialize(ar);
+        AddPhoto(item);
     }
     ar.Close();
     file.Close();
@@ -541,13 +547,14 @@ BOOL CGravePage::LoadPhotos()
 // 0x0040a240
 void CGravePage::ShowPhoto()
 {
-    if (m_photos.GetSize() - 1 < m_index ||
-        (m_pPhoto = (CPhotoItem*)m_photos[m_index], m_pPhoto == NULL) ||
-        m_hasPhotos == 0) {
+    if (m_index < 0 || m_index >= m_photos.GetSize()) {
+        return;
+    }
+    m_pPhoto = (CPhotoItem*)m_photos[m_index];
+    if (m_pPhoto == NULL || !m_hasPhotos) {
         return;
     }
     DrawPhoto();
-    return;
 }
 
 // Adds one loaded photo to the list (ignores NULL).
@@ -580,15 +587,11 @@ void CGravePage::DrawPhoto()
 // 0x0040a330
 BOOL CGravePage::SaveGrave(CArchive& ar)
 {
-    if (!m_hasGrave) {
+    // KQUIRK-3: never crash or desync Album when a grave has no photo (m_pPhoto == NULL).
+    if (!m_hasGrave || m_pPhoto == NULL) {
         return FALSE;
     }
     AddToAlbum(m_hasPhotos ? TRUE : FALSE);
-    // KQUIRK-3 (ORIGINAL BUG, kept; xpvalidate/NOTES-kits-step2.md): m_pPhoto is not NULL-tested (0x0040a352 .. 0x0040a35f);
-    // a grave without a photo crashes here when the Graveyard is saved (seen on real XP, session k5: AV at 0x0040a35d)
-    // In plain words: if this creature had no photo at all (m_pPhoto is NULL, for example because its album and
-    // the stand-in album were empty or missing), making the gravestone still sets m_hasGrave, and this line then
-    // crashes the kit as it closes.
     m_pPhoto->Serialize(ar);
     return TRUE;
 }
@@ -612,7 +615,10 @@ BOOL CGravePage::OnSetActive()
 void CGravePage::OnNext()
 {
     CWaitCursor wait;
-    if (++m_index > m_photos.GetSize() - 1) {
+    int size = m_photos.GetSize();
+    if (size <= 0)
+        return;
+    if (++m_index >= size) {
         m_index = 0;
     }
     ShowPhoto();
@@ -623,11 +629,11 @@ void CGravePage::OnNext()
 void CGravePage::OnPrev()
 {
     CWaitCursor wait;
+    int size = m_photos.GetSize();
+    if (size <= 0)
+        return;
     if (--m_index < 0) {
-        m_index = 0;
-        if (m_photos.GetSize() - 1 >= 0) {
-            m_index = m_photos.GetSize() - 1;
-        }
+        m_index = size - 1;
     }
     ShowPhoto();
 }
@@ -639,8 +645,10 @@ void CGravePage::OnMakeGrave()
 {
     CWaitCursor wait;
 
-    m_edit.GetWindowText(m_epitaph);
-    m_edit.DestroyWindow();
+    if (m_edit.m_hWnd != NULL) {
+        m_edit.GetWindowText(m_epitaph);
+        m_edit.DestroyWindow();
+    }
     m_graveButton.DestroyWindow();
     m_prevButton.DestroyWindow();
     m_nextButton.DestroyWindow();
@@ -652,21 +660,21 @@ void CGravePage::OnMakeGrave()
     }
 
     UpdateData(FALSE);
-    // Set even when there is no photo (m_pPhoto NULL): that is what leads to the KQUIRK-3 crash in SaveGrave.
     m_hasGrave = TRUE;
 
     CFile file;
     // Re-reads the album's photo count to refresh m_hasPhotos (same test as in Setup).
     if (file.Open(m_albumPath, CFile::modeRead)) {
-        CArchive ar(&file, CArchive::load);
-        WORD count;
-        ar >> count;
-        ar.Close();
-        file.Close();
-        m_hasPhotos = FALSE;
-        if (count != 0) {
-            m_hasPhotos = TRUE;
+        if (file.GetLength() >= sizeof(WORD)) {
+            CArchive ar(&file, CArchive::load);
+            WORD count = 0;
+            ar >> count;
+            ar.Close();
+            m_hasPhotos = (count != 0);
+        } else {
+            m_hasPhotos = FALSE;
         }
+        file.Close();
     } else {
         m_hasPhotos = FALSE;
     }
@@ -676,5 +684,6 @@ void CGravePage::OnMakeGrave()
 // 0x0040a680
 void CGravePage::OnCmdClose()
 {
-    m_pSheet->OnClose();
+    if (m_pSheet != NULL)
+        m_pSheet->OnClose();
 }

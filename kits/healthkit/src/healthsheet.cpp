@@ -100,7 +100,8 @@ const AFX_MSGMAP* CHealthSheet::GetMessageMap() const
 CHealthSheet::CHealthSheet(UINT nIDCaption, CFont* font, CWnd* pParentWnd, UINT iSelectPage)
     : CPropSheet(nIDCaption, font, pParentWnd, iSelectPage)
 {
-    // ORIGINAL QUIRK: unreferenced (dead code); m_pagePaused / m_iconPaused are left unset (OnInitDialog clears them)
+    m_pagePaused = FALSE;
+    m_iconPaused = FALSE;
     InitSheet(font);
 }
 
@@ -109,7 +110,8 @@ CHealthSheet::CHealthSheet(UINT nIDCaption, CFont* font, CWnd* pParentWnd, UINT 
 CHealthSheet::CHealthSheet(LPCSTR caption, CFont* font, CWnd* pParentWnd, UINT iSelectPage)
     : CPropSheet(caption, font, pParentWnd, iSelectPage)
 {
-    // ORIGINAL QUIRK: m_pagePaused / m_iconPaused are left unset (OnInitDialog clears them)
+    m_pagePaused = FALSE;
+    m_iconPaused = FALSE;
     InitSheet(font);
 }
 
@@ -201,6 +203,11 @@ void CHealthSheet::AddPages()
                     if (m_addObjectPage.Setup(this, text, "Health", "Black.bmp", m_font)) {
                         AddPage(&m_addObjectPage);
                         ShowTitle();
+                        // FIXED (R-HLT-06): apply the saved active tab now that all pages have been added.
+                        int page = 0;
+                        m_registry.GetInt(FALSE, "Page", &page, 0);
+                        if (page >= 0 && page < 5)
+                            SetActivePage(page);
                     }
                 }
             }
@@ -253,10 +260,11 @@ void CHealthSheet::OnPause()
     ((CHealthKitApp*)AfxGetApp())->StopMusic();
 }
 
-// New creature selected: nothing to do here (the pages simply read the new creature next time).
+// New creature selected: re-target the Brain activity page's mode-2 holder to the new creature.
 // 0x00410420
 void CHealthSheet::OnNewSubject()
 {
+    m_scannerPage.OnNewSubject();
 }
 
 // Flips the pause state of the sheet and of each page; paused pages skip their timer work.
@@ -270,28 +278,31 @@ void CHealthSheet::OnPauseChange()
     m_addObjectPage.TogglePause();
 }
 
-// WM_SIZE: minimising pauses the pages (and shows the paused title); restoring resumes them. Nothing
-// happens while the game itself is paused.
+// WM_SIZE: minimising pauses the pages (and shows the paused title); restoring resumes them.
+// FIXED (R-HLT-18): always track m_iconPaused accurately across game pause / resume while minimised.
 // 0x00410480
 void CHealthSheet::OnSize(UINT nType, int cx, int cy)
 {
     Default();
-    if (IsPaused())
+    if (nType == SIZE_MINIMIZED) {
+        if (!m_iconPaused) {
+            m_iconPaused = TRUE;
+            if (!IsPaused() && !m_pagePaused) {
+                EnableAutoPause(TRUE);
+                OnPauseChange();
+                ShowPausedTitle();
+            }
+        }
         return;
-    if (nType == SIZE_MINIMIZED && !m_iconPaused) {
-        EnableAutoPause(TRUE);
-        OnPauseChange();
-        ShowPausedTitle();
-        m_iconPaused = TRUE;
     }
-    // REVIEW-QUIRK R-HLT-18: m_iconPaused is cleared only here. If the game is paused while the window is
-    // minimised, the restore returns early above (IsPaused), and the later game resume (event 9) unpauses
-    // the pages by itself, so m_iconPaused stays TRUE. From then on minimising no longer pauses the pages
-    // (the !m_iconPaused test above fails), and they keep polling the game while minimised.
-    if (m_pagePaused == TRUE && nType != SIZE_MINIMIZED && !IsIconic()) {
-        EnableAutoPause(FALSE);
-        OnPauseChange();
-        ShowTitle();
+    if (!IsIconic()) {
         m_iconPaused = FALSE;
+        if (!IsPaused() && m_pagePaused) {
+            EnableAutoPause(FALSE);
+            m_activatePaused = FALSE;
+            m_autoPaused = FALSE;
+            OnPauseChange();
+            ShowTitle();
+        }
     }
 }

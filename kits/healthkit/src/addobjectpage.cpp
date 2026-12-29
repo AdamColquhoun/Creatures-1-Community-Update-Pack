@@ -27,6 +27,7 @@
 // Close on an allocation failure; SaveItems keeps m_index; CheckWindow is TRUE on both paths; LoadPalette's -1 and NULL GetString default;
 // AddSpriteItem's unchecked Read / Seek and its sprite leaks).
 #include <windows.h>
+#include <stdio.h>
 #include <string.h>
 #include "addobjectpage.h"
 #include "propsheet.h"
@@ -132,6 +133,9 @@ CAddObjectPage::CAddObjectPage() : CPropertyPage(CAddObjectPage::IDD)
     m_pFont = NULL;
     m_pItem = NULL;
     m_index = 0;
+    m_running = FALSE;
+    m_paused = FALSE;
+    m_initCount = 0;
     m_items.SetSize(0, 4);
     ::SetRect(&m_itemRect, 0, 0, 0, 0);
     m_description = "";
@@ -311,15 +315,23 @@ BOOL CAddObjectPage::SaveSettings()
 // 0x00404fe0
 BOOL CAddObjectPage::LoadPalette(RGBQUAD* pColors)
 {
+    if (pColors == NULL)
+        return FALSE;
     CRegistryHandler registry;
     if (!registry.Open("Gameware Development", "Creatures 1", "1.0"))
-        return -1;
+        return FALSE;
 
-    char path[0x60];
-    registry.GetString(TRUE, "Palette Directory", path, sizeof(path), NULL);
+    // FIXED (R-HLT-15): widen path buffer to MAX_PATH, pass non-NULL default, and append safely.
+    char path[MAX_PATH];
+    memset(path, 0, sizeof(path));
+    registry.GetString(TRUE, "Palette Directory", path, sizeof(path), "");
+    path[sizeof(path) - 1] = '\0';
 
-    char name[] = "palette.dta";
-    strcat(path, name);
+    const char name[] = "palette.dta";
+    size_t len = strlen(path);
+    if (len + sizeof(name) > sizeof(path))
+        return FALSE;
+    memcpy(path + len, name, sizeof(name));
 
     CFile file;
     CFileException e;
@@ -378,8 +390,11 @@ BOOL CAddObjectPage::LoadItems()
     if (count != 0) {
         do {
             CShopItem* item = new CShopItem;
-            if (item == NULL)
+            if (item == NULL) {
+                ar.Close();
+                file.Close();
                 return FALSE;
+            }
             ++i;
             item->Serialize(ar);
             AddItem(item);
@@ -435,27 +450,36 @@ BOOL CAddObjectPage::LoadBackground()
 // 0x00405610
 BOOL CAddObjectPage::AddSpriteItem(LPCSTR name, LPCSTR description, LPCSTR script, LPCSTR fileName, int index, int quantity)
 {
+    if (fileName == NULL || index < 0)
+        return FALSE;
     CRegistryHandler registry;
     if (!registry.Open("Gameware Development", "Creatures 1", "1.0"))
         return FALSE;
 
-    char path[0x60];
-    registry.GetString(TRUE, "Image Directory", path, sizeof(path), NULL);
+    char dir[MAX_PATH];
+    char path[MAX_PATH];
+    memset(dir, 0, sizeof(dir));
+    registry.GetString(TRUE, "Image Directory", dir, sizeof(dir), "");
+    dir[sizeof(dir) - 1] = '\0';
+
+    int n = _snprintf(path, sizeof(path), "%s%s.spr", dir, fileName);
+    if (n < 0 || n >= (int)sizeof(path))
+        return FALSE;
+    path[sizeof(path) - 1] = '\0';
 
     CFile file;
     CFileException e;
-
-    strcat(path, fileName);
-    strcat(path, ".spr");
-
     if (!file.Open(path, CFile::shareDenyWrite, &e)) {
         if (!e.ReportError(MB_OK, 0))
             AfxMessageBox("Failed to open file.", MB_OK, 0);
         return FALSE;
     }
 
-    WORD count;
-    file.Read(&count, 2);
+    WORD count = 0;
+    if (file.Read(&count, 2) != 2 || index >= (int)count) {
+        file.Close();
+        return FALSE;
+    }
     file.Seek(index * 8, CFile::current);
 
     struct {
@@ -463,25 +487,39 @@ BOOL CAddObjectPage::AddSpriteItem(LPCSTR name, LPCSTR description, LPCSTR scrip
         WORD width;
         WORD height;
     } entry;
-    file.Read(&entry, 8);
+    if (file.Read(&entry, 8) != 8 || entry.width == 0 || entry.height == 0) {
+        file.Close();
+        return FALSE;
+    }
     file.Seek(entry.offset, CFile::begin);
 
     CSprite* sprite = new CSprite;
-    if (sprite == NULL)
+    if (sprite == NULL) {
+        file.Close();
         return FALSE;
+    }
 
-    // Create (0x0040e850) is void; it ends with m_pBits = operator new(...) and returns with that
-    // pointer still in EAX, which is the value Ghidra shows as extraout_EAX.
     sprite->Create(entry.width, entry.height);
-    if (sprite->m_pBits == NULL)
+    if (sprite->m_pBits == NULL) {
+        delete sprite;
+        file.Close();
         return FALSE;
+    }
 
-    file.Read(sprite->m_pBits, sprite->m_stride * sprite->m_height);
+    UINT byteCount = sprite->m_stride * sprite->m_height;
+    if (file.Read(sprite->m_pBits, byteCount) != byteCount) {
+        delete sprite;
+        file.Close();
+        return FALSE;
+    }
+    file.Close();
     sprite->FlipVertical();
 
     CShopItem* item = new CShopItem;
-    if (item == NULL)
+    if (item == NULL) {
+        delete sprite;
         return FALSE;
+    }
 
     item->SetSprite(sprite);
     item->m_name = name;
@@ -496,7 +534,7 @@ BOOL CAddObjectPage::AddSpriteItem(LPCSTR name, LPCSTR description, LPCSTR scrip
 // 0x00405950
 void CAddObjectPage::ShowItem()
 {
-    if (m_items.m_nSize - 1 < m_index)
+    if (m_index < 0 || m_index >= m_items.m_nSize)
         return;
 
     m_pItem = (CShopItem*)m_items.m_pData[m_index];
@@ -532,6 +570,8 @@ BOOL CAddObjectPage::AddItem(CShopItem* item)
 // 0x00405a60
 void CAddObjectPage::DrawItem()
 {
+    if (m_pItem == NULL || m_pItem->m_pSprite == NULL || m_picture.m_pDIB == NULL || m_picture.m_pDIB->m_pBMI == NULL)
+        return;
     CSprite* sprite = m_pItem->m_pSprite;
     POINT bgPos = { 0x68, 0x73 };
     RECT bgRect;
@@ -620,8 +660,8 @@ BOOL CAddObjectPage::OnSetActive()
 void CAddObjectPage::OnInject()
 {
     if (m_paused == 0) {
-        // (ORIGINAL QUIRK in the header: m_pItem is not checked. With no items, e.g. when the "Health" file
-        // is missing, pressing the button reads through a NULL pointer and the kit crashes.)
+        if (m_pItem == NULL || m_pSheet == NULL)
+            return;
         int quantity = m_pItem->m_quantity;
         if (quantity != 0) {
             CString script;

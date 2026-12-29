@@ -59,6 +59,12 @@ Lobe::~Lobe()
 // 0x00427880
 void Lobe::FitSize(int* width, int* height, int area)
 {
+    if (*width < 1) {
+        *width = 1;
+    }
+    if (*height < 1) {
+        *height = 1;
+    }
     while (*height * *width < area) {
         (*width)++;
     }
@@ -78,18 +84,8 @@ void Lobe::Read(CGenome* genome, int index)
     m_y = genome->ReadClamped(0, 63);
     m_width = genome->ReadClamped(1, 63);
     m_height = genome->ReadClamped(1, 63);
-    // keep the rectangle inside the 64-wide map
-    if (m_x + m_width > 63) {
-        m_x = 64 - m_width;
-    }
-    if (m_y + m_height > 63) {
-        m_y = 64 - m_height;
-    }
     // minimum neuron counts: 1 drives 16, 2 attention source 40 (one per object category), 3 verbs 16,
     // 4 nouns 40, 5 general senses 32, 6 decision 16 (actions), 7 attention 40
-    // REVIEW-QUIRK R-GB-07: this widening happens after the edge check above, so a lobe that is widened (or reset to
-    // 32 x 32) can stick out past the right / bottom edge of the 64 x 64 brain map. Only the brain map display (the
-    // coordinates sent by CBrain::Query) is affected.
     if (index == 1) {
         FitSize(&m_width, &m_height, 16);
     }
@@ -111,6 +107,25 @@ void Lobe::Read(CGenome* genome, int index)
     if (index == 7) {
         FitSize(&m_width, &m_height, 40);
     }
+    // FIXED (R-GB-07): clamp the lobe to the 64 x 64 brain map AFTER FitSize so widened/reset lobes stay in bounds.
+    if (m_width > 64) {
+        m_width = 64;
+    }
+    if (m_height > 64) {
+        m_height = 64;
+    }
+    if (m_x + m_width > 64) {
+        m_x = 64 - m_width;
+    }
+    if (m_x < 0) {
+        m_x = 0;
+    }
+    if (m_y + m_height > 64) {
+        m_y = 64 - m_height;
+    }
+    if (m_y < 0) {
+        m_y = 0;
+    }
     m_unknownAF = genome->ReadClamped(0, 2);
     m_neuronGene.Read(genome);
     for (int i = 0; i < 2; i++) {
@@ -127,6 +142,14 @@ void Lobe::CreateNeurons()
 {
     int n = m_width * m_height;
     m_neuronCount = n;
+    m_dendrites = NULL;
+    if (n <= 0) {
+        m_neuronCount = 0;
+        m_neurons = NULL;
+        m_firing = NULL;
+        m_dendriteCount = 0;
+        return;
+    }
 
     Neuron* neurons = (Neuron*)::operator new(n * sizeof(Neuron));
     Neuron* cursor = neurons;
@@ -246,6 +269,10 @@ void Lobe::CreateNeurons()
 // 0x00429370
 void Lobe::Connect(int type, Lobe* source)
 {
+    if (source == NULL || source->m_width <= 0 || source->m_height <= 0 ||
+        source->m_neurons == NULL || m_neurons == NULL) {
+        return;
+    }
     int srcWidth = source->m_width;
     int count = m_width * m_height;
     int fanout = m_dendriteGenes[type].m_fanout;
@@ -304,39 +331,40 @@ void Lobe::Connect(int type, Lobe* source)
 // 0x00429af0
 void Lobe::UpdateInput(CBrain* brain, DWORD tick)
 {
-    // REVIEW-QUIRK R-GB-08: operands is a leftover of the SV-rule operand table: only operands[0] is ever written and nothing reads it. The `brain` parameter is unused too.
-    BYTE operands[30] = {0};
+    (void)brain;
+    m_firingCount = 0;
+    // FIXED (R-GB-09): guard against empty/unbuilt lobes to prevent division by zero.
+    if (m_neuronCount <= 0 || m_neurons == NULL) {
+        m_loci[0] = 0;
+        return;
+    }
     int fired = 0;
     int i = 0;
     Neuron* neuron = m_neurons;
-    m_firingCount = 0;
-    if (0 < m_neuronCount) {
-        do {
-            int out = (int)neuron->m_state - (int)m_neuronGene.m_threshold;
-            if (out < 1) {
-                neuron->m_output = 0;
-            } else {
-                fired++;
-                neuron->m_output = (BYTE)out;
+    do {
+        int out = (int)neuron->m_state - (int)m_neuronGene.m_threshold;
+        if (out < 1) {
+            neuron->m_output = 0;
+        } else {
+            fired++;
+            neuron->m_output = (BYTE)out;
+            if (m_firing != NULL) {
                 m_firing[m_firingCount] = neuron;
                 m_firingCount++;
             }
-            BYTE restState = m_neuronGene.m_restState;
-            BYTE rate = m_neuronGene.m_leakage;
-            BYTE state = neuron->m_state;
-            operands[0] = rate;
-            if (state != restState) {
-                state = RelaxToward(&state, rate, restState, tick);
-            }
-            neuron->m_state = state;
-            i++;
-            neuron++;
-        } while (i < m_neuronCount);
-    }
+        }
+        BYTE restState = m_neuronGene.m_restState;
+        BYTE rate = m_neuronGene.m_leakage;
+        BYTE state = neuron->m_state;
+        if (state != restState) {
+            state = RelaxToward(&state, rate, restState, tick);
+        }
+        neuron->m_state = state;
+        i++;
+        neuron++;
+    } while (i < m_neuronCount);
 
     // share of neurons that fired, scaled to 0..256 and capped at 255
-    // REVIEW-BUG R-GB-09: divides by m_neuronCount with no check. CBrain::Update always runs lobes 0..5, so a genome
-    // with fewer than 6 lobe genes leaves some of them with 0 neurons and this line crashes with a division by zero.
     int level = (fired << 8) / m_neuronCount;
     if (level > 254) {
         level = 255;
@@ -425,6 +453,11 @@ void Lobe::Update(CBrain* brain, DWORD tick)
     m_firingCount = 0;
     m_loci[2] = 0;
     m_loci[1] = 0;
+    // FIXED (R-GB-09): guard against empty/unbuilt lobes to prevent division by zero.
+    if (m_neuronCount <= 0 || m_neurons == NULL) {
+        m_loci[0] = 0;
+        return;
+    }
     v[7] = m_loci[5];
     v[8] = m_loci[6];
     // migration type 1 tracks the smallest dead-dendrite count of any neuron, so it starts at the maximum
@@ -437,56 +470,49 @@ void Lobe::Update(CBrain* brain, DWORD tick)
 
     i = 0;
     neuron = m_neurons;
-    if (0 < m_neuronCount) {
-        do {
-            v[9] = neuron->m_state;
-            v[11] = m_neuronGene.m_threshold;
-            v[10] = neuron->m_output;
+    do {
+        v[9] = neuron->m_state;
+        v[11] = m_neuronGene.m_threshold;
+        v[10] = neuron->m_output;
+        // FIXED (R-GB-12): reset per-neuron dendrite input/operand slots v[12..21] so no stale values leak between neurons.
+        for (n = 12; n <= 21; n++) {
+            v[n] = 0;
+        }
 
-            // summed input of each dendrite type into v[12..15]
-            // REVIEW-BUG R-GB-11: when a neuron has no dendrites of type 0 the `break` below leaves the whole loop, so its
-            // type-1 input is never computed either. v[12..15] then still hold the previous neuron's inputs, and the neuron
-            // rule computes this neuron's state from another neuron's input. It also happens when type 1 is empty (v[13] and
-            // v[15] keep stale values), which matters only if the neuron rule reads them.
-            t = 0;
+        // summed input of each dendrite type into v[12..15]
+        // FIXED (R-GB-11): skip only the empty type instead of breaking out of both types.
+        for (t = 0; t < 2; t++) {
+            count = neuron->m_dendriteCount[t];
+            if (count == 0 || neuron->m_dendrites[t] == NULL) {
+                continue;
+            }
+            sum = 0;
+            allActive = 0xff;
+            d = neuron->m_dendrites[t];
+            j = count;
             do {
-                count = neuron->m_dendriteCount[t];
-                if (count == 0) {
-                    break;
-                }
-                sum = 0;
-                allActive = 0xff;
-                d = neuron->m_dendrites[t];
-                j = count;
-                do {
-                    if (d->m_source->m_output == 0) {
-                        allActive = 0;
-                    } else {
-                        sum = sum + ((unsigned)d->m_STW * (unsigned)d->m_source->m_output >> 8);
-                    }
-                    d++;
-                    j--;
-                } while (j != 0);
-                // cap at 255 (the 'sum < 0' case cannot happen: every term is unsigned)
-                if (sum < 0x100) {
-                    if (sum < 0) {
-                        sum = 0;
-                    }
+                if (d->m_source == NULL || d->m_source->m_output == 0) {
+                    allActive = 0;
                 } else {
-                    sum = 0xff;
+                    sum = sum + ((unsigned)d->m_STW * (unsigned)d->m_source->m_output >> 8);
                 }
-                input = (BYTE)((unsigned)m_neuronGene.m_inputGain * sum >> 8);
-                v[12 + t] = input;
-                v[14 + t] = allActive & input;
-                t++;
-            } while (t < 2);
+                d++;
+                j--;
+            } while (j != 0);
+            // cap at 255 (the 'sum < 0' case cannot happen: every term is unsigned)
+            if (sum >= 0x100) {
+                sum = 0xff;
+            }
+            input = (BYTE)((unsigned)m_neuronGene.m_inputGain * sum >> 8);
+            v[12 + t] = input;
+            v[14 + t] = allActive & input;
+        }
 
             // The SV-rule interpreter (repeated inline below for each rule): acc starts at 0; opcodes 1..21 load
             // v[opcode]; 22 stops early if acc is 0; 23 / 24 add / subtract v[next byte], clamped to 0..255; 25 multiplies
             // by v[next byte] / 256; 26 / 27 add / take one; 28, 29 do nothing; 0 (or the zero bytes after the 8 opcodes)
             // ends the program. The result is acc.
-            // REVIEW-QUIRK R-GB-12: v[16..21] (the dendrite operands) are not reset per neuron, so a neuron rule that reads
-            // them sees the values of the last dendrite processed for the previous neuron.
+            // (v[12..21] are reset at the start of each neuron above; see R-GB-11 / R-GB-12.)
             // neuron rule
             acc = 0;
             op = m_neuronGene.m_rule.m_ops;
@@ -536,8 +562,10 @@ L_neuron_done:
             } else {
                 neuron->m_output = (BYTE)output;
                 fired++;
-                m_firing[m_firingCount] = neuron;
-                m_firingCount++;
+                if (m_firing != NULL) {
+                    m_firing[m_firingCount] = neuron;
+                    m_firingCount++;
+                }
             }
             // leak the state back towards the rest state (the output was taken before the leak)
             state = neuron->m_state;
@@ -551,10 +579,10 @@ L_neuron_done:
                 gene = &m_dendriteGenes[t];
                 lost = 0;
                 d = neuron->m_dendrites[t];
-                if (neuron->m_dendriteCount[t] != 0) {
+                if (neuron->m_dendriteCount[t] != 0 && d != NULL) {
                     j = 0;
                     do {
-                        v[16] = d->m_source->m_output;
+                        v[16] = (d->m_source != NULL) ? d->m_source->m_output : 0;
                         v[18] = d->m_susceptibility;
                         v[19] = d->m_STW;
                         v[20] = d->m_LTW;
@@ -659,10 +687,14 @@ L_reinf_done:
                             if (re != 0) {
                                 dd = (int)d->m_STW - (int)d->m_LTW;
                                 if (dd < (int)re) {
-                                    // REVIEW-BUG R-GB-13: (BYTE) wraps re - dd when it is above 255. dd is negative whenever STW < LTW, so with a
-                                    // large LTW and reinforcement, e.g. re = 200, STW = 10, LTW = 200, the step is 390 -> 134 and STW ends at 144
-                                    // instead of saturating at 255. Strong reward on a dendrite below its long-term weight is weakened.
-                                    s = (BYTE)(re - dd) + (int)d->m_STW;
+                                    // FIXED (R-GB-13): compute re - dd in int and clamp to [0, 255] instead of (BYTE) wraparound.
+                                    int step = (int)re - dd;
+                                    if (step < 0) {
+                                        step = 0;
+                                    } else if (step > 255) {
+                                        step = 255;
+                                    }
+                                    s = step + (int)d->m_STW;
                                     if (s > 254) {
                                         s = 255;
                                     }
@@ -823,9 +855,8 @@ L_loss_done:
             i++;
             neuron++;
         } while (i < m_neuronCount);
-    }
 
-    // share of neurons that fired, capped at 255 (same as UpdateInput; never 0 neurons here: Update runs only for lobes that exist)
+    // share of neurons that fired, capped at 255 (m_neuronCount > 0 checked above)
     level = (fired << 8) / m_neuronCount;
     if (level > 254) {
         level = 0xff;

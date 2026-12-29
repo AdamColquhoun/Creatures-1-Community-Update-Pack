@@ -125,7 +125,9 @@ int CGauge::OnCreate(LPCREATESTRUCT lpCreateStruct)
         }
         result = LoadSprites();
         if (result == 0) {
-            result = 1;
+            delete m_pSprite;
+            m_pSprite = NULL;
+            result = -1;
             goto done;
         }
     } else {
@@ -222,8 +224,7 @@ void CGauge::SaveGaugeSprite()
     if (!file.Open(name, CFile::modeCreate | CFile::modeWrite, &e)) {
         if (!e.ReportError(MB_OK, 0))
             AfxMessageBox("Can not create data file.", MB_OK, 0);
-        // ORIGINAL BUG: the failed open is reported but not returned from;
-        // execution falls through into the archive code below.
+        return;
     }
     CArchive ar(&file, CArchive::store, 0x1000, NULL);
     m_pSprite->SerializeFrames(ar, NULL);
@@ -246,7 +247,7 @@ void CGauge::Reset()
 // 0x0040e340
 void CGauge::SetValue(int value)
 {
-    if (value > 256)
+    if (value < 0 || value > 255 || m_pSprite == NULL || m_pDIB == NULL)
         return;
 
     m_pos = m_xTable[value];

@@ -19,21 +19,25 @@
 // 0x004030d0
 int __cdecl ParseNumber(LPCSTR psz, int* length)
 {
-    int value = 0;
+    if (psz == NULL) {
+        if (length != NULL)
+            *length = 0;
+        return 0;
+    }
+    unsigned int value = 0;
     LPCSTR p = psz;
     while (true) {
-        // Odd-looking but equivalent to: isDigit = (c >= '0' && c <= '9').
         char c = *p;
-        bool isDigit;
-        if (c < '0' || (isDigit = true, '9' < c)) {
-            isDigit = false;
-        }
-        if (!isDigit) {
+        if (c < '0' || c > '9')
             break;
-        }
+        unsigned int digit = (unsigned int)(c - '0');
+        if (value <= (0x7fffffffU - digit) / 10U)
+            value = value * 10U + digit;
+        else
+            value = 0x7fffffffU;
         p = p + 1;
-        value = c - '0' + value * 10;
     }
-    *length = (int)(p - psz);
-    return value;
+    if (length != NULL)
+        *length = (int)(p - psz);
+    return (int)value;
 }

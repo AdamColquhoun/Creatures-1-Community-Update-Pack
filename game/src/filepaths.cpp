@@ -9,6 +9,7 @@
 // Creatures.exe (Creatures 1) moniker file paths and file lookup (reconstruction).
 // Declarations: src/skeleton.h. Free functions only.
 #include <windows.h>
+#include <stdio.h>
 #include <string.h>
 #include <io.h>
 #include "skeleton.h"
@@ -23,14 +24,12 @@
 // 3 letters after the '.' by the extension.
 char g_localFileName[] = "####.SPR";  // 0x00439180 IsFileLocal's file name: moniker bytes, '.', extension
 char g_fileName[] = "####.SPR";       // 0x00439190 MakeFilePath's
-char g_filePath[128];                 // 0x0043bf10 MakeFilePath's result
-char g_localFilePath[128];            // 0x0043bf90 IsFileLocal's path
+// FIXED (QUIRK-4): widened static path buffers from 128 to 260 bytes (MAX_PATH)
+// and replaced unbounded strcpy/strcat with bounded lstrcpynA / _snprintf.
+char g_filePath[260];                 // 0x0043bf10 MakeFilePath's result
+char g_localFilePath[260];            // 0x0043bf90 IsFileLocal's path
 char g_localTestPath[260];            // 0x0043c010 IsFileLocal's probe of the local directory
-// data audit D14: 0x80 bytes, not MAX_PATH: keyboard.cpp's g_keyboardText starts at 0x0043c1b0 (its code addresses it
-// directly, 0x0041217e ..), as g_filePath / g_localFilePath are 0x80 apart
-// QUIRK-4: LocateFile strcpy / strcat an unbounded path (and "<CD Drive>\" + the path) into it; in Creatures.exe a
-// path of 128 characters or more runs on into g_keyboardText
-char g_locatedPath[128];              // 0x0043c130 LocateFile's result
+char g_locatedPath[260];              // 0x0043c130 LocateFile's result
 
 // Returns TRUE if the file for this moniker and extension exists in the user's copy
 // of folder number dir (see SFCApp::m_paths: 0 main, 1 sound, ... 4 images,
@@ -47,17 +46,21 @@ BOOL IsFileLocal(DWORD moniker, const char* ext, int dir, BOOL flag)
     }
 // Overwrite "SPR" with the 3-letter extension (position 5 = after "####.").
     for (i = 0; i < 3; i++) {
-        g_localFileName[5 + i] = ext[i];
+        g_localFileName[5 + i] = (ext != NULL) ? ext[i] : '\0';
+        if (ext == NULL || ext[i] == '\0')
+            break;
     }
 
     if (dir == -1) {
         g_localFilePath[0] = 0;
     } else {
         g_app->CopyPath(dir, g_localFilePath, flag);
+        g_localFilePath[sizeof(g_localFilePath) - 1] = '\0';
 // flag TRUE: CopyPath gave the user folder; try opening the file there.
         if (flag) {
-            strcpy(g_localTestPath, g_localFilePath);
-            strcat(g_localTestPath, g_localFileName);
+            int n = _snprintf(g_localTestPath, sizeof(g_localTestPath), "%s%s", g_localFilePath, g_localFileName);
+            if (n < 0 || n >= (int)sizeof(g_localTestPath))
+                g_localTestPath[sizeof(g_localTestPath) - 1] = '\0';
             int handle = _open(g_localTestPath, 0);  // 0 = _O_RDONLY
             if (handle != -1) {
                 _close(handle);
@@ -69,26 +72,35 @@ BOOL IsFileLocal(DWORD moniker, const char* ext, int dir, BOOL flag)
 // REVIEW-QUIRK R-GE-02: g_localFilePath is completed here but nothing ever reads
 // it; only the TRUE/FALSE result is used. (On the TRUE path it is left without
 // the file name.) Dead work, harmless.
-    strcat(g_localFilePath, g_localFileName);
+    size_t len = strlen(g_localFilePath);
+    if (len < sizeof(g_localFilePath) - 1)
+        lstrcpynA(g_localFilePath + len, g_localFileName, (int)(sizeof(g_localFilePath) - len));
     return FALSE;
 }
 
 // Returns "<folder>\<moniker>.<ext>" for folder number dir; flag TRUE picks the
 // user's copy of the folder, FALSE the main one; dir = -1 gives just the file name.
-// Result is the static g_filePath (128 bytes; CopyPath's folder must leave room).
+// Result is the static g_filePath (260 bytes).
 // 0x00411b30
 char* MakeFilePath(DWORD moniker, const char* ext, int dir, BOOL flag)
 {
     int i;
     for (i = 0; i < 4; i++)
         g_fileName[i] = ((char*)&moniker)[i];
-    for (i = 0; i < 3; i++)
-        g_fileName[5 + i] = ext[i];
-    if (dir == -1)
+    for (i = 0; i < 3; i++) {
+        g_fileName[5 + i] = (ext != NULL) ? ext[i] : '\0';
+        if (ext == NULL || ext[i] == '\0')
+            break;
+    }
+    if (dir == -1) {
         g_filePath[0] = 0;
-    else
+    } else {
         g_app->CopyPath(dir, g_filePath, flag);
-    strcat(g_filePath, g_fileName);
+        g_filePath[sizeof(g_filePath) - 1] = '\0';
+    }
+    size_t len = strlen(g_filePath);
+    if (len < sizeof(g_filePath) - 1)
+        lstrcpynA(g_filePath + len, g_fileName, (int)(sizeof(g_filePath) - len));
     return g_filePath;
 }
 
@@ -104,7 +116,10 @@ char* LocateFile(const char* path, BOOL quiet)
     char drive[64];
     CFileStatus status;
 
-    strcpy(g_locatedPath, path);
+    if (path == NULL)
+        return NULL;
+
+    lstrcpynA(g_locatedPath, path, sizeof(g_locatedPath));
     if (CFile::GetStatus(g_locatedPath, status))
         return g_locatedPath;
 
@@ -112,22 +127,30 @@ char* LocateFile(const char* path, BOOL quiet)
         return NULL;
 
 // The CD drive letter from the registry, "D:" if not set.
+    drive[0] = '\0';
     g_registry.GetString(TRUE, "CD Drive", drive, 32, "D:");
-    strcat(drive, "\\");
-    strcpy(g_locatedPath, drive);
-    strcat(g_locatedPath, "Genetics");
+    drive[31] = '\0';
+    size_t driveLen = strlen(drive);
+    if (driveLen < sizeof(drive) - 1 && (driveLen == 0 || drive[driveLen - 1] != '\\')) {
+        drive[driveLen] = '\\';
+        drive[driveLen + 1] = '\0';
+    }
+    int n = _snprintf(g_locatedPath, sizeof(g_locatedPath), "%sGenetics", drive);
+    if (n < 0 || n >= (int)sizeof(g_locatedPath))
+        g_locatedPath[sizeof(g_locatedPath) - 1] = '\0';
 
     while (!CFile::GetStatus(g_locatedPath, status)) {
         if (AfxMessageBox(0xef14, MB_RETRYCANCEL | MB_ICONEXCLAMATION, (UINT)-1) == IDCANCEL)
             return NULL;
     }
 
-    strcpy(g_locatedPath, drive);
 // Assumes an absolute path "X:\..." and drops its first 3 characters, so the rest
 // of the path is looked up from the root of the CD.
-    if (path[1] == ':')
+    if (path[0] != '\0' && path[1] == ':' && path[2] == '\\')
         path += 3;
-    strcat(g_locatedPath, path);
+    n = _snprintf(g_locatedPath, sizeof(g_locatedPath), "%s%s", drive, path);
+    if (n < 0 || n >= (int)sizeof(g_locatedPath))
+        g_locatedPath[sizeof(g_locatedPath) - 1] = '\0';
 
     if (!CFile::GetStatus(g_locatedPath, status))
         return NULL;

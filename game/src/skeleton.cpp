@@ -14,6 +14,7 @@
 // initializer 0x0042c480 / 0x0042c490 (static object below), EH unwind funclets 0x0042c465 / 0x0042c50c / 0x0042c5a4 /
 // 0x0042c603 / 0x0042ca93 / 0x0042ca9b / 0x0042caa3 / 0x0042ce00.
 #include <windows.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "skeleton.h"
@@ -308,10 +309,14 @@ void Skeleton::Init()
 // 0x0042d1d0
 void Skeleton::SetLimbPlanes()
 {
+    if (m_body == NULL) {
+        return;
+    }
+    int dir = m_direction & 3;
     int i = 0;
     do {
         int step = 1;
-        int offset = (int)(char)g_limbPlaneOffsets[m_direction][i];
+        int offset = (int)(char)g_limbPlaneOffsets[dir][i];
         if (offset < 0) {
             step = -1;
         }
@@ -384,69 +389,13 @@ void Skeleton::ApplyPose(char* pose)
 // 0x0042d590
 BOOL Skeleton::SetTargetPose(char* pose)
 {
-    char* targetCursor = m_targetPose;
-    BYTE* poseCursor = (BYTE*)pose;
-    int compare;
-    BYTE targetByte;
-    BOOL less;
-
-    // inlined strcmp(m_targetPose, pose), unrolled by two as in the binary
-    do {
-        targetByte = *targetCursor;
-        less = targetByte < *poseCursor;
-        if (targetByte != *poseCursor) {
-            compare = (1 - (UINT)less) - (UINT)(less != 0);
-            goto compared;
-        }
-        if (targetByte == 0) {
-            break;
-        }
-        targetByte = targetCursor[1];
-        less = targetByte < poseCursor[1];
-        if (targetByte != poseCursor[1]) {
-            compare = (1 - (UINT)less) - (UINT)(less != 0);
-            goto compared;
-        }
-        targetCursor = targetCursor + 2;
-        poseCursor = poseCursor + 2;
-    } while (targetByte != 0);
-    compare = 0;
-
-compared:
-    if (compare == 0) {
+    if (pose == NULL) {
+        return FALSE;
+    }
+    if (strcmp(m_targetPose, pose) == 0) {
         return IsPoseReached();
     }
-
-    // inlined strlen(pose) + 1
-    UINT remaining = 0xffffffff;
-    char* scan = pose;
-    char* end;
-    char ch;
-    do {
-        end = scan;
-        if (remaining == 0) {
-            break;
-        }
-        remaining = remaining - 1;
-        end = scan + 1;
-        ch = *scan;
-        scan = end;
-    } while (ch != '\0');
-    UINT length = ~remaining;
-
-    // inlined strcpy(m_targetPose, pose): dwords, then the tail bytes
-    char* src = end - length;
-    char* dst = m_targetPose;
-    for (UINT words = length >> 2; words != 0; words = words - 1) {
-        *(DWORD*)dst = *(DWORD*)src;
-        src = src + 4;
-        dst = dst + 4;
-    }
-    for (UINT tail = length & 3; tail != 0; tail = tail - 1) {
-        *dst = *src;
-        src = src + 1;
-        dst = dst + 1;
-    }
+    lstrcpynA(m_targetPose, pose, sizeof(m_targetPose));
     return FALSE;
 }
 
@@ -474,118 +423,67 @@ BOOL Skeleton::IsPoseReached()
 void Skeleton::Animate()
 {
     ApproachTargetPose();
-    if (*m_animCursor != '\0') {
+    if (m_animCursor != NULL && *m_animCursor != '\0') {
         if (IsPoseReached() != 0) {
             m_animCursor = m_animCursor + 2;
             if (*m_animCursor == 'R') {
                 m_animCursor = m_animation;
             }
-            char cVar1 = *m_animCursor;
-            if (cVar1 != '\0') {
-                UINT uVar4 = 0xffffffff;
-                // two digits -> pose number 0..99; not validated, so a malformed string (odd length, letters) indexes outside
-                // m_poses
-                const char* src = m_poses[(m_animCursor[0] - 0x30) * 10 + m_animCursor[1] - 0x30];
-                do {
-                    if (uVar4 == 0) {
-                        break;
-                    }
-                    uVar4 = uVar4 - 1;
-                    cVar1 = *src++;
-                } while (cVar1 != '\0');
-                uVar4 = ~uVar4;
-                src = src - uVar4;
-                char* dst = m_targetPose;
-                for (UINT uVar5 = uVar4 >> 2; uVar5 != 0; uVar5 = uVar5 - 1) {
-                    *(DWORD*)dst = *(const DWORD*)src;
-                    src = src + 4;
-                    dst = dst + 4;
-                }
-                for (uVar4 = uVar4 & 3; uVar4 != 0; uVar4 = uVar4 - 1) {
-                    *dst = *src;
-                    src = src + 1;
-                    dst = dst + 1;
-                }
+            if (m_animCursor[0] >= '0' && m_animCursor[0] <= '9' &&
+                m_animCursor[1] >= '0' && m_animCursor[1] <= '9') {
+                int poseIdx = (m_animCursor[0] - '0') * 10 + (m_animCursor[1] - '0');
+                lstrcpynA(m_targetPose, m_poses[poseIdx], sizeof(m_targetPose));
             }
         }
     }
 }
 
 // Starts an animation (e.g. a walking gait) from a string of two-digit pose numbers and makes its first pose
-// the target at once. The string is copied into the 32-byte m_animation without a length check (callers pass the
-// gait strings, at most 17 characters).
+// the target at once. Bounded to m_animation[32] and validates pose digits before indexing m_poses.
 // 0x0042d6c0
 void Skeleton::StartAnimation(char* text)
 {
-    UINT uVar4 = 0xffffffff;
-    char* dst = m_animation;
-    const char* src = text;
-    char cVar2;
-    do {
-        if (uVar4 == 0) {
-            break;
-        }
-        uVar4 = uVar4 - 1;
-        cVar2 = *src++;
-    } while (cVar2 != '\0');
-    uVar4 = ~uVar4;
-    src = src - uVar4;
-    char* p = dst;
-    for (UINT n = uVar4 >> 2; n != 0; n = n - 1) {
-        *(DWORD*)p = *(const DWORD*)src;
-        src = src + 4;
-        p = p + 4;
+    if (text == NULL) {
+        return;
     }
-    for (UINT n = uVar4 & 3; n != 0; n = n - 1) {
-        *p = *src;
-        src = src + 1;
-        p = p + 1;
-    }
+    lstrcpynA(m_animation, text, sizeof(m_animation));
     m_animCursor = m_animation;
-    uVar4 = 0xffffffff;
-    src = m_poses[(m_animation[0] - 0x30) * 10 + m_animation[1] - 0x30];
-    do {
-        if (uVar4 == 0) {
-            break;
-        }
-        uVar4 = uVar4 - 1;
-        cVar2 = *src++;
-    } while (cVar2 != '\0');
-    uVar4 = ~uVar4;
-    src = src - uVar4;
-    p = m_targetPose;
-    for (UINT n = uVar4 >> 2; n != 0; n = n - 1) {
-        *(DWORD*)p = *(const DWORD*)src;
-        src = src + 4;
-        p = p + 4;
-    }
-    for (UINT n = uVar4 & 3; n != 0; n = n - 1) {
-        *p = *src;
-        src = src + 1;
-        p = p + 1;
+    if (m_animation[0] >= '0' && m_animation[0] <= '9' &&
+        m_animation[1] >= '0' && m_animation[1] <= '9') {
+        int poseIdx = (m_animation[0] - '0') * 10 + (m_animation[1] - '0');
+        lstrcpynA(m_targetPose, m_poses[poseIdx], sizeof(m_targetPose));
     }
 }
 
 // The script command "anim [....]": copies the pose numbers between '[' and ']' into m_animation and rewinds.
 // Returns the script position after the "] ". `part` is ignored (a skeleton animates as a whole).
-// REVIEW-BUG R-GB-26: as in Entity::SetAnimation (R-GB-20) there is no length check: more than 31 characters
-// between the brackets overrun m_animation into m_animCursor and the fields after it.
+// FIXED (R-GB-26): clamp copied length to 31 chars + NUL, stop on missing ']', and advance cleanly past ']'.
 // 0x0042d740
 char* Skeleton::SetAnimation(char* text, int part)
 {
-    char* p = text + 1;
-    m_animCursor = m_animation;
-    char c = *p;
-    while (c != ']') {
-        c = *p;
-        p = p + 1;
-        *m_animCursor = c;
-        m_animCursor = m_animCursor + 1;
-        c = *p;
+    (void)part;
+    if (text == NULL || *text == '\0') {
+        m_animation[0] = '\0';
+        m_animCursor = m_animation;
+        return text;
     }
-    *m_animCursor = '\0';
+    char* p = text + 1;
+    int len = 0;
+    while (*p != ']' && *p != '\0') {
+        if (len < 31) {
+            m_animation[len++] = *p;
+        }
+        p++;
+    }
+    m_animation[len] = '\0';
     m_animCursor = m_animation;
-    return p + 2;
+    if (*p == ']') {
+        p++;
+        if (*p != '\0') {
+            p++;
+        }
+    }
+    return p;
 }
 
 // TRUE when the animation string has been played to its end.
@@ -832,6 +730,8 @@ void Skeleton::DestroyParts()
     }
     if (m_body != NULL) {
         delete m_body;
+        // FIXED (R-GB-27): clear m_body so a mid-BuildFromGenome exception cannot double-delete it in ~Skeleton().
+        m_body = NULL;
     }
     if (m_gallery != NULL) {
         m_gallery->Release();
@@ -1266,23 +1166,34 @@ DWORD Skeleton::FindPartFile(int part, int genus, int sex, int age, int breed, c
 
 // Reads the body's attachment (.ATT) file: 10 lines (one per image), each with 6 x,y pairs (head, left leg, right
 // leg, left arm, right arm, tail), into the static s_bodyData (so the result is only valid until the next call).
-// REVIEW-BUG R-GB-28: there is no check that the file was found or opened (FindPartFile may return 0). If it
-// was not, every `in >> x` fails and leaves x and y unset, so the body's joint table is filled with leftover
-// stack values and the creature is drawn in pieces. LoadLimbData below has the same problem.
+// FIXED (R-GB-28): zero-initialise s_bodyData, verify moniker != 0 and fopen succeeds, and check fscanf results.
 // 0x0042ddc0
 BodyData* Skeleton::LoadBodyData(int part, int genus, int sex, int age, int breed)
 {
+    memset(&s_bodyData, 0, sizeof(s_bodyData));
     DWORD moniker = FindPartFile(part, genus, sex, age, breed, s_attExt, 6);
-    ifstream in(MakeFilePath(moniker, s_attExt, 6, IsFileLocal(moniker, s_attExt, 6, TRUE)));
+    if (moniker == 0) {
+        return &s_bodyData;
+    }
+    const char* path = MakeFilePath(moniker, s_attExt, 6, IsFileLocal(moniker, s_attExt, 6, TRUE));
+    if (path == NULL) {
+        return &s_bodyData;
+    }
+    FILE* in = fopen(path, "r");
+    if (in == NULL) {
+        return &s_bodyData;
+    }
     int pose = 0;
     do {
         int j = 6;
         BYTE* dst = (BYTE*)&s_bodyData + pose;
         do {
-            int x;
-            int y;
-            istream& stream = in.operator>>(x);
-            stream.operator>>(y);
+            int x = 0;
+            int y = 0;
+            if (fscanf(in, "%d %d", &x, &y) != 2) {
+                fclose(in);
+                return &s_bodyData;
+            }
             j--;
             dst[0] = (BYTE)x;
             dst[0x3c] = (BYTE)y;
@@ -1290,24 +1201,40 @@ BodyData* Skeleton::LoadBodyData(int part, int genus, int sex, int age, int bree
         } while (j != 0);
         pose++;
     } while (pose < 10);
+    fclose(in);
     return &s_bodyData;
 }
 
 // Reads a limb segment's .ATT file: 10 lines of start x, start y, end x, end y, into the static s_limbData
-// (valid until the next call). Same missing-file problem as LoadBodyData (R-GB-28).
+// (valid until the next call).
+// FIXED (R-GB-28): zero-initialise s_limbData, verify moniker != 0 and fopen succeeds, and check fscanf results.
 // 0x0042dec0
 LimbData* Skeleton::LoadLimbData(int part, int genus, int sex, int age, int breed)
 {
+    memset(&s_limbData, 0, sizeof(s_limbData));
     DWORD moniker = FindPartFile(part, genus, sex, age, breed, s_attExt, 6);
-    ifstream in(MakeFilePath(moniker, s_attExt, 6, IsFileLocal(moniker, s_attExt, 6, TRUE)));
+    if (moniker == 0) {
+        return &s_limbData;
+    }
+    const char* path = MakeFilePath(moniker, s_attExt, 6, IsFileLocal(moniker, s_attExt, 6, TRUE));
+    if (path == NULL) {
+        return &s_limbData;
+    }
+    FILE* in = fopen(path, "r");
+    if (in == NULL) {
+        return &s_limbData;
+    }
     for (int pose = 0; pose < 10; pose++) {
-        int sx, sy, ex, ey;
-        in >> sx >> sy >> ex >> ey;
+        int sx = 0, sy = 0, ex = 0, ey = 0;
+        if (fscanf(in, "%d %d %d %d", &sx, &sy, &ex, &ey) != 4) {
+            break;
+        }
         s_limbData.startX[pose] = (BYTE)sx;
         s_limbData.startY[pose] = (BYTE)sy;
         s_limbData.endX[pose] = (BYTE)ex;
         s_limbData.endY[pose] = (BYTE)ey;
     }
+    fclose(in);
     return &s_limbData;
 }
 
@@ -1365,19 +1292,15 @@ void Skeleton::BuildFromGenome(CGenome* genome, int age)
 
     int imageCount = 0;
     int dataOffset = 0;
-    // header: 8 bytes per image (4-byte file offset, 2-byte width, 2-byte height); the +100 is slack for the 2 extra
-    // bytes the height store writes past each entry (see below).
-    int headerSize = totalImages * 8 + 2;
+    // FIXED (R-GB-29): CGallery reads the 2-byte count followed by 8 bytes per image (offset, WORD width, WORD height),
+    // so pixel data starts at file offset 2 + headerSize (where headerSize = totalImages * 8).
+    int headerSize = totalImages * 8;
     BYTE* header = new BYTE[headerSize + 100];
+    memset(header, 0, headerSize + 100);
     int* entry = (int*)header;
 
     CFile file(MakeFilePath(genome->m_moniker, s_spriteExt, 4, TRUE), CFile::modeCreate | CFile::modeWrite);
     // write a placeholder count and header now; both are rewritten with the real values at the end
-    // REVIEW-BUG R-GB-29: headerSize already includes 2 bytes for the image count, but the count is written separately
-    // as well, so the pixel data really starts at file offset headerSize + 2 while every image's offset below says
-    // headerSize + dataOffset. Each image is therefore read starting 2 bytes early: it is shifted by 2 pixels, taking
-    // its first 2 pixels from the previous image (or the header) and losing its last 2. Usually invisible because the
-    // sprites' edges are transparent.
     file.Write(&imageCount, 2);
     file.Write(header, headerSize);
 
@@ -1427,10 +1350,9 @@ void Skeleton::BuildFromGenome(CGenome* genome, int age)
         for (int i = 0; i < gallery->m_count; i++) {
             int height = gallery->m_images[i].m_height;
             int width = gallery->m_images[i].m_width;
-            entry[0] = headerSize + dataOffset;
-            entry[1] = width;
-            // stores 4 bytes at entry + 6: the 2-byte height plus 2 bytes of the next entry (overwritten by it)
-            *(int*)((BYTE*)entry + 6) = height;
+            entry[0] = 2 + headerSize + dataOffset;
+            *(WORD*)((BYTE*)entry + 4) = (WORD)width;
+            *(WORD*)((BYTE*)entry + 6) = (WORD)height;
             entry += 2;
             file.Write(gallery->m_images[i].Touch(), height * width);
             dataOffset += height * width;
@@ -1443,7 +1365,7 @@ void Skeleton::BuildFromGenome(CGenome* genome, int age)
     file.Write(&imageCount, 2);
     file.Write(header, headerSize);
     file.Close();
-    operator delete(header);  // xpvalidate F07: MSVC 4 calls operator delete (MFC40 #731) unguarded for a type without a destructor
+    delete[] header;
 
     // open the new sprite file as the creature's gallery and create the parts from it
     m_gallery = CGallery::Get(genome->m_moniker, 0, totalImages, FALSE);
@@ -1535,13 +1457,6 @@ void Skeleton::Serialize(CArchive& ar)
             ar << CString(m_gaits[i]);
         }
     } else {
-        const char* src;
-        const char* end;
-        char* dst;
-        UINT n;
-        UINT len;
-        char c;
-
         if (ar.m_lpBufCur + 4 > ar.m_lpBufMax) ar.FillBuffer(4 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
         m_moniker = *(DWORD*)ar.m_lpBufCur;
         ar.m_lpBufCur += 4;
@@ -1558,6 +1473,9 @@ void Skeleton::Serialize(CArchive& ar)
         if (ar.m_lpBufCur + 1 > ar.m_lpBufMax) ar.FillBuffer(1 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
         m_direction = *(BYTE*)ar.m_lpBufCur;
         ar.m_lpBufCur += 1;
+        if (m_direction > 3) {
+            m_direction = 2;
+        }
         if (ar.m_lpBufCur + 1 > ar.m_lpBufMax) ar.FillBuffer(1 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
         m_foot = *(BYTE*)ar.m_lpBufCur;
         ar.m_lpBufCur += 1;
@@ -1572,29 +1490,7 @@ void Skeleton::Serialize(CArchive& ar)
         ar.m_lpBufCur += 4;
 
         ar >> string;
-        src = string;
-        len = 0xffffffff;
-        do {
-            end = src;
-            if (len == 0) break;
-            len = len - 1;
-            end = src + 1;
-            c = *src;
-            src = end;
-        } while (c != '\0');
-        len = ~len;
-        src = end - len;
-        dst = m_pose;
-        for (n = len >> 2; n != 0; n--) {
-            *(DWORD*)dst = *(const DWORD*)src;
-            src += 4;
-            dst += 4;
-        }
-        for (n = len & 3; n != 0; n--) {
-            *dst = *src;
-            src++;
-            dst++;
-        }
+        lstrcpynA(m_pose, string, sizeof(m_pose));
 
         if (ar.m_lpBufCur + 1 > ar.m_lpBufMax) ar.FillBuffer(1 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
         m_expression = *(BYTE*)ar.m_lpBufCur;
@@ -1606,87 +1502,17 @@ void Skeleton::Serialize(CArchive& ar)
         m_value115 = *(BYTE*)ar.m_lpBufCur;
         ar.m_lpBufCur += 1;
 
-        char (*pose)[16] = m_poses;
-        for (int i = 100; i != 0; i--) {
+        for (int i = 0; i < 100; i++) {
             ar >> string;
-            src = string;
-            len = 0xffffffff;
-            do {
-                end = src;
-                if (len == 0) break;
-                len = len - 1;
-                end = src + 1;
-                c = *src;
-                src = end;
-            } while (c != '\0');
-            len = ~len;
-            src = end - len;
-            dst = *pose;
-            for (n = len >> 2; n != 0; n--) {
-                *(DWORD*)dst = *(const DWORD*)src;
-                src += 4;
-                dst += 4;
-            }
-            pose++;
-            for (n = len & 3; n != 0; n--) {
-                *dst = *src;
-                src++;
-                dst++;
-            }
+            lstrcpynA(m_poses[i], string, sizeof(m_poses[i]));
         }
 
-        char (*gait)[18] = m_gaits;
-        for (int i = 8; i != 0; i--) {
+        for (int i = 0; i < 8; i++) {
             ar >> string;
-            src = string;
-            len = 0xffffffff;
-            do {
-                end = src;
-                if (len == 0) break;
-                len = len - 1;
-                end = src + 1;
-                c = *src;
-                src = end;
-            } while (c != '\0');
-            len = ~len;
-            src = end - len;
-            dst = *gait;
-            for (n = len >> 2; n != 0; n--) {
-                *(DWORD*)dst = *(const DWORD*)src;
-                src += 4;
-                dst += 4;
-            }
-            gait++;
-            for (n = len & 3; n != 0; n--) {
-                *dst = *src;
-                src++;
-                dst++;
-            }
+            lstrcpynA(m_gaits[i], string, sizeof(m_gaits[i]));
         }
 
-        src = m_pose;
-        len = 0xffffffff;
-        do {
-            end = src;
-            if (len == 0) break;
-            len = len - 1;
-            end = src + 1;
-            c = *src;
-            src = end;
-        } while (c != '\0');
-        len = ~len;
-        src = end - len;
-        dst = m_targetPose;
-        for (n = len >> 2; n != 0; n--) {
-            *(DWORD*)dst = *(const DWORD*)src;
-            src += 4;
-            dst += 4;
-        }
-        for (n = len & 3; n != 0; n--) {
-            *dst = *src;
-            src++;
-            dst++;
-        }
+        lstrcpynA(m_targetPose, m_pose, sizeof(m_targetPose));
         Arrange();
     }
 }

@@ -86,12 +86,12 @@ CEventBar::CEventBar()
 
 // Adds an alert for object (CAOS EVNT). If it is already shown, just refreshes the
 // panes. If all four panes are full, the oldest alert is removed first.
-// REVIEW-BUG R-GE-18: the object is not checked. A script that passes 0 (e.g. EVNT
-// with no valid target) stores a NULL entry, and UpdatePanes then reads its
-// classifier through the NULL pointer and the game crashes.
+// FIXED (R-GE-18): ignore NULL objects and guard m_count < 4.
 // 0x00406390
 void CEventBar::AddObject(Object* object)
 {
+    if (object == NULL)
+        return;
     int i = 0;
     int count = m_count;
     if (0 < count) {
@@ -105,11 +105,13 @@ void CEventBar::AddObject(Object* object)
             i++;
         } while (i < count);
     }
-    if (count == 4) {
+    if (m_count >= 4) {
         RemoveObject(m_objects[0], TRUE);
     }
-    m_objects[m_count] = object;
-    m_count = m_count + 1;
+    if (m_count < 4) {
+        m_objects[m_count] = object;
+        m_count = m_count + 1;
+    }
     UpdatePanes();
 }
 
@@ -121,6 +123,8 @@ void CEventBar::AddObject(Object* object)
 // 0x00406410
 void CEventBar::RemoveObject(Object* object, BOOL notify)
 {
+    if (object == NULL)
+        return;
     int found = -1;
     int i = 0;
     if (0 < m_count) {
@@ -178,7 +182,11 @@ void CEventBar::UpdatePanes()
 {
     CString text;
 
-    for (int i = 0; i < m_count; i++) {
+    for (int i = 0; i < m_count && i < 4; i++) {
+        if (m_objects[i] == NULL) {
+            SetPaneStyle(4 - i, SBPS_DISABLED | SBPS_NOBORDERS);
+            continue;
+        }
         UINT id;
         if ((m_objects[i]->m_classifier & 0xff000000) == 0x04000000) {
 // m_dead == 0 adds 1: live creature 0xef1c, dead creature 0xef1b.
@@ -281,7 +289,7 @@ void CEventBar::OnLButtonDblClk(UINT nFlags, CPoint point)
         do {
             RECT rect;
             GetItemRect(4 - i, &rect);
-            if (PtInRect(&rect, point)) {
+            if (m_objects[i] != NULL && PtInRect(&rect, point)) {
                 int x = m_objects[i]->GetX();
                 int y = m_objects[i]->GetY();
                 CWorldWnd* world = g_view->m_worldWnd;
@@ -319,9 +327,7 @@ void CEventBar::OnLButtonDblClk(UINT nFlags, CPoint point)
 // Save/load. File layout: int count, count object references (MFC WriteObject /
 // ReadObject, so each object is stored once and shared), int m_value94,
 // int m_value98. The ints use MFC's inline buffer code written out.
-// REVIEW-BUG R-GE-17: on loading, count is not checked against the 4 slots: a
-// damaged world file with a bigger count overwrites the members after m_objects
-// (and beyond).
+// FIXED (R-GE-17): bounds-check loaded count against the 4 slots of m_objects.
 // 0x00406a20
 void CEventBar::Serialize(CArchive& ar)
 {
@@ -330,8 +336,14 @@ void CEventBar::Serialize(CArchive& ar)
         if (ar.m_lpBufCur + 4 > ar.m_lpBufMax) {
             ar.FillBuffer(4 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
         }
-        m_count = *(int*)ar.m_lpBufCur;
+        int loadedCount = *(int*)ar.m_lpBufCur;
         ar.m_lpBufCur += 4;
+        if (loadedCount < 0) {
+            loadedCount = 0;
+        } else if (loadedCount > 4) {
+            loadedCount = 4;
+        }
+        m_count = loadedCount;
         if (0 < m_count) {
             Object** p = m_objects;
             do {

@@ -20,10 +20,11 @@
 // 0x00414c20
 void BlitTransparent(const BYTE* src, int sx, int sy, int srcPitch, void* dst, int dx, int dy, int dstPitch, int width, int height)
 {
+    // FIXED (QUIRK-1): guard against NULL pointers and non-positive dimensions so do/while loops never underflow to 2^32.
+    if (src == NULL || dst == NULL || width <= 0 || height <= 0)
+        return;
     const BYTE* from = src + sy * srcPitch + sx;
     BYTE* to = (BYTE*)dst + dy * dstPitch + dx;
-    // QUIRK-1 (ORIGINAL BUG, kept): both counters are tested after the step (`loop` for the row, `dec edx; jnz` for the
-    // rows, 0x00414c7f / 0x00414c86), so a width or height of 0 runs 2^32 times instead of none. Callers never pass 0.
     unsigned int rows = (unsigned int)height;
     do {
         unsigned int count = (unsigned int)width;
@@ -43,10 +44,11 @@ void BlitTransparent(const BYTE* src, int sx, int sy, int srcPitch, void* dst, i
 // 0x00414ca0
 void BlitOpaque(const BYTE* src, int sx, int sy, int srcPitch, void* dst, int dx, int dy, int dstPitch, int width, int height)
 {
+    // FIXED (QUIRK-1): guard against NULL pointers and non-positive dimensions so the row loop never underflows to 2^32.
+    if (src == NULL || dst == NULL || width <= 0 || height <= 0)
+        return;
     const BYTE* from = src + sy * srcPitch + sx;
     BYTE* to = (BYTE*)dst + dy * dstPitch + dx;
-    // QUIRK-1 (ORIGINAL BUG, kept): the row counter is tested after the step (`dec edx; jnz` at 0x00414d06, 0x00414d1b and
-    // at 0x00414d29), so a height of 0 copies 2^32 rows instead of none. A width of 0 copies nothing (`rep movs`, ECX 0).
     unsigned int rows = (unsigned int)height;
     do {
         memcpy(to, from, width);

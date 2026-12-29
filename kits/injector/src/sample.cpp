@@ -28,9 +28,8 @@ Sample::Sample()
 Sample::~Sample()
 {
     if (m_buffer != NULL) {
-        // REVIEW-QUIRK R-INJ-36: m_buffer is a COM interface (IDirectSoundBuffer), which must be freed with
-        // Release(), not C++ delete. Never reached in practice: SoundManager::DeleteSample releases the buffer
-        // and sets m_buffer to NULL before deleting the sample.
-        delete m_buffer;
+        // R-INJ-36: release COM interface instead of C++ delete.
+        m_buffer->Release();
+        m_buffer = NULL;
     }
 }

@@ -14,6 +14,7 @@
 // CWinApp), 0x00404c43 / 0x00404c5e / 0x00404c72 (InitInstance: CObject::operator delete 0x00401320 of the sheet / the sound manager,
 // ~CString of the caption), 0x00404d8b / 0x00404d93 / 0x00404da5 (RegisterTool: the two CStrings, ~CRegistryHandler).
 #include <windows.h>
+#include <stdio.h>
 #include "scorekitapp.h"
 #include "scoresheet.h"
 #include "registryhandler.h"
@@ -114,8 +115,10 @@ BOOL CScoreKitApp::InitInstance()
             if (g_soundManager == NULL)
                 g_soundManager = new SoundManager;
 
-            g_soundManager->SetCacheSize(64);
-            g_soundManager->Play(0x7074696b, &m_music, -1000, 0, TRUE);
+            if (g_soundManager != NULL) {
+                g_soundManager->SetCacheSize(64);
+                g_soundManager->Play(0x7074696b, &m_music, -1000, 0, TRUE);
+            }
             return TRUE;
         }
     }
@@ -143,8 +146,12 @@ BOOL CScoreKitApp::RegisterTool()
 
     char name[96];
     char value[192];
-    wsprintf(name, "Tool%d", 8);
-    wsprintf(value, "%s|%s|%s|%d", "Score.OLE", (LPCSTR)title, (LPCSTR)description, 8);
+    int n = _snprintf(name, sizeof(name), "Tool%d", 8);
+    if (n < 0 || n >= (int)sizeof(name))
+        name[sizeof(name) - 1] = '\0';
+    n = _snprintf(value, sizeof(value), "%s|%s|%s|%d", "Score.OLE", (LPCSTR)title, (LPCSTR)description, 8);
+    if (n < 0 || n >= (int)sizeof(value))
+        value[sizeof(value) - 1] = '\0';
     registry.SetString(FALSE, name, value);
 
     return TRUE;
@@ -162,17 +169,19 @@ BOOL CScoreKitApp::CreateAppFont()
 // 0x00404df0
 void CScoreKitApp::StopMusic()
 {
-    if (m_music != -1) {
+    if (g_soundManager != NULL && m_music != -1) {
         g_soundManager->Stop(m_music, FALSE);
         m_music = -1;
     }
 }
 
-// Starts the background tune again (game resumed). It does not check whether it is already playing.
+// Starts the background tune again (game resumed) if it is not already playing.
 // 0x00404e20
 void CScoreKitApp::PlayMusic()
 {
-    g_soundManager->Play(0x7074696b, &m_music, -1000, 0, TRUE);
+    if (g_soundManager != NULL && m_music == -1) {
+        g_soundManager->Play(0x7074696b, &m_music, -1000, 0, TRUE);
+    }
 }
 
 // Program end: stops the music, deletes the sound player and the font, destroys and deletes the window.

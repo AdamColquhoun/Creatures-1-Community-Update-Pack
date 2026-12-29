@@ -8,6 +8,7 @@
 // Compiler-generated, not reconstructed as source: 0x0042f8b0 scalar deleting destructor, 0x0042f8e0 / 0x0042f8f0 the
 // AFX_CLASSINIT initializer (static object below), EH unwind funclets 0x0042f7b2 / 0x0042f7dc / 0x0043089a / 0x00430903.
 #include <windows.h>
+#include <string.h>
 #include "body.h"
 
 // RE_CLASS(Body)
@@ -54,7 +55,11 @@ CArchive& AFXAPI operator>>(CArchive& ar, Body*& pOb)
 // 0x00430820
 Body::Body(BodyData* data, CGallery* gallery, BYTE basePose, int plane)
 {
-    m_data = *data;
+    if (data != NULL) {
+        m_data = *data;
+    } else {
+        memset(&m_data, 0, sizeof(m_data));
+    }
     m_gallery = gallery;
     m_basePose = basePose;
     m_plane = plane;

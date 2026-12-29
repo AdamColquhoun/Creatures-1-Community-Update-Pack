@@ -263,138 +263,165 @@ void CBiochemistry::Serialize(CArchive& ar)
         } while (n != 0);
 
         int i = 0;
+        int rawEmitterCount = m_emitterCount;
+        int emitterLimit = rawEmitterCount;
+        if (emitterLimit < 0) emitterLimit = 0;
+        if (emitterLimit > 128) emitterLimit = 128;
         Emitter* emitter = m_emitters;
-        if (0 < m_emitterCount) {
+        if (0 < rawEmitterCount) {
+            Emitter discard;
             do {
+                Emitter* target = (i < emitterLimit) ? emitter : &discard;
                 if (ar.m_lpBufCur + 1 > ar.m_lpBufMax) ar.FillBuffer(1 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
-                emitter->m_organ = *ar.m_lpBufCur;
+                target->m_organ = *ar.m_lpBufCur;
                 ar.m_lpBufCur += 1;
 
                 if (ar.m_lpBufCur + 1 > ar.m_lpBufMax) ar.FillBuffer(1 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
-                emitter->m_tissue = *ar.m_lpBufCur;
+                target->m_tissue = *ar.m_lpBufCur;
                 ar.m_lpBufCur += 1;
 
                 if (ar.m_lpBufCur + 1 > ar.m_lpBufMax) ar.FillBuffer(1 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
-                emitter->m_locus = *ar.m_lpBufCur;
+                target->m_locus = *ar.m_lpBufCur;
                 ar.m_lpBufCur += 1;
 
                 if (ar.m_lpBufCur + 1 > ar.m_lpBufMax) ar.FillBuffer(1 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
-                emitter->m_chemical = *ar.m_lpBufCur;
+                target->m_chemical = *ar.m_lpBufCur;
                 ar.m_lpBufCur += 1;
 
                 if (ar.m_lpBufCur + 1 > ar.m_lpBufMax) ar.FillBuffer(1 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
-                emitter->m_threshold = *ar.m_lpBufCur;
+                target->m_threshold = *ar.m_lpBufCur;
                 ar.m_lpBufCur += 1;
 
                 if (ar.m_lpBufCur + 1 > ar.m_lpBufMax) ar.FillBuffer(1 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
-                emitter->m_rate = *ar.m_lpBufCur;
+                target->m_rate = *ar.m_lpBufCur;
                 ar.m_lpBufCur += 1;
 
                 if (ar.m_lpBufCur + 1 > ar.m_lpBufMax) ar.FillBuffer(1 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
-                emitter->m_gain = *ar.m_lpBufCur;
+                target->m_gain = *ar.m_lpBufCur;
                 ar.m_lpBufCur += 1;
 
                 if (ar.m_lpBufCur + 1 > ar.m_lpBufMax) ar.FillBuffer(1 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
-                emitter->m_flags = *ar.m_lpBufCur;
+                target->m_flags = *ar.m_lpBufCur;
                 ar.m_lpBufCur += 1;
 
+                if (i < emitterLimit) {
+                    // re-find the locus byte this emitter reads (1 = emitter side of the locus map)
+                    target->m_address = GetLocusAddress(1, target->m_organ, target->m_tissue, target->m_locus);
+                    emitter++;
+                }
                 i++;
-                // re-find the locus byte this emitter reads (1 = emitter side of the locus map)
-                emitter->m_address = GetLocusAddress(1, emitter->m_organ, emitter->m_tissue, emitter->m_locus);
-                emitter++;
-            } while (i < m_emitterCount);
+            } while (i < rawEmitterCount);
         }
+        m_emitterCount = emitterLimit;
 
         i = 0;
+        int rawReceptorCount = m_receptorCount;
+        int receptorLimit = rawReceptorCount;
+        if (receptorLimit < 0) receptorLimit = 0;
+        if (receptorLimit > 128) receptorLimit = 128;
         Receptor* receptor = m_receptors;
-        if (0 < m_receptorCount) {
+        if (0 < rawReceptorCount) {
+            Receptor discard;
             do {
+                Receptor* target = (i < receptorLimit) ? receptor : &discard;
                 if (ar.m_lpBufCur + 1 > ar.m_lpBufMax) ar.FillBuffer(1 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
-                receptor->m_organ = *ar.m_lpBufCur;
+                target->m_organ = *ar.m_lpBufCur;
                 ar.m_lpBufCur += 1;
 
                 if (ar.m_lpBufCur + 1 > ar.m_lpBufMax) ar.FillBuffer(1 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
-                receptor->m_tissue = *ar.m_lpBufCur;
+                target->m_tissue = *ar.m_lpBufCur;
                 ar.m_lpBufCur += 1;
 
                 if (ar.m_lpBufCur + 1 > ar.m_lpBufMax) ar.FillBuffer(1 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
-                receptor->m_locus = *ar.m_lpBufCur;
+                target->m_locus = *ar.m_lpBufCur;
                 ar.m_lpBufCur += 1;
 
                 if (ar.m_lpBufCur + 1 > ar.m_lpBufMax) ar.FillBuffer(1 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
-                receptor->m_chemical = *ar.m_lpBufCur;
+                target->m_chemical = *ar.m_lpBufCur;
                 ar.m_lpBufCur += 1;
 
                 if (ar.m_lpBufCur + 1 > ar.m_lpBufMax) ar.FillBuffer(1 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
-                receptor->m_threshold = *ar.m_lpBufCur;
+                target->m_threshold = *ar.m_lpBufCur;
                 ar.m_lpBufCur += 1;
 
                 if (ar.m_lpBufCur + 1 > ar.m_lpBufMax) ar.FillBuffer(1 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
-                receptor->m_nominal = *ar.m_lpBufCur;
+                target->m_nominal = *ar.m_lpBufCur;
                 ar.m_lpBufCur += 1;
 
                 if (ar.m_lpBufCur + 1 > ar.m_lpBufMax) ar.FillBuffer(1 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
-                receptor->m_gain = *ar.m_lpBufCur;
+                target->m_gain = *ar.m_lpBufCur;
                 ar.m_lpBufCur += 1;
 
                 if (ar.m_lpBufCur + 1 > ar.m_lpBufMax) ar.FillBuffer(1 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
-                receptor->m_flags = *ar.m_lpBufCur;
+                target->m_flags = *ar.m_lpBufCur;
                 ar.m_lpBufCur += 1;
 
+                if (i < receptorLimit) {
+                    target->m_address = GetLocusAddress(0, target->m_organ, target->m_tissue, target->m_locus);
+                    // FIXED (R-GA-02): guard against NULL locus pointer before writing nominal value.
+                    if (target->m_address != NULL) {
+                        *target->m_address = target->m_nominal;  // start the locus at its resting value
+                    }
+                    receptor++;
+                }
                 i++;
-                receptor->m_address = GetLocusAddress(0, receptor->m_organ, receptor->m_tissue, receptor->m_locus);
-                // REVIEW-BUG R-GA-02: GetLocusAddress can return NULL (a brain locus number the brain does not have,
-                // which only a mutated gene produces; ReadGenes keeps such receptors, unset). Loading a saved creature
-                // with one then writes through a NULL pointer here and crashes.
-                *receptor->m_address = receptor->m_nominal;  // start the locus at its resting value
-                receptor++;
-            } while (i < m_receptorCount);
+            } while (i < rawReceptorCount);
         }
+        m_receptorCount = receptorLimit;
 
         i = 0;
+        int rawReactionCount = m_reactionCount;
+        int reactionLimit = rawReactionCount;
+        if (reactionLimit < 0) reactionLimit = 0;
+        if (reactionLimit > 128) reactionLimit = 128;
         Reaction* reaction = m_reactions;
-        if (0 < m_reactionCount) {
+        if (0 < rawReactionCount) {
+            Reaction discard;
             do {
+                Reaction* target = (i < reactionLimit) ? reaction : &discard;
                 if (ar.m_lpBufCur + 1 > ar.m_lpBufMax) ar.FillBuffer(1 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
-                reaction->m_count1 = *ar.m_lpBufCur;
+                target->m_count1 = *ar.m_lpBufCur;
                 ar.m_lpBufCur += 1;
 
                 if (ar.m_lpBufCur + 1 > ar.m_lpBufMax) ar.FillBuffer(1 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
-                reaction->m_reactant1 = *ar.m_lpBufCur;
+                target->m_reactant1 = *ar.m_lpBufCur;
                 ar.m_lpBufCur += 1;
 
                 if (ar.m_lpBufCur + 1 > ar.m_lpBufMax) ar.FillBuffer(1 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
-                reaction->m_count2 = *ar.m_lpBufCur;
+                target->m_count2 = *ar.m_lpBufCur;
                 ar.m_lpBufCur += 1;
 
                 if (ar.m_lpBufCur + 1 > ar.m_lpBufMax) ar.FillBuffer(1 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
-                reaction->m_reactant2 = *ar.m_lpBufCur;
+                target->m_reactant2 = *ar.m_lpBufCur;
                 ar.m_lpBufCur += 1;
 
                 if (ar.m_lpBufCur + 1 > ar.m_lpBufMax) ar.FillBuffer(1 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
-                reaction->m_rate = *ar.m_lpBufCur;
+                target->m_rate = *ar.m_lpBufCur;
                 ar.m_lpBufCur += 1;
 
                 if (ar.m_lpBufCur + 1 > ar.m_lpBufMax) ar.FillBuffer(1 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
-                reaction->m_count3 = *ar.m_lpBufCur;
+                target->m_count3 = *ar.m_lpBufCur;
                 ar.m_lpBufCur += 1;
 
                 if (ar.m_lpBufCur + 1 > ar.m_lpBufMax) ar.FillBuffer(1 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
-                reaction->m_product1 = *ar.m_lpBufCur;
+                target->m_product1 = *ar.m_lpBufCur;
                 ar.m_lpBufCur += 1;
 
                 if (ar.m_lpBufCur + 1 > ar.m_lpBufMax) ar.FillBuffer(1 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
-                reaction->m_count4 = *ar.m_lpBufCur;
+                target->m_count4 = *ar.m_lpBufCur;
                 ar.m_lpBufCur += 1;
 
                 if (ar.m_lpBufCur + 1 > ar.m_lpBufMax) ar.FillBuffer(1 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
-                reaction->m_product2 = *ar.m_lpBufCur;
+                target->m_product2 = *ar.m_lpBufCur;
                 ar.m_lpBufCur += 1;
 
+                if (i < reactionLimit) {
+                    reaction++;
+                }
                 i++;
-                reaction++;
-            } while (i < m_reactionCount);
+            } while (i < rawReactionCount);
         }
+        m_reactionCount = reactionLimit;
     }
     return;
 }
@@ -423,6 +450,12 @@ void CBiochemistry::ReadGenes(CGenome* genome)
             int locus = genome->ReadClamped(0, 255);
             int j = 0;
             BYTE* address = GetLocusAddress(0, (BYTE)organ, (BYTE)tissue, (BYTE)locus);
+            // FIXED (R-GA-02): skip receptor genes with an unknown/NULL locus instead of storing a NULL m_address.
+            if (address == NULL)
+            {
+                found = genome->FindNextGene(1, 0, 5, 0);
+                continue;
+            }
             Receptor* receptor = NULL;
             // reuse an existing receptor on the same locus, else append a new one
             // REVIEW-QUIRK R-GA-03: receptors are matched on the locus only (emitters below also compare the
@@ -454,17 +487,12 @@ void CBiochemistry::ReadGenes(CGenome* genome)
             receptor->m_tissue = (BYTE)tissue;
             receptor->m_locus = (BYTE)locus;
             receptor->m_address = address;
-            // An unknown locus (NULL) still uses up a table entry, and the rest of the gene is not read; the next
-            // FindNextGene simply scans on to the next gene marker.
-            if (address != NULL)
-            {
-                receptor->m_chemical = (BYTE)genome->ReadClamped(0, 255);
-                receptor->m_threshold = (BYTE)genome->ReadClamped(0, 255);
-                receptor->m_nominal = (BYTE)genome->ReadClamped(0, 255);
-                receptor->m_gain = (BYTE)genome->ReadClamped(0, 255);
-                receptor->m_flags = (BYTE)genome->ReadClamped(0, 255);
-                *receptor->m_address = receptor->m_nominal;
-            }
+            receptor->m_chemical = (BYTE)genome->ReadClamped(0, 255);
+            receptor->m_threshold = (BYTE)genome->ReadClamped(0, 255);
+            receptor->m_nominal = (BYTE)genome->ReadClamped(0, 255);
+            receptor->m_gain = (BYTE)genome->ReadClamped(0, 255);
+            receptor->m_flags = (BYTE)genome->ReadClamped(0, 255);
+            *receptor->m_address = receptor->m_nominal;
             found = genome->FindNextGene(1, 0, 5, 0);
         } while (found != 0);
     }
@@ -484,6 +512,12 @@ void CBiochemistry::ReadGenes(CGenome* genome)
             int locus = genome->ReadClamped(0, 255);
             BYTE* address = GetLocusAddress(1, (BYTE)organ, (BYTE)tissue, (BYTE)locus);
             UINT chemical = genome->ReadClamped(0, 255);
+            // FIXED (R-GA-04): skip emitter genes with an unknown/NULL locus instead of adding a NULL m_address.
+            if (address == NULL)
+            {
+                found = genome->FindNextGene(1, 1, 5, 0);
+                continue;
+            }
             int j = 0;
             Emitter* emitter = NULL;
             int count = m_emitterCount;
@@ -513,17 +547,11 @@ void CBiochemistry::ReadGenes(CGenome* genome)
             emitter->m_tissue = (BYTE)tissue;
             emitter->m_locus = (BYTE)locus;
             emitter->m_address = address;
-            // REVIEW-BUG R-GA-04: when the locus is unknown (NULL, only possible for a mutated brain locus number),
-            // the emitter is still added to the table with m_address == NULL. Update reads *m_address for every
-            // emitter before anything else, so such a gene crashes the game on the next biochemistry tick.
-            if (address != NULL)
-            {
-                emitter->m_chemical = (BYTE)chemical;
-                emitter->m_threshold = (BYTE)genome->ReadClamped(0, 255);
-                emitter->m_rate = (BYTE)genome->ReadClamped(1, 255);  // never 0: Update divides the tick by it
-                emitter->m_gain = (BYTE)genome->ReadClamped(0, 255);
-                emitter->m_flags = (BYTE)genome->ReadClamped(0, 255);
-            }
+            emitter->m_chemical = (BYTE)chemical;
+            emitter->m_threshold = (BYTE)genome->ReadClamped(0, 255);
+            emitter->m_rate = (BYTE)genome->ReadClamped(1, 255);  // never 0: Update divides the tick by it
+            emitter->m_gain = (BYTE)genome->ReadClamped(0, 255);
+            emitter->m_flags = (BYTE)genome->ReadClamped(0, 255);
             found = genome->FindNextGene(1, 1, 5, 0);
         } while (found != 0);
     }
@@ -580,8 +608,14 @@ void CBiochemistry::ReadGenes(CGenome* genome)
 // 0x00416060
 BYTE* CBiochemistry::GetLocusAddress(int emitter, BYTE organ, BYTE tissue, BYTE locus)
 {
+    if (m_owner == NULL) {
+        return NULL;
+    }
     switch (organ) {
     case 0:
+        if (m_owner->m_brain == NULL) {
+            return NULL;
+        }
         return static_cast<LocusOwner&>(*m_owner->m_brain).GetLocus(emitter, tissue, locus);
     case 1:
         return static_cast<LocusOwner&>(*m_owner).GetLocus(emitter, tissue, locus);
@@ -600,43 +634,46 @@ void CBiochemistry::Update(DWORD tick)
     i = 0;
     if (0 < m_emitterCount) {
         do {
-            UINT signal;
-            UINT id;
-            UINT sum;
-            BYTE clamped;
-            if ((emitter->m_flags & 4) == 0) {
-                signal = (UINT)*emitter->m_address;
-            } else {
-                signal = 0xff - *emitter->m_address;
-            }
-            if (signal != 0) {
-                int above;
-                // only every m_rate ticks, and only by the amount the signal is above the threshold
-                if ((tick % (UINT)emitter->m_rate == 0) &&
-                    (above = signal - emitter->m_threshold, 0 < above)) {
-                    // analogue: emit gain * excess / 256; digital (flag 2): emit the full gain
-                    if ((emitter->m_flags & 2) == 0) {
-                        id = (UINT)emitter->m_chemical;
-                        if (id != 0) {
-                            BYTE amount = (BYTE)((UINT)emitter->m_gain * above >> 8);
-                            sum = (UINT)m_chemicals[id].m_concentration + (UINT)amount;
-                            goto joined;
-                        }
-                    } else {
-                        id = (UINT)emitter->m_chemical;
-                        if (id != 0) {
-                            sum = (UINT)m_chemicals[id].m_concentration + (UINT)emitter->m_gain;
-joined:
-                            clamped = (BYTE)sum;
-                            if (0xfe < sum) {
-                                clamped = 0xff;
+            // FIXED (R-GA-04): guard against NULL m_address and zero m_rate (corrupt save / mutated gene).
+            if (emitter->m_address != NULL && emitter->m_rate != 0) {
+                UINT signal;
+                UINT id;
+                UINT sum;
+                BYTE clamped;
+                if ((emitter->m_flags & 4) == 0) {
+                    signal = (UINT)*emitter->m_address;
+                } else {
+                    signal = 0xff - *emitter->m_address;
+                }
+                if (signal != 0) {
+                    int above;
+                    // only every m_rate ticks, and only by the amount the signal is above the threshold
+                    if ((tick % (UINT)emitter->m_rate == 0) &&
+                        (above = signal - emitter->m_threshold, 0 < above)) {
+                        // analogue: emit gain * excess / 256; digital (flag 2): emit the full gain
+                        if ((emitter->m_flags & 2) == 0) {
+                            id = (UINT)emitter->m_chemical;
+                            if (id != 0) {
+                                BYTE amount = (BYTE)((UINT)emitter->m_gain * above >> 8);
+                                sum = (UINT)m_chemicals[id].m_concentration + (UINT)amount;
+                                goto joined;
                             }
-                            m_chemicals[id].m_concentration = clamped;
+                        } else {
+                            id = (UINT)emitter->m_chemical;
+                            if (id != 0) {
+                                sum = (UINT)m_chemicals[id].m_concentration + (UINT)emitter->m_gain;
+joined:
+                                clamped = (BYTE)sum;
+                                if (0xfe < sum) {
+                                    clamped = 0xff;
+                                }
+                                m_chemicals[id].m_concentration = clamped;
+                            }
                         }
-                    }
-                    // flag 1: the locus is a one-shot event, reset it once it has been turned into chemical
-                    if ((emitter->m_flags & 1) != 0) {
-                        *emitter->m_address = 0;
+                        // flag 1: the locus is a one-shot event, reset it once it has been turned into chemical
+                        if ((emitter->m_flags & 1) != 0) {
+                            *emitter->m_address = 0;
+                        }
                     }
                 }
             }
@@ -650,7 +687,8 @@ joined:
     Receptor* receptor = m_receptors;
     if (0 < m_receptorCount) {
         do {
-            if (receptor->m_chemical != 0) {
+            // FIXED (R-GA-02): guard against NULL m_address before writing locus.
+            if (receptor->m_address != NULL && receptor->m_chemical != 0) {
                 int above = (UINT)m_chemicals[receptor->m_chemical].m_concentration -
                             (UINT)receptor->m_threshold;
                 if (above < 0) {
@@ -692,10 +730,14 @@ joined:
             BYTE amount = 0xff;
             BYTE amount2 = 0xff;
             if (reaction->m_reactant1 != 0) {
-                amount = m_chemicals[reaction->m_reactant1].m_concentration / reaction->m_count1;
+                amount = (reaction->m_count1 != 0)
+                             ? (BYTE)(m_chemicals[reaction->m_reactant1].m_concentration / reaction->m_count1)
+                             : 0;
             }
             if (reaction->m_reactant2 != 0) {
-                amount2 = m_chemicals[reaction->m_reactant2].m_concentration / reaction->m_count2;
+                amount2 = (reaction->m_count2 != 0)
+                              ? (BYTE)(m_chemicals[reaction->m_reactant2].m_concentration / reaction->m_count2)
+                              : 0;
             }
             if (amount2 < amount) {
                 amount = amount2;
@@ -707,9 +749,9 @@ joined:
                 BYTE reacted = amount - left;
 
                 UINT id = (UINT)reaction->m_reactant1;
-                BYTE delta = reaction->m_count1 * reacted;
+                int delta = (int)reaction->m_count1 * (int)reacted;
                 if (id != 0) {
-                    int v = (UINT)m_chemicals[id].m_concentration - (UINT)delta;
+                    int v = (int)m_chemicals[id].m_concentration - delta;
                     if (v < 1) {
                         v = 0;
                     }
@@ -717,9 +759,9 @@ joined:
                 }
 
                 id = (UINT)reaction->m_reactant2;
-                delta = reaction->m_count2 * reacted;
+                delta = (int)reaction->m_count2 * (int)reacted;
                 if (id != 0) {
-                    int v = (UINT)m_chemicals[id].m_concentration - (UINT)delta;
+                    int v = (int)m_chemicals[id].m_concentration - delta;
                     if (v < 1) {
                         v = 0;
                     }
@@ -727,14 +769,11 @@ joined:
                 }
 
                 id = (UINT)reaction->m_product1;
-                // REVIEW-BUG R-GA-05: delta is a BYTE, so count3 * reacted wraps past 255. For the reactants this
-                // cannot happen (reacted <= level / count), but a product with a big count, e.g. 1 A -> 16 B with 20
-                // units reacting, adds (320 & 255) = 64 instead of filling up to 255. The second product below has
-                // the same wrap (the explicit & 0xff).
-                delta = reaction->m_count3 * reacted;
+                // FIXED (R-GA-05): compute count * reacted in int and clamp to 255 instead of wrapping in BYTE.
+                delta = (int)reaction->m_count3 * (int)reacted;
                 if (id != 0) {
-                    UINT v = (UINT)m_chemicals[id].m_concentration + (UINT)delta;
-                    if (0xfe < v) {
+                    int v = (int)m_chemicals[id].m_concentration + delta;
+                    if (v > 0xff) {
                         v = 0xff;
                     }
                     m_chemicals[id].m_concentration = (BYTE)v;
@@ -742,9 +781,9 @@ joined:
 
                 id = (UINT)reaction->m_product2;
                 if (id != 0) {
-                    UINT v = (UINT)m_chemicals[id].m_concentration +
-                             ((UINT)reaction->m_count4 * (UINT)reacted & 0xff);
-                    if (0xfe < v) {
+                    delta = (int)reaction->m_count4 * (int)reacted;
+                    int v = (int)m_chemicals[id].m_concentration + delta;
+                    if (v > 0xff) {
                         v = 0xff;
                     }
                     m_chemicals[id].m_concentration = (BYTE)v;

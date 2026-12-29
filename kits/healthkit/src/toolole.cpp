@@ -156,5 +156,8 @@ void CToolOLE::OnFinalRelease()
 // 0x00408ba0
 BOOL CToolOLE::Communicate(VARIANT* event, VARIANT* argument)
 {
-    return ((CHealthKitApp*)AfxGetApp())->m_sheet->OnCommunicate(event, argument);
+    CHealthKitApp* app = (CHealthKitApp*)AfxGetApp();
+    if (app == NULL || app->m_sheet == NULL)
+        return FALSE;
+    return app->m_sheet->OnCommunicate(event, argument);
 }

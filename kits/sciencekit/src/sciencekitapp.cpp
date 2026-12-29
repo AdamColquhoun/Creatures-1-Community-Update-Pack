@@ -33,6 +33,7 @@
 // g_soundManager; RegisterTool returns TRUE whatever SetString returns; ExitInstance leaves m_sheet pointing at the deleted sheet. No
 // uninitialised reads. (Resources, not code: string 0x195 is "Advanced monitoring", German "Sp\xe4tere Beobachtung".)
 #include <windows.h>
+#include <stdio.h>
 #include "sciencekitapp.h"
 #include "sciencesheet.h"
 #include "registryhandler.h"
@@ -132,27 +133,24 @@ BOOL CScienceKitApp::InitInstance()
         caption.LoadString(0x183);
 
         CScienceSheet* sheet = new CScienceSheet(caption, &m_font, NULL, 0);
-        // Note: stored before the NULL test below (already flagged as an ORIGINAL QUIRK
-        // in the file header).
         m_sheet = sheet;
         m_pMainWnd = sheet;
 
         if (sheet != NULL) {
             if (sheet->CreateScienceSheet()) {
-                // The sound manager is a single global shared with the pages. Not checked for
-                // NULL after "new" (the ORIGINAL BUG described in the header).
                 if (g_soundManager == NULL)
                     g_soundManager = new SoundManager;
-                // Keep up to 64 decoded sound effects in memory.
-                g_soundManager->SetCacheSize(64);
-                // 0x7374696b is the four letters "kits" packed into one number (read the bytes
-                // backwards: 6b='k', 69='i', 74='t', 73='s'); the game's sound files are named
-                // by such 4-letter codes. -1000 is the volume (DirectSound hundredths of a
-                // decibel, so 10 dB quieter), 0 is the pan (centre) and TRUE means loop forever.
-                // The handle of the playing sound is written to m_music so it can be stopped.
-                g_soundManager->Play(0x7374696b, &m_music, -1000, 0, TRUE);
+                if (g_soundManager != NULL) {
+                    // Keep up to 64 decoded sound effects in memory.
+                    g_soundManager->SetCacheSize(64);
+                    // 0x7374696b is the four letters "kits" packed into one number.
+                    g_soundManager->Play(0x7374696b, &m_music, -1000, 0, TRUE);
+                }
                 return TRUE;
             }
+            m_sheet = NULL;
+            m_pMainWnd = NULL;
+            delete sheet;
         }
     }
     return FALSE;
@@ -164,17 +162,19 @@ BOOL CScienceKitApp::InitInstance()
 void CScienceKitApp::StopMusic()
 {
     if (m_music != -1) {
-        g_soundManager->Stop(m_music, FALSE);
+        if (g_soundManager != NULL)
+            g_soundManager->Stop(m_music, FALSE);
         m_music = -1;
     }
 }
 
-// Starts the theme tune ("kits") again, looping. Called when the game resumes
-// the kit. Does not check whether it is already playing.
+// Starts the theme tune ("kits") again, looping, if it is not already playing.
 // 0x00409640
 void CScienceKitApp::PlayMusic()
 {
-    g_soundManager->Play(0x7374696b, &m_music, -1000, 0, TRUE);
+    if (g_soundManager != NULL && m_music == -1) {
+        g_soundManager->Play(0x7374696b, &m_music, -1000, 0, TRUE);
+    }
 }
 
 // Writes this kit's entry into the game's registry key, so Creatures.exe can
@@ -198,13 +198,17 @@ BOOL CScienceKitApp::RegisterTool()
 
         title.LoadString(0x194);
         description.LoadString(0x195);
-        wsprintf(name, "Tool%d", 4);
-        wsprintf(value, "%s|%s|%s|%d", "Science.OLE", (LPCSTR)title, (LPCSTR)description, 4);
+        int nName = _snprintf(name, sizeof(name), "Tool%d", 4);
+        int nVal = _snprintf(value, sizeof(value), "%s|%s|%s|%d", "Science.OLE", (LPCSTR)title, (LPCSTR)description, 4);
+        if (nName < 0 || nName >= (int)sizeof(name) || nVal < 0 || nVal >= (int)sizeof(value))
+            return FALSE;
+        name[sizeof(name) - 1] = '\0';
+        value[sizeof(value) - 1] = '\0';
         // FALSE selects the per-user (HKEY_CURRENT_USER) copy of the key.
-        registry.SetString(FALSE, name, value);
+        return registry.SetString(FALSE, name, value);
     }
 
-    return opened != 0;
+    return FALSE;
 }
 
 // Creates the small font used by all pages: MS Sans Serif, 12 pixels high and 6
@@ -233,8 +237,10 @@ int CScienceKitApp::ExitInstance()
         m_font.DeleteObject();
     if (m_sheet != NULL) {
         m_sheet->DestroyWindow();
-        if (m_sheet != NULL)
-            delete m_sheet;
+        delete m_sheet;
+        if (m_pMainWnd == m_sheet)
+            m_pMainWnd = NULL;
+        m_sheet = NULL;
     }
     return CWinApp::ExitInstance();
 }

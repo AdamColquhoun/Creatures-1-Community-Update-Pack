@@ -34,6 +34,7 @@
 // Uninitialised reads: the constructor leaves m_timer, m_timerRunning (until Setup), m_paused, m_values and m_driveIndex unset; the suite
 // gives each an explicit value.
 #include <windows.h>
+#include <stdio.h>
 #include <string.h>
 #include "statepage.h"
 #include "healthsheet.h"
@@ -132,6 +133,17 @@ CStatePage::CStatePage() : CPropertyPage(CStatePage::IDD)
     m_macro = 0;
     m_scriptLoaded = FALSE;
     m_pFont = NULL;
+    m_initialised = FALSE;
+    m_timer = 0;
+    m_nextTimerId = 1;
+    m_paused = FALSE;
+    m_running = FALSE;
+    m_timerRunning = FALSE;
+    memset(m_values, 0, sizeof(m_values));
+    memset(m_drives, 0, sizeof(m_drives));
+    memset(m_driveIndex, 0, sizeof(m_driveIndex));
+    memset(m_gaugeFrames, 0, sizeof(m_gaugeFrames));
+    memset(m_labels, 0, sizeof(m_labels));
 }
 
 // Destructor: the members clean up after themselves.
@@ -178,8 +190,10 @@ int CStatePage::OnCreate(LPCREATESTRUCT lpCreateStruct)
 // 0x004033d0
 void CStatePage::OnDestroy()
 {
-    if (m_timer != 0)
+    if (m_timer != 0) {
         ::KillTimer(m_hWnd, m_timer);
+        m_timer = 0;
+    }
     SaveSettings();
     m_title.Empty();
     Default();
@@ -320,14 +334,18 @@ BOOL CStatePage::CreateGauges()
     }
     RECT rect;
     ::GetClientRect(m_gaugeFrames[0]->m_hWnd, &rect);
-    if (!m_gauges[0].Create(m_gaugeFrames[0], rect, NULL, 0x474, 1, (RGBQUAD*)pColors, NULL))
-        return FALSE;  // ORIGINAL BUG: pColors leaks
+    if (!m_gauges[0].Create(m_gaugeFrames[0], rect, NULL, 0x474, 1, (RGBQUAD*)pColors, NULL)) {
+        operator delete(pColors);
+        return FALSE;
+    }
     // this+0x19c == m_gauges[0].m_pSprite (0x138 + 0x64), read after the first Create returns
     CPhasedSprite* sprite = m_gauges[0].m_pSprite;
     for (int i = 1; i < 5; i++) {
         ::GetClientRect(m_gaugeFrames[i]->m_hWnd, &rect);
-        if (!m_gauges[i].Create(m_gaugeFrames[i], rect, NULL, 0x474, 1, (RGBQUAD*)pColors, sprite))
-            return FALSE;  // ORIGINAL BUG: pColors leaks
+        if (!m_gauges[i].Create(m_gaugeFrames[i], rect, NULL, 0x474, 1, (RGBQUAD*)pColors, sprite)) {
+            operator delete(pColors);
+            return FALSE;
+        }
     }
     operator delete(pColors);
     return TRUE;
@@ -338,18 +356,23 @@ BOOL CStatePage::CreateGauges()
 // 0x004038e0
 BOOL CStatePage::LoadPalette(RGBQUAD* pColors)
 {
+    if (pColors == NULL)
+        return FALSE;
     CRegistryHandler registry;
     if (!registry.Open("Gameware Development", "Creatures 1", "1.0"))
-        return -1;
+        return FALSE;
 
-    char path[0x60];
+    // FIXED (R-HLT-15): widen path buffer to MAX_PATH and append safely.
+    char path[MAX_PATH];
+    memset(path, 0, sizeof(path));
     registry.GetString(TRUE, "Palette Directory", path, sizeof(path), "");
+    path[sizeof(path) - 1] = '\0';
 
-    char name[] = "palette.dta";
-    // REVIEW-BUG R-HLT-15: path is a 96-byte stack buffer filled from the registry; adding "palette.dta"
-    // (11 characters + NUL) overflows it when the stored folder name is longer than 84 characters.
-    // The same code is in CFitnessPage::LoadPalette and CAddObjectPage::LoadPalette.
-    strcat(path, name);
+    const char name[] = "palette.dta";
+    size_t len = strlen(path);
+    if (len + sizeof(name) > sizeof(path))
+        return FALSE;
+    memcpy(path + len, name, sizeof(name));
 
     CFile file;
     CFileException e;
@@ -457,29 +480,28 @@ void CStatePage::UpdateGauges()
 // 0x00403df0
 BOOL CStatePage::ReadDrives()
 {
-    if (m_scriptLoaded != 0) {
-        if (m_pSheet->RequestReply(m_macro) != 0) {
-            int count = 16;
+    if (m_scriptLoaded != 0 && m_pSheet != NULL) {
+        if (m_pSheet->RequestReply(m_macro) != 0 && m_pSheet->m_reply != NULL) {
             LPCSTR psz = (LPCSTR)m_pSheet->m_reply;
-            int* pDrive = m_drives;
-            int length;
-            do {
-                *pDrive = ParseNumber(psz, &length);
-                psz = psz + length + 1;
-                count = count - 1;
-                pDrive = pDrive + 1;
-            } while (count != 0);
+            for (int i = 0; i < 16; i++) {
+                if (*psz == '\0') {
+                    m_drives[i] = 0;
+                    continue;
+                }
+                int length = 0;
+                m_drives[i] = ParseNumber(psz, &length);
+                psz += length;
+                if (*psz != '\0')
+                    psz++;
+            }
 
-            count = 5;
-            int* pValue = m_values;
-            int* pIndex = m_driveIndex;
-            do {
-                count = count - 1;
-                // m_driveIndex is counted from 1, hence the -1
-                *pValue = m_drives[*pIndex - 1];
-                pValue = pValue + 1;
-                pIndex = pIndex + 1;
-            } while (count != 0);
+            for (int i = 0; i < 5; i++) {
+                int index = m_driveIndex[i];
+                if (index >= 1 && index <= 16)
+                    m_values[i] = m_drives[index - 1];
+                else
+                    m_values[i] = 0;
+            }
             return TRUE;
         }
     }
@@ -498,15 +520,9 @@ BOOL CStatePage::InitControls()
 }
 
 // Builds and loads the polling script
-//   "inst,dde: putv chem 1,dde: putv chem 2, ... ,dde: putv chem 16,endm"
-// INST runs it in one go; each "dde: putv chem n" appends the level (0..255) of chemical n in the
-// selected creature's bloodstream to the reply, as "<value>|" (game macro.cpp: CHEM reads the
-// creature's biochemistry, one byte per chemical).
-// REVIEW-QUIRK R-HLT-07 (possible logic error): the gauges are labelled as drives, and their choice
-// of numbers (see InitLabels) matches the drive list, but the script asks for CHEMICALS 1..16. The
-// game has a separate CAOS value for drive levels, DRIV n (n = 0..15, game macro.cpp), which this
-// page never uses. Unless the genome keeps chemicals 1..16 equal to the drives, the pointers show
-// unrelated chemical levels.
+//   "inst,dde: putv driv 0,dde: putv driv 1, ... ,dde: putv driv 15,endm"
+// FIXED (R-HLT-07): query DRIV 0..15 (the creature's actual drives, matching InitLabels' 1-based
+// indices 1=Pain->0, 3=Hunger->2, 6=Tiredness->5, 7=Sleepiness->6, 11=Boredom->10) instead of CHEM 1..16.
 // 0x00403f10
 BOOL CStatePage::LoadDriveScript()
 {
@@ -516,119 +532,29 @@ BOOL CStatePage::LoadDriveScript()
     }
 
     char script[0x1000];
-    char line[0x60];
-    int i = 0;
-
-    script[0] = '\0';
-    {
-        DWORD* p = (DWORD*)(script + 1);
-        for (int n = 0x3ff; n != 0; n--)
-            *p++ = 0;
-        *(WORD*)p = 0;
-        *((BYTE*)p + 2) = 0;
+    size_t pos = 0;
+    int n = _snprintf(script, sizeof(script), "inst,");
+    if (n < 0 || n >= (int)sizeof(script)) {
+        m_scriptLoaded = FALSE;
+        return FALSE;
     }
-    line[0] = '\0';
-    {
-        DWORD* p = (DWORD*)(line + 1);
-        for (int n = 0x17; n != 0; n--)
-            *p++ = 0;
-        *(WORD*)p = 0;
-        *((BYTE*)p + 2) = 0;
+    pos = (size_t)n;
+
+    for (int i = 0; i < 16; i++) {
+        n = _snprintf(script + pos, sizeof(script) - pos, "dde: putv driv %d,", i);
+        if (n < 0 || (size_t)n >= sizeof(script) - pos) {
+            m_scriptLoaded = FALSE;
+            return FALSE;
+        }
+        pos += (size_t)n;
     }
 
-    wsprintf(script, "inst,");
-
-    do {
-        i++;
-        wsprintf(line, "dde: putv chem %d,", i);
-
-        // (the compiler expanded strcat inline: find the end of script, copy line there)
-        // inline strcat(script, line)
-        UINT len = 0xffffffff;
-        const char* s = line;
-        const char* sEnd;
-        char c;
-        do {
-            sEnd = s;
-            if (len == 0)
-                break;
-            len--;
-            sEnd = s + 1;
-            c = *s;
-            s = sEnd;
-        } while (c != '\0');
-        len = ~len;
-
-        int dlen = -1;
-        const char* d = script;
-        const char* dEnd;
-        do {
-            dEnd = d;
-            if (dlen == 0)
-                break;
-            dlen--;
-            dEnd = d + 1;
-            c = *d;
-            d = dEnd;
-        } while (c != '\0');
-
-        const char* src = sEnd - len;
-        char* dst = (char*)(dEnd - 1);
-        for (UINT n = len >> 2; n != 0; n--) {
-            *(DWORD*)dst = *(const DWORD*)src;
-            src += 4;
-            dst += 4;
-        }
-        for (UINT n = len & 3; n != 0; n--) {
-            *dst = *src;
-            src++;
-            dst++;
-        }
-    } while (i < 0x10);
-
-    // inline strcat(script, "endm")
-    {
-        UINT len = 0xffffffff;
-        const char* s = "endm";
-        const char* sEnd;
-        char c;
-        do {
-            sEnd = s;
-            if (len == 0)
-                break;
-            len--;
-            sEnd = s + 1;
-            c = *s;
-            s = sEnd;
-        } while (c != '\0');
-        len = ~len;
-
-        int dlen = -1;
-        const char* d = script;
-        const char* dEnd;
-        do {
-            dEnd = d;
-            if (dlen == 0)
-                break;
-            dlen--;
-            dEnd = d + 1;
-            c = *d;
-            d = dEnd;
-        } while (c != '\0');
-
-        const char* src = sEnd - len;
-        char* dst = (char*)(dEnd - 1);
-        for (UINT n = len >> 2; n != 0; n--) {
-            *(DWORD*)dst = *(const DWORD*)src;
-            src += 4;
-            dst += 4;
-        }
-        for (UINT n = len & 3; n != 0; n--) {
-            *dst = *src;
-            src++;
-            dst++;
-        }
+    n = _snprintf(script + pos, sizeof(script) - pos, "endm");
+    if (n < 0 || (size_t)n >= sizeof(script) - pos) {
+        m_scriptLoaded = FALSE;
+        return FALSE;
     }
+    script[sizeof(script) - 1] = '\0';
 
     m_scriptLoaded = m_pSheet->LoadScript(m_macro, script);
     return m_scriptLoaded;
@@ -658,7 +584,9 @@ void CStatePage::Unused5(UINT a, UINT b, UINT c, UINT d, UINT e)
 // 0x00404050
 void CStatePage::OnTimer(UINT nIDEvent)
 {
-    if (this == NULL || m_hWnd == NULL) {
+    if (this == NULL)
+        return;
+    if (m_hWnd == NULL) {
         StopTimer();
         return;
     }

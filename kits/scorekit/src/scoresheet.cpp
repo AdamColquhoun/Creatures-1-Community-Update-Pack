@@ -140,7 +140,9 @@ void CScoreSheet::OnShutdown()
 // 0x004031c0
 void CScoreSheet::OnEventData(VARIANT* argument)
 {
-    m_scorePage.Refresh();
+    if (m_scorePage.GetSafeHwnd() != NULL) {
+        m_scorePage.Refresh();
+    }
 }
 
 // WM_TIMER: the one-shot start timer adds the score tab; other timers go to CPropSheet.
@@ -188,22 +190,31 @@ void CScoreSheet::ShowTitle()
 // 0x00403360
 void CScoreSheet::OnPauseChange()
 {
-    m_pagePaused = !m_pagePaused;
-    m_scorePage.TogglePause();
+    BOOL shouldPause = (m_paused || m_autoPaused || m_iconPaused);
+    if (m_pagePaused != shouldPause) {
+        m_pagePaused = shouldPause;
+    }
+    if (m_scorePage.m_paused != shouldPause) {
+        m_scorePage.TogglePause();
+    }
 }
 
 // Resume after a game pause: restart the background music.
 // 0x00403380
 void CScoreSheet::OnResume()
 {
-    ((CScoreKitApp*)AfxGetApp())->PlayMusic();
+    CScoreKitApp* app = (CScoreKitApp*)AfxGetApp();
+    if (app != NULL)
+        app->PlayMusic();
 }
 
 // Game pause: stop the background music.
 // 0x00403390
 void CScoreSheet::OnPause()
 {
-    ((CScoreKitApp*)AfxGetApp())->StopMusic();
+    CScoreKitApp* app = (CScoreKitApp*)AfxGetApp();
+    if (app != NULL)
+        app->StopMusic();
 }
 
 // Shows the paused title: string 0x65 followed by string 0x6c (" - Unterbrochen").
@@ -231,24 +242,21 @@ void CScoreSheet::OnNewSubject()
 void CScoreSheet::OnSize(UINT nType, int cx, int cy)
 {
     Default();
-    if (IsPaused() == 0) {
-        if (nType == SIZE_MINIMIZED && m_iconPaused == 0) {
+    if (nType == SIZE_MINIMIZED) {
+        if (!m_iconPaused) {
+            m_iconPaused = TRUE;
             EnableAutoPause(TRUE);
             OnPauseChange();
             ShowPausedTitle();
-            m_iconPaused = TRUE;
         }
-        // REVIEW-QUIRK R-SCO-20: m_pagePaused is toggled by every pause source (auto-pause on activation,
-        // minimizing, game pause), so it does not really say who paused the tab. Example: auto-paused by Alt+Tab
-        // (flag 1), then minimized: OnPauseChange flips the tab back to running while the window is an icon.
-        // Any WM_SIZE other than minimize (also a plain resize) resumes a tab paused for another reason.
-        if (m_pagePaused == 1 && nType != SIZE_MINIMIZED) {
-            if (!::IsIconic(m_hWnd)) {
-                EnableAutoPause(FALSE);
-                OnPauseChange();
-                ShowTitle();
-                m_iconPaused = FALSE;
-            }
+    } else if (m_iconPaused && (m_hWnd == NULL || !::IsIconic(m_hWnd))) {
+        m_iconPaused = FALSE;
+        if (!m_paused && !m_autoPaused) {
+            EnableAutoPause(FALSE);
+        }
+        OnPauseChange();
+        if (!m_paused && !m_autoPaused) {
+            ShowTitle();
         }
     }
 }

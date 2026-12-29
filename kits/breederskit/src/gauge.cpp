@@ -115,16 +115,21 @@ int CGauge::OnCreate(LPCREATESTRUCT lpCreateStruct)
         m_pSprite = new CPhasedSprite;
         if (m_pSprite == NULL)
             return -1;
-        if (!LoadSprites())
-            return 1;
+        if (!LoadSprites()) {
+            delete m_pSprite;
+            m_pSprite = NULL;
+            return -1;
+        }
     }
     else
     {
         m_ownsSprite = FALSE;
     }
 
-    // REVIEW-QUIRK R-BRK-30: assumes the animation has at least two frames; a Gauge.spr with fewer
-    // frames (or a handed-in sprite with fewer) would read past the end of the frame list.
+    if (m_pSprite->m_frames.GetSize() < 2 ||
+        m_pSprite->m_frames[0] == NULL || m_pSprite->m_frames[1] == NULL) {
+        return -1;
+    }
     CSprite* dial = (CSprite*)m_pSprite->m_frames[0];
     CSprite* needle = (CSprite*)m_pSprite->m_frames[1];
 
@@ -200,6 +205,8 @@ BOOL CGauge::LoadGaugeSprite()
 // 0x00407180
 void CGauge::Reset()
 {
+    if (m_pSprite == NULL)
+        return;
     m_pos = 0;
     m_drawnPos = 0;
     POINT pt = {0, 0};
@@ -212,7 +219,7 @@ void CGauge::Reset()
 // 0x004071b0
 void CGauge::SetValue(int value)
 {
-    if (value > 256)
+    if (value < 0 || value >= 256 || m_pSprite == NULL)
         return;
 
     m_pos = m_xTable[value];

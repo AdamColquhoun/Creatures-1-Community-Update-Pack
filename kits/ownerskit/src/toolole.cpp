@@ -153,5 +153,8 @@ void CToolOLE::OnFinalRelease()
 // 0x00405140
 BOOL CToolOLE::Communicate(VARIANT* event, VARIANT* argument)
 {
-    return ((COwnersKitApp*)AfxGetApp())->m_sheet->OnCommunicate(event, argument);
+    COwnersKitApp* app = (COwnersKitApp*)AfxGetApp();
+    if (app == NULL || app->m_sheet == NULL || event == NULL)
+        return FALSE;
+    return app->m_sheet->OnCommunicate(event, argument);
 }

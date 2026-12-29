@@ -71,6 +71,8 @@ CRuntimeClass* CUnMarkedPage::GetRuntimeClass() const
 // 0x00408980
 CUnMarkedPage::CUnMarkedPage() : CPropertyPage(CUnMarkedPage::IDD)
 {
+    m_pSheet = NULL;
+    m_pFont = NULL;
 }
 
 // Destructor: nothing to do by hand.
@@ -145,5 +147,6 @@ BOOL CUnMarkedPage::OnSetActive()
 // 0x00408c90
 void CUnMarkedPage::OnCmdClose()
 {
-    m_pSheet->OnClose();
+    if (m_pSheet != NULL)
+        m_pSheet->OnClose();
 }

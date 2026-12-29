@@ -102,6 +102,8 @@ void CCreatureRegister::Serialize(CArchive& ar)
 // 0x00407220
 BOOL CCreatureRegister::Copy(const CCreatureRegister* pSrc)
 {
+    if (pSrc == NULL)
+        return FALSE;
     for (int i = 0; i < 10; i++)
         m_strings[i] = pSrc->m_strings[i];
     return TRUE;

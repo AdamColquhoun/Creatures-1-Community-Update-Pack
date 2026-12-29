@@ -120,7 +120,7 @@ BOOL CDIB::FreeBits()
     if (m_bMyBits == FALSE || m_pBits == NULL) {
         return FALSE;
     }
-    delete m_pBits;
+    delete[] m_pBits;
     m_pBits = NULL;
     m_bMyBits = FALSE;
     return TRUE;
@@ -141,7 +141,10 @@ BOOL CDIB::Load(LPCSTR pszFileName)
             return FALSE;
         pszText = "Failed to open file.";
     } else {
-        if (file.Read(&bfh, sizeof(BITMAPFILEHEADER)) == sizeof(BITMAPFILEHEADER)) {
+        if (file.Read(&bfh, sizeof(BITMAPFILEHEADER)) == sizeof(BITMAPFILEHEADER) &&
+            bfh.bfType == 0x4d42 &&
+            bfh.bfOffBits >= sizeof(BITMAPFILEHEADER) + 0x428 &&
+            bfh.bfSize > bfh.bfOffBits) {
             if (m_pBMI != NULL) {
                 delete[] (BYTE*)m_pBMI;
                 m_pBMI = NULL;
@@ -150,13 +153,14 @@ BOOL CDIB::Load(LPCSTR pszFileName)
             if (m_pBMI == NULL)
                 return FALSE;
 
-            // Assumes the file has a 40-byte header followed by a full 256-entry colour table; a .bmp
-            // with a shorter colour table would be read wrongly (its pixels taken as colours).
+            // Assumes the file has a 40-byte header followed by a full 256-entry colour table.
             if (file.Read(m_pBMI, 0x428) == 0x428) {
                 if (m_pBMI->bmiHeader.biBitCount == 8) {
-                    // The pixel byte count is taken as "file size minus pixel offset" from the file header.
+                    // Honor bfOffBits in case there is extra header data or padding before pixels.
+                    if (bfh.bfOffBits != sizeof(BITMAPFILEHEADER) + 0x428)
+                        file.Seek(bfh.bfOffBits, CFile::begin);
                     UINT size = bfh.bfSize - bfh.bfOffBits;
-                    if (m_pBits != NULL) {
+                    if (m_pBits != NULL && m_bMyBits) {
                         delete[] m_pBits;
                         m_pBits = NULL;
                     }
@@ -170,6 +174,8 @@ BOOL CDIB::Load(LPCSTR pszFileName)
                         file.Close();
                         return TRUE;
                     }
+                    delete[] m_pBits;
+                    m_pBits = NULL;
                     pszText = "Failed to read file";
                 } else {
                     pszText = "256 colour bit map required.";
@@ -245,12 +251,12 @@ BOOL CDIB::Create(int width, int height, RGBQUAD* pColors)
 // 0x0040b5a0
 BYTE* CDIB::GetPixelAddress(int x, int y)
 {
+    if (m_pBMI == NULL || m_pBits == NULL)
+        return NULL;
     int width = m_pBMI->bmiHeader.biWidth;
-    if (x < width) {
-        int height = m_pBMI->bmiHeader.biHeight;
-        if (y < height) {
-            return m_pBits + (((height - y) - 1) * ((width + 3U) & 0xfffffffc)) + x;
-        }
+    int height = m_pBMI->bmiHeader.biHeight;
+    if (x >= 0 && x < width && y >= 0 && y < height) {
+        return m_pBits + (((height - y) - 1) * ((width + 3U) & 0xfffffffc)) + x;
     }
     return NULL;
 }
@@ -270,6 +276,33 @@ void CDIB::GetRect(RECT* pRect)
 // 0x0040b610
 BOOL CDIB::Save(LPCSTR pszFileName, RECT* pRect)
 {
+    if (pszFileName == NULL || m_pBMI == NULL || m_pBits == NULL)
+        return FALSE;
+
+    int left, top, height;
+    UINT width;
+    DWORD sizeImage;
+    if (pRect != NULL) {
+        if (pRect->left < 0 || pRect->top < 0 ||
+            pRect->right <= pRect->left || pRect->bottom <= pRect->top ||
+            pRect->right > m_pBMI->bmiHeader.biWidth ||
+            pRect->bottom > m_pBMI->bmiHeader.biHeight)
+            return FALSE;
+        left = pRect->left;
+        top = pRect->top;
+        width = (UINT)(pRect->right - left);
+        height = pRect->bottom - top;
+        sizeImage = ((width + 3) & ~3) * (DWORD)height;
+    } else {
+        left = 0;
+        top = 0;
+        width = (UINT)m_pBMI->bmiHeader.biWidth;
+        height = m_pBMI->bmiHeader.biHeight;
+        sizeImage = m_pBMI->bmiHeader.biSizeImage;
+        if (sizeImage == 0 && width > 0 && height > 0)
+            sizeImage = ((width + 3) & ~3) * (DWORD)height;
+    }
+
     CFile file;
     CFileException e;
     if (!file.Open(pszFileName, CFile::modeCreate | CFile::modeWrite, &e)) {
@@ -277,63 +310,44 @@ BOOL CDIB::Save(LPCSTR pszFileName, RECT* pRect)
             AfxMessageBox("Could not create file.", MB_OK, 0);
         return FALSE;
     }
-    int left, top, height;
-    UINT width;
-    DWORD sizeImage;
-    if (pRect != NULL) {
-        // ORIGINAL QUIRK: pRect is not checked against the DIB (nor right >= left / bottom >= top): a rectangle reaching past the
-        // right or bottom edge makes GetPixelAddress return NULL and the row copy below read through it; a negative left / top reads
-        // before the pixel block; bottom < top gives a negative height (a huge allocation and a ~4G-row loop).
-        left = pRect->left;
-        top = pRect->top;
-        width = pRect->right - left;
-        height = pRect->bottom - top;
-        sizeImage = ((width + 3) & ~3) * height;
-    } else {
-        // ORIGINAL QUIRK: the whole DIB is written with its stored biSizeImage as the pixel byte count (BI_RGB allows 0 there: then no
-        // pixel byte is written and bfSize is 0x436) and its stored BITMAPINFOHEADER as it is.
-        left = 0;
-        top = 0;
-        width = m_pBMI->bmiHeader.biWidth;
-        height = m_pBMI->bmiHeader.biHeight;
-        sizeImage = m_pBMI->bmiHeader.biSizeImage;
-    }
     BITMAPFILEHEADER bfh;
     bfh.bfType = 0x4d42;  // "BM"
     bfh.bfOffBits = 0x436;  // sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER) + 256 * sizeof(RGBQUAD): always 256 colours
     bfh.bfSize = sizeImage + 0x436;
     bfh.bfReserved1 = 0;
     bfh.bfReserved2 = 0;
-    file.Write(&bfh, sizeof(BITMAPFILEHEADER));
     if (pRect != NULL) {
+        BYTE* buffer = (BYTE*)operator new(sizeImage);
+        if (buffer == NULL) {
+            file.Close();
+            AfxMessageBox("Could not create file.", MB_OK, 0);
+            return FALSE;
+        }
+        memset(buffer, 0, sizeImage);
+        BYTE* src = GetPixelAddress(left, top + height - 1);
+        if (src == NULL) {
+            operator delete(buffer);
+            file.Close();
+            return FALSE;
+        }
         BITMAPINFOHEADER bih;
         bih.biSize = sizeof(BITMAPINFOHEADER);
-        bih.biWidth = width;  // the unpadded width (the rows below are padded to (width + 3) & ~3)
+        bih.biWidth = width;
         bih.biHeight = height;
         bih.biPlanes = 1;
         bih.biBitCount = 8;
         bih.biCompression = BI_RGB;
         bih.biSizeImage = sizeImage;
-        bih.biXPelsPerMeter = 3790;  // 0xece, as Create's
-        bih.biYPelsPerMeter = 3780;  // 0xec4
+        bih.biXPelsPerMeter = 3790;
+        bih.biYPelsPerMeter = 3780;
         bih.biClrUsed = 0;
         bih.biClrImportant = 0;
+        file.Write(&bfh, sizeof(BITMAPFILEHEADER));
         file.Write(&bih, sizeof(BITMAPINFOHEADER));
         file.Write(m_pBMI->bmiColors, 256 * sizeof(RGBQUAD));
-    } else {
-        file.Write(m_pBMI, sizeof(BITMAPINFOHEADER) + 256 * sizeof(RGBQUAD));
-    }
-    if (pRect != NULL) {
-        // Copy the rectangle row by row, starting with its bottom row, because .bmp files store the
-        // bottom row first. Moving "up" the picture means moving forward in memory here.
-        BYTE* buffer = (BYTE*)operator new(sizeImage);
-        if (buffer == NULL)
-            return FALSE;  // ORIGINAL QUIRK: no message, and the file keeps the headers / colour table already written (no pixels)
         BYTE* dst = buffer;
-        BYTE* src = GetPixelAddress(left, top + height - 1);  // the rectangle's bottom row (rows are stored bottom-up)
         UINT dstStride = (width + 3) & ~3;
         UINT srcStride = (m_pBMI->bmiHeader.biWidth + 3) & ~3;
-        // (The padding bytes at the end of each output row are left as whatever the new memory held.)
         while (height-- != 0) {
             memcpy(dst, src, width);
             src += srcStride;
@@ -342,6 +356,8 @@ BOOL CDIB::Save(LPCSTR pszFileName, RECT* pRect)
         file.Write(buffer, sizeImage);
         operator delete(buffer);
     } else {
+        file.Write(&bfh, sizeof(BITMAPFILEHEADER));
+        file.Write(m_pBMI, sizeof(BITMAPINFOHEADER) + 256 * sizeof(RGBQUAD));
         file.Write(m_pBits, sizeImage);
     }
     file.Close();

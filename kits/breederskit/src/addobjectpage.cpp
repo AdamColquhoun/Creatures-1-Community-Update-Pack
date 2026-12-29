@@ -38,6 +38,9 @@
 #include "sprite.h"
 #include "dib.h"
 
+// Tracks whether LoadItems read the catalogue cleanly so SaveItems never wipes Aphro on failure (R-BRK-41).
+static bool s_aphroLoaded = false;
+
 // RE_CLASS(CAddObjectPage)
 // RE_HOOK(CreateObject, 0x0040c270)
 // RE_HOOK(GetRuntimeClass, 0x0040c310)
@@ -132,6 +135,9 @@ CAddObjectPage::CAddObjectPage() : CPropertyPage(CAddObjectPage::IDD)
     m_pFont = NULL;
     m_pItem = NULL;
     m_index = 0;
+    m_running = FALSE;
+    m_paused = FALSE;
+    m_initCount = 0;
     m_items.SetSize(0, 4);
     ::SetRect(&m_itemRect, 0, 0, 0, 0);
     m_description = "";
@@ -231,11 +237,8 @@ BOOL CAddObjectPage::OnInitDialog()
 
     LoadSettings();
     ShowItem();
-    // REVIEW-QUIRK R-BRK-42: OnPaint is called directly here (and in LoadItems), outside any WM_PAINT. Its
-    // Default() then passes the message currently being handled (WM_INITDIALOG) to the default window
-    // procedure a second time, instead of painting. It works out harmless, but the intent (force a repaint)
-    // is only achieved by the InvalidateRect calls inside.
-    OnPaint();
+    if (::IsWindow(m_hWnd))
+        ::InvalidateRect(m_hWnd, NULL, FALSE);
     return TRUE;
 }
 
@@ -321,6 +324,7 @@ void CAddObjectPage::TogglePause()
 // 0x0040d000
 BOOL CAddObjectPage::LoadItems()
 {
+    s_aphroLoaded = false;
     CFile file;
     if (!file.Open(m_fileName, CFile::modeRead, NULL))
         return FALSE;
@@ -329,24 +333,33 @@ BOOL CAddObjectPage::LoadItems()
 
     if (ar.m_lpBufMax < ar.m_lpBufCur + 2)
         ar.FillBuffer(ar.m_lpBufCur + 2 - ar.m_lpBufMax);
+    if (ar.m_lpBufMax < ar.m_lpBufCur + 2) {
+        ar.Close();
+        file.Close();
+        return FALSE;
+    }
     WORD count = *(WORD*)ar.m_lpBufCur;
     ar.m_lpBufCur += 2;
 
     int i = 0;
     if (count != 0) {
         do {
-            // (A product record that is cut short makes the archive throw an MFC exception, which is not caught here.)
             CShopItem* item = new CShopItem;
-            if (item == NULL)
+            if (item == NULL) {
+                ar.Close();
+                file.Close();
                 return FALSE;
+            }
             ++i;
             item->Serialize(ar);
             AddItem(item);
         } while (i < (int)count);
     }
 
+    s_aphroLoaded = true;
     ShowItem();
-    OnPaint();
+    if (::IsWindow(m_hWnd))
+        ::InvalidateRect(m_hWnd, NULL, FALSE);
     ar.Close();
     file.Close();
     return TRUE;
@@ -357,12 +370,19 @@ BOOL CAddObjectPage::LoadItems()
 // 0x0040d180
 BOOL CAddObjectPage::SaveItems()
 {
+    if (!s_aphroLoaded) {
+        // Never overwrite Aphro with an empty or partial list when LoadItems did not succeed (R-BRK-41).
+        for (int i = 0; i < m_items.m_nSize; ++i) {
+            CObject* obj = m_items.m_pData[i];
+            if (obj != NULL)
+                delete obj;
+        }
+        m_items.SetSize(0, -1);
+        m_pItem = NULL;
+        return FALSE;
+    }
     CFile file;
     CFileException e;
-    // REVIEW-BUG R-BRK-41: the file is rewritten from whatever is in memory, even if LoadItems never managed
-    // to read it (file locked or unreadable at start-up, or a read that stopped early). In that case the
-    // player's catalogue file is replaced by an empty or partial one when the kit closes, and the missing
-    // products are gone for good.
     if (!file.Open(m_fileName, CFile::modeCreate | CFile::modeWrite, &e))
     {
         e.ReportError(0, 0);
@@ -383,6 +403,7 @@ BOOL CAddObjectPage::SaveItems()
     file.Close();
     m_items.SetSize(0, -1);
     m_pItem = NULL;
+    s_aphroLoaded = false;
     return TRUE;
 }
 
@@ -397,7 +418,7 @@ BOOL CAddObjectPage::LoadBackground()
 // 0x0040d360
 void CAddObjectPage::ShowItem()
 {
-    if (m_items.m_nSize - 1 < m_index)
+    if (m_index < 0 || m_index >= m_items.m_nSize)
         return;
 
     m_pItem = (CShopItem*)m_items.m_pData[m_index];
@@ -435,6 +456,9 @@ BOOL CAddObjectPage::AddItem(CShopItem* item)
 // 0x0040d470
 void CAddObjectPage::DrawItem()
 {
+    if (m_pItem == NULL || m_pItem->m_pSprite == NULL ||
+        m_picture.m_pDIB == NULL || m_picture.m_pDIB->m_pBMI == NULL)
+        return;
     CSprite* sprite = m_pItem->m_pSprite;
     POINT bgPos = { 0x68, 0x73 };
     RECT bgRect;
@@ -507,9 +531,7 @@ BOOL CAddObjectPage::OnSetActive()
 // 0x0040d640
 void CAddObjectPage::OnInject()
 {
-    // Note: because of R-BRK-10 (sexsheet.cpp) the pages' pause flag can end up set while the window says it
-    // is running; the button then silently does nothing.
-    if (m_paused)
+    if (m_paused || m_pItem == NULL || m_pSheet == NULL)
         return;
 
     int quantity = m_pItem->m_quantity;

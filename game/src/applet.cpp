@@ -46,21 +46,25 @@ long AppletDispatch::Notify(AppletArg* event, AppletArg* argument)
 // the main menu by its title (string 0xef28), then for each registry value
 // Tool0..Tool19 that can be read and parsed, fills applet slot i, sets toolbar
 // button 15 + i to that kit's picture and adds a menu item with command 0x8086 + i.
-// REVIEW-QUIRK R-GE-09: m_appletCount is never updated here (or anywhere else; the
-// frame's constructor sets it to 0), so CMainFrame::SetAppletState, which loops up to
-// m_appletCount, never finds any kit: the state that TOOL sets is never stored.
+// FIXED (R-GE-09, QUIRK-9): update g_mainFrame->m_appletCount, read up to 256 bytes,
+// zero-initialize entry's non-dispatch fields, and copy only data fields so existing
+// live OLE connections are preserved if LoadApplets runs again after InstallApplet.
 // 0x00414510
 void LoadApplets()
 {
     AppletSlot entry;
     CMenu* menu = CMenu::FromHandle(GetMenu(g_mainFrame->m_hWnd));
+    if (menu == NULL)
+        return;
     CString appletMenu;
     appletMenu.LoadString(0xef28);
     // the main menu's applet submenu is the item named by string 0xef28
     CMenu* applets = NULL;
-    for (UINT item = 0; item < (UINT)GetMenuItemCount(menu->m_hMenu); item++) {
+    int itemCount = GetMenuItemCount(menu->m_hMenu);
+    for (int item = 0; item < itemCount; item++) {
         char text[64];
-        GetMenuString(menu->m_hMenu, item, text, 63, MF_BYPOSITION);
+        GetMenuString(menu->m_hMenu, (UINT)item, text, sizeof(text) - 1, MF_BYPOSITION);
+        text[sizeof(text) - 1] = '\0';
         if (strcmp(text, appletMenu) == 0) {
             applets = CMenu::FromHandle(GetSubMenu(menu->m_hMenu, item));
             break;
@@ -69,56 +73,85 @@ void LoadApplets()
     if (applets == NULL)
         return;
 // 20 applet slots (Tool0 .. Tool19).
+    int loadedMax = g_mainFrame->m_appletCount;
     for (int i = 0; i < 20; i++) {
-        char key[64];
-        char value[64];
-        wsprintf(key, "%s%d", "Tool", i);
-// Reads the value as text, at most 64 bytes, from the user key.
-        if (g_registry.Query(FALSE, key, (BYTE*)value, 64) && ParseAppletEntry(value, &entry)) {
-            // QUIRK-9 (round 2, 2026-12-20): the whole slot is copied, so the bytes of `entry` past each string's
-            // terminator (stack left-overs: ParseAppletEntry only strcpys) land in m_applets; the original's field copy
-            // loops 0x00414693-0x004146c8 copy 0x20 / 0x20 / 0x64 bytes each (traces r2a seq 149 / 152 InstallApplet)
-            g_mainFrame->m_applets[i] = entry;
-            g_toolBar->SetButtonInfo(i + 15, 0x8086 + i, TBBS_BUTTON, (char)entry.m_image - '0');
-            AppendMenu(applets->m_hMenu, MF_STRING, 0x8086 + i, entry.m_menuText);
+        char key[32];
+        char value[256];
+        int n = _snprintf(key, sizeof(key), "%s%d", "Tool", i);
+        if (n < 0 || n >= (int)sizeof(key))
+            key[sizeof(key) - 1] = '\0';
+        memset(entry.m_name, 0, sizeof(entry.m_name));
+        memset(entry.m_menuText, 0, sizeof(entry.m_menuText));
+        memset(entry.m_prompt, 0, sizeof(entry.m_prompt));
+        entry.m_image = '0';
+        entry.m_state = 0;
+        value[0] = '\0';
+// Reads the value as text, up to 256 bytes, from the user key.
+        if (g_registry.Query(FALSE, key, (BYTE*)value, sizeof(value))) {
+            value[sizeof(value) - 1] = '\0';
+            if (ParseAppletEntry(value, &entry)) {
+                AppletSlot* dest = &g_mainFrame->m_applets[i];
+                memcpy(dest->m_name, entry.m_name, sizeof(dest->m_name));
+                memcpy(dest->m_menuText, entry.m_menuText, sizeof(dest->m_menuText));
+                memcpy(dest->m_prompt, entry.m_prompt, sizeof(dest->m_prompt));
+                dest->m_image = entry.m_image;
+                if (i + 1 > loadedMax)
+                    loadedMax = i + 1;
+                g_toolBar->SetButtonInfo(i + 15, 0x8086 + i, TBBS_BUTTON, (char)entry.m_image - '0');
+                AppendMenu(applets->m_hMenu, MF_STRING, 0x8086 + i, entry.m_menuText);
+            }
         }
     }
+    if (loadedMax > 20)
+        loadedMax = 20;
+    g_mainFrame->m_appletCount = loadedMax;
     InvalidateRect(g_toolBar->m_hWnd, NULL, TRUE);
 }
 
 // Splits "name|menu text|prompt|image" at the '|' characters into the slot's
 // fields (cutting the input string in place). The image field is one digit; adding
 // 6 turns '0'..'9' into the character whose code minus '0' is toolbar image 6..15
-// (images 0..5 are the game's own buttons). Always returns TRUE.
-// REVIEW-BUG R-GE-08: nothing limits the number or length of the fields. A value
-// with more than four '|' parts writes through fields[4], past the end of the
-// 4-entry array (a garbage pointer on the stack). A long part overflows its field:
-// the last part, copied into the 1-byte m_image, runs over m_state and then the
-// OLE pointer m_dispatch. A value with fewer than four parts leaves m_image as
-// stack garbage. A bad registry entry can therefore crash the game at start-up.
+// (images 0..5 are the game's own buttons).
+// FIXED (R-GE-08): limit to 4 fields, bound copies to each field's exact size,
+// zero-init non-dispatch fields, and default m_image to '0' if fewer than 4 fields.
 // 0x00414780
 BOOL ParseAppletEntry(char* text, AppletSlot* entry)
 {
-    char* fields[4];
-    fields[0] = entry->m_name;
-    fields[1] = entry->m_menuText;
-    fields[2] = entry->m_prompt;
-    fields[3] = (char*)&entry->m_image;
-    char** field = fields;
+    if (text == NULL || entry == NULL)
+        return FALSE;
 
-    while (text != NULL) {
+    memset(entry->m_name, 0, sizeof(entry->m_name));
+    memset(entry->m_menuText, 0, sizeof(entry->m_menuText));
+    memset(entry->m_prompt, 0, sizeof(entry->m_prompt));
+    entry->m_image = '0';
+    entry->m_state = 0;
+
+    char* fields[3];
+    int sizes[3];
+    fields[0] = entry->m_name;
+    sizes[0] = sizeof(entry->m_name);
+    fields[1] = entry->m_menuText;
+    sizes[1] = sizeof(entry->m_menuText);
+    fields[2] = entry->m_prompt;
+    sizes[2] = sizeof(entry->m_prompt);
+
+    int idx = 0;
+    while (text != NULL && idx < 4) {
         char* bar = strchr(text, '|');
-        if (bar != NULL) {
-            *bar = 0;
+        if (bar != NULL)
+            *bar = '\0';
+        if (idx < 3) {
+            lstrcpynA(fields[idx], text, sizes[idx]);
+        } else if (text[0] != '\0') {
+            entry->m_image = (BYTE)text[0];
         }
-        strcpy(*field++, text);
-        if (bar == NULL) {
+        idx++;
+        if (bar == NULL)
             break;
-        }
         text = bar + 1;
     }
 
-    *(char*)&entry->m_image += 6;
+    entry->m_image = (BYTE)(entry->m_image + 6);
     return TRUE;
 }
 
@@ -129,12 +162,14 @@ BOOL ParseAppletEntry(char* text, AppletSlot* entry)
 // on success.
 // With a program file name instead, it starts that program from the Programs folder
 // (folder 7) with ShellExecute and counts it as open without any OLE link.
-// REVIEW-QUIRK R-GE-10: no caller passes a program name, so that second branch is
-// dead code. Had it been used, the ShellExecute result is not checked and the
-// program would count as open for ever, since CloseApplet is never called for it.
+// FIXED (R-GE-11): release dispatch if Notify returns FALSE so m_lpDispatch and
+// m_openApplets stay consistent. Also bounds-check slot and path buffer.
 // 0x00414810
 int ConnectApplet(const char* program, int unused, int slot)
 {
+    if (slot < 0 || slot >= 20)
+        return FALSE;
+
     if (program == NULL) {
         COleException error;
         AppletSlot* applet = &g_mainFrame->m_applets[slot];
@@ -149,25 +184,26 @@ int ConnectApplet(const char* program, int unused, int slot)
         argument.m_value = 0;
         event.m_type = VT_I4;
         argument.m_type = VT_I4;
-// REVIEW-QUIRK R-GE-11: when the kit answers FALSE, the OLE link stays connected
-// (m_lpDispatch is set, so the menu and toolbar show the kit as open) but it is
-// not counted in m_openApplets. Closing it later subtracts one anyway, so the
-// open count can drift and even go below zero.
-        if (!applet->m_dispatch.Notify(&event, &argument))
+        if (!applet->m_dispatch.Notify(&event, &argument)) {
+            applet->m_dispatch.ReleaseDispatch();
             return FALSE;
+        }
         g_mainFrame->m_openApplets++;
         InvalidateRect(g_toolBar->m_hWnd, NULL, FALSE);
         return TRUE;
     }
     char directory[128];
-    char path[128];
+    char path[260];
     CFileStatus status;
     g_app->CopyPath(7, directory, FALSE);
-    strcpy(path, directory);
-    strcat(path, program);
+    directory[sizeof(directory) - 1] = '\0';
+    int n = _snprintf(path, sizeof(path), "%s%s", directory, program);
+    if (n < 0 || n >= (int)sizeof(path))
+        return FALSE;
     if (!CFile::GetStatus(path, status))
         return FALSE;
-    ShellExecute(g_mainFrame->m_hWnd, NULL, path, "", directory, SW_SHOW);
+    if ((INT_PTR)ShellExecute(g_mainFrame->m_hWnd, NULL, path, "", directory, SW_SHOW) <= 32)
+        return FALSE;
     g_mainFrame->m_openApplets++;
     InvalidateRect(g_toolBar->m_hWnd, NULL, FALSE);
     return TRUE;
@@ -201,16 +237,19 @@ void NotifyApplets(int a, int b, int c, int d)
 
 // Closes the kit in slot `slot`: drops the OLE link (releases the kit's automation
 // object), counts one fewer open kit and redraws the toolbar.
-// REVIEW-BUG R-GE-12: slot is not checked. The CAOS command APP: QUIT passes any
-// number a script gives, so a value outside 0..19 touches memory outside the
-// m_applets array. Also, m_openApplets goes down even when the slot was not open,
-// so the "at most 4 open kits" limit in CMainFrame can be bypassed.
+// FIXED (R-GE-12): range-check slot (0..19) and only decrement m_openApplets when
+// the slot is actually open (and m_openApplets > 0).
 // 0x00414b00
 BOOL CloseApplet(int slot)
 {
-    g_mainFrame->m_applets[slot].m_dispatch.ReleaseDispatch();
-    g_mainFrame->m_openApplets--;
-    InvalidateRect(g_toolBar->m_hWnd, NULL, FALSE);
+    if (slot < 0 || slot >= 20)
+        return FALSE;
+    if (g_mainFrame->m_applets[slot].m_dispatch.m_lpDispatch != NULL) {
+        g_mainFrame->m_applets[slot].m_dispatch.ReleaseDispatch();
+        if (g_mainFrame->m_openApplets > 0)
+            g_mainFrame->m_openApplets--;
+        InvalidateRect(g_toolBar->m_hWnd, NULL, FALSE);
+    }
     return TRUE;
 }
 
@@ -218,21 +257,19 @@ BOOL CloseApplet(int slot)
 // already registered (registry value NumTools) or one with this name already sits
 // in the slots. Otherwise writes the slot record as value "Tool<n>", increases
 // NumTools and reloads the kit menu.
-// REVIEW-BUG R-GE-07: the record is written as a raw 0xae-byte binary block, but
-// LoadApplets reads "Tool<n>" as a '|' separated text of at most 64 bytes. The
-// 174-byte value does not fit LoadApplets' buffer (RegQueryValueEx fails with "more
-// data"), so a kit installed this way does not appear in the menu. And the slot
-// digit is count + '0', so from the 11th kit on the name becomes "Tool:", "Tool;"
-// and so on, which LoadApplets (which asks for "Tool10".."Tool19") never reads.
+// FIXED (R-GE-07, QUIRK-9): format value name as "Tool%d" (works for 10..19 too)
+// and write the pipe-delimited "name|menu|prompt|digit" text that LoadApplets reads.
 // 0x004142b0
 void InstallApplet(char* name, char* a, char* b, int flag)
 {
-    // entry's AppletDispatch member is constructed here (Ordinal_392) and
-    // destroyed on every exit path (FUN_00414463): both implicit.
-    AppletSlot entry;
     int count;
 
+    if (name == NULL)
+        return;
+
     g_registry.GetInt(FALSE, "NumTools", &count, 0);
+    if (count < 0)
+        count = 0;
     if (count >= 20)
         return;
 
@@ -243,17 +280,27 @@ void InstallApplet(char* name, char* a, char* b, int flag)
             return;
     }
 
-    // g_toolKey is "Tool#" at 0x004393fc, so [4] is DAT_00439400.
-    g_toolKey[4] = (char)count + '0';
+    char key[16];
+    int n = _snprintf(key, sizeof(key), "Tool%d", count);
+    if (n < 0 || n >= (int)sizeof(key))
+        key[sizeof(key) - 1] = '\0';
 
-    strcpy(entry.m_name, name);
-    strcpy(entry.m_menuText, a);
-    strcpy(entry.m_prompt, b);
-    entry.m_image = (BYTE)flag;
-    entry.m_state = 0;
+    int digit = flag;
+    if (digit < 0)
+        digit = 0;
+    else if (digit > 9)
+        digit = 9;
 
-    // QUIRK-9: all 0xae bytes of `entry` go to the registry, including the stack left-overs past the strings
-    g_registry.SetBinary(FALSE, g_toolKey, (const BYTE*)&entry, 0xae);
+    char value[256];
+    n = _snprintf(value, sizeof(value), "%s|%s|%s|%d",
+                  name,
+                  (a != NULL) ? a : "",
+                  (b != NULL) ? b : "",
+                  digit);
+    if (n < 0 || n >= (int)sizeof(value))
+        value[sizeof(value) - 1] = '\0';
+
+    g_registry.SetString(FALSE, key, value);
     g_registry.SetInt(FALSE, "NumTools", count + 1);
     LoadApplets();
 }

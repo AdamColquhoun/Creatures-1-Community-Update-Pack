@@ -171,10 +171,36 @@ Lift::Lift()
     Init();
 }
 
-// Nothing extra to free.
+// Clears g_lastLift if this lift is being destroyed.
 // 0x00410170
 Lift::~Lift()
 {
+    if (g_lastLift == this) {
+        g_lastLift = NULL;
+    }
+}
+
+// FIXED (R-GC-51): report queued call button pointers so buttons are not freed while referenced.
+BOOL Lift::References(Object* object)
+{
+    for (int i = 0; i < 8; i++) {
+        if ((Object*)m_calls[i] == object)
+            return TRUE;
+    }
+    return Vehicle::References(object);
+}
+
+// FIXED (R-GC-51): clear queued call button pointers when a button is deleted.
+void Lift::ForgetReferences(Object* object)
+{
+    for (int i = 0; i < 8; i++) {
+        if ((Object*)m_calls[i] == object) {
+            m_calls[i] = NULL;
+            if (m_targetCall == i)
+                m_targetCall = -1;
+        }
+    }
+    Vehicle::ForgetReferences(object);
 }
 
 // Creates a lift using sprite file fileId.
@@ -214,11 +240,12 @@ void Lift::Initialise()
 // 0x00410360
 int Lift::AddFloor(int x, int y)
 {
-    RECT rect;
-    GetRect(&rect);
+    // FIXED (R-GC-49): enforce the 8-floor limit and NULL-check RoomAt.
+    if (m_floorCount >= 8)
+        return -1;
     Room* room = g_mapData->RoomAt(x, y);
-    // REVIEW-BUG R-GC-49: neither the room nor the count is checked. A button outside every room makes RoomAt
-    // return NULL (crash), and a 9th button writes past m_floors[8] into m_floorCount itself.
+    if (room == NULL)
+        return -1;
     m_floors[m_floorCount] = room->m_rect.bottom;
     int centerY = GetHeight() / 2 + GetY();
     int centerX = GetWidth() / 2 + GetX();
@@ -233,24 +260,33 @@ int Lift::AddFloor(int x, int y)
 // 0x00410400
 void Lift::UpdateSound()
 {
-    if (m_value22 != 0) {
-        int y = GetY();
-        int step = m_velocityY >> 8;
-        if (step == 0) {
+    if (m_value22 != 0 && m_currentFloor >= 0 && m_currentFloor < m_floorCount && m_currentFloor < 8) {
+        int cabinBottom = m_cabin.bottom + GetY();
+        int targetY = m_floors[m_currentFloor];
+        int step = abs(m_velocityY >> 8);
+        if (step < 1) {
             step = 1;
         }
-        // "Reached" means: in the same band of `step` pixels as the floor (step = whole pixels moved per tick), so a
-        // lift moving several pixels a tick still notices it passed the floor line.
-        // REVIEW-BUG R-GC-50: with a speed that is not a whole number of pixels (8.8 fixed point), the lift moves
-        // step or step + 1 pixels per tick going down, so it can jump over a band and miss its floor; it then keeps
-        // going until it bumps into something.
-        if (m_floors[m_currentFloor] / step == (m_cabin.bottom + y) / step) {
+        int nextBottom = ((m_fixedY + m_velocityY) >> 8) + m_cabin.bottom;
+        // FIXED (R-GC-50): detect floor crossing directly (including non-integer 8.8 speeds going down).
+        BOOL reached = FALSE;
+        if (m_velocityY > 0) {
+            if (cabinBottom >= targetY || nextBottom > targetY)
+                reached = TRUE;
+        } else if (m_velocityY < 0) {
+            if (cabinBottom <= targetY || nextBottom < targetY)
+                reached = TRUE;
+        } else {
+            if (abs(cabinBottom - targetY) <= step)
+                reached = TRUE;
+        }
+        if (reached) {
             Stop();
-            if (m_targetCall != -1) {
-                // REVIEW-BUG R-GC-51: the call button is used without any check that it still exists. Neither Lift nor
-                // CallButton reports its pointers in References / ForgetReferences, so if a button (or the lift a button
-                // points to) is killed, it can be deleted while still referenced, and this call uses freed memory.
-                m_calls[m_targetCall]->Release();
+            if (m_targetCall >= 0 && m_targetCall < 8) {
+                // FIXED (R-GC-51): NULL-check m_calls[m_targetCall] (also tracked in References / ForgetReferences).
+                if (m_calls[m_targetCall] != NULL) {
+                    m_calls[m_targetCall]->Release();
+                }
                 m_calls[m_targetCall] = NULL;
                 m_targetCall = -1;
             }
@@ -278,6 +314,8 @@ void Lift::Update()
 // 0x004104d0
 void Lift::HandleActivate1(Message* message)
 {
+    if (message == NULL)
+        return;
     if (m_value22 == 0 && m_objectVars[0] == 0 && m_currentFloor < m_floorCount - 1) {
         m_value22 = 1;
         m_currentFloor++;
@@ -292,10 +330,11 @@ void Lift::HandleActivate1(Message* message)
 // 0x00410530
 void Lift::HandleActivate2(Message* message)
 {
-    // REVIEW-QUIRK R-GC-52: the state is set to 1 even when going down (Vehicle uses 2 for activate 2). Harmless,
-    // since IsAtFloor treats 1 and 2 alike, but a script reading ACTV cannot tell the direction.
+    if (message == NULL)
+        return;
+    // FIXED (R-GC-52): set state 2 when going down (matching Vehicle::HandleActivate2).
     if (m_value22 == 0 && m_objectVars[0] == 0 && m_currentFloor > 0) {
-        m_value22 = 1;
+        m_value22 = 2;
         m_currentFloor--;
         SyncPosition();
         FireScript(2, message->m_from, FALSE);
@@ -308,7 +347,8 @@ void Lift::HandleActivate2(Message* message)
 // 0x00410590
 void Lift::HandleDeactivate(Message* message)
 {
-    if ((message->m_from->m_classifier & 0xff000000) == 0x04000000) {
+    if (message != NULL && message->m_from != NULL &&
+        (message->m_from->m_classifier & 0xff000000) == 0x04000000) {
         StimulateCreature(this, message->m_from, 0);
     }
 }
@@ -317,6 +357,8 @@ void Lift::HandleDeactivate(Message* message)
 // 0x004105c0
 void Lift::AddCall(CallButton* button)
 {
+    if (button == NULL)
+        return;
     for (int i = 0; i < 8; i++) {
         if (m_calls[i] == NULL) {
             m_calls[i] = button;
@@ -333,9 +375,8 @@ void Lift::ServeNextCall()
 {
     m_targetCall = -1;
     int best = 999;
-    // REVIEW-BUG R-GC-53: only slots 0-3 are looked at, but AddCall uses all 8. A call that went into slots
-    // 4-7 (when 4 calls were already waiting) is never served: its button stays lit forever.
-    for (int i = 0; i < 4; i++) {
+    // FIXED (R-GC-53): scan all 8 call slots (0..7), matching AddCall.
+    for (int i = 0; i < 8; i++) {
         if (m_calls[i] != NULL) {
             int distance = abs((int)m_calls[i]->m_floor - m_currentFloor);
             if (distance < best) {
@@ -347,12 +388,16 @@ void Lift::ServeNextCall()
     if (m_targetCall != -1) {
         int from = m_currentFloor;
         m_currentFloor = m_calls[m_targetCall]->m_floor;
+        // FIXED (R-GC-54): if already on the called floor, just release the button without starting the lift.
+        if (from == m_currentFloor) {
+            m_calls[m_targetCall]->Release();
+            m_calls[m_targetCall] = NULL;
+            m_targetCall = -1;
+            return;
+        }
         Message message;
         message.m_from = this;
         message.m_to = this;
-        // REVIEW-QUIRK R-GC-54: a call for the floor the lift is already on (e.g. a button pressed while the lift
-        // was on its way to that same floor) takes the "down" branch: the lift starts its down script and stops
-        // again on the next tick.
         if (from < m_currentFloor) {
             message.m_type = 0;
             message.m_param1 = 0;

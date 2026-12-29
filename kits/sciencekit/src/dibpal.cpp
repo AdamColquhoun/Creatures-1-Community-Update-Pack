@@ -72,6 +72,9 @@ CDIBPal::~CDIBPal()
 // 0x0040dfa0
 BOOL CDIBPal::Create(CDIB* pDIB)
 {
+    if (pDIB == NULL || pDIB->m_pBMI == NULL)
+        return FALSE;
+
     // The colour table starts right after the 40-byte header.
     BYTE* pColors = (BYTE*)pDIB->m_pBMI + sizeof(BITMAPINFOHEADER);
 
@@ -121,7 +124,7 @@ BOOL CDIBPal::Create(CDIB* pDIB)
     HPALETTE hPal = ::CreatePalette(m_pLogPal);
     BOOL result = Attach(hPal);
 
-    delete (BYTE*)m_pLogPal;
+    delete[] (BYTE*)m_pLogPal;
     m_pLogPal = NULL;
 
     return result;

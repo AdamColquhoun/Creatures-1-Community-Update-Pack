@@ -67,6 +67,9 @@ CDIBPal::~CDIBPal()
 // 0x004011d0
 BOOL CDIBPal::Create(CDIB* pDIB)
 {
+    if (pDIB == NULL || pDIB->m_pBMI == NULL) {
+        return FALSE;
+    }
     RGBQUAD* pRGB = (RGBQUAD*)((BYTE*)pDIB->m_pBMI + sizeof(BITMAPINFOHEADER));
 
     m_pLogPal = (LOGPALETTE*)new BYTE[sizeof(LOGPALETTE) + 256 * sizeof(PALETTEENTRY)];
@@ -108,7 +111,7 @@ BOOL CDIBPal::Create(CDIB* pDIB)
 
     BOOL result = Attach(::CreatePalette(m_pLogPal));
 
-    delete m_pLogPal;
+    ::operator delete(m_pLogPal);
     m_pLogPal = NULL;
 
     return result;

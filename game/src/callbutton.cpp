@@ -77,6 +77,7 @@ void CallButton::Serialize(CArchive& ar)
 // 0x0040e790
 void CallButton::Init()
 {
+    m_lift = NULL;
     m_floor = 0xff;
 }
 
@@ -94,19 +95,37 @@ CallButton::CallButton(int fileId, int index, int count, int x, int y, int plane
     : SimpleObject(fileId, index, count, FALSE, x, y, plane, 4, 0x02020000, 0, 0xff, 0xff, 1)
 {
     Init();
-    // REVIEW-BUG R-GC-55: if no lift has been built yet, g_lastLift is NULL and Initialise crashes when it asks
-    // the lift for a floor.
     m_lift = g_lastLift;
+}
+
+// FIXED (R-GC-51): report m_lift so the lift is not freed while this button references it.
+BOOL CallButton::References(Object* object)
+{
+    if ((Object*)m_lift == object)
+        return TRUE;
+    return SimpleObject::References(object);
+}
+
+// FIXED (R-GC-51): clear m_lift when the lift is deleted.
+void CallButton::ForgetReferences(Object* object)
+{
+    if ((Object*)m_lift == object)
+        m_lift = NULL;
+    SimpleObject::ForgetReferences(object);
 }
 
 // After the creation script: registers this button's floor with its lift (first time only), then initialises.
 // 0x0040e920
 void CallButton::Initialise()
 {
-    if (m_floor == 0xff) {
+    // FIXED (R-GC-55): check m_lift != NULL before registering the floor.
+    if (m_floor == 0xff && m_lift != NULL) {
         int y = GetY();
         int x = GetX();
-        m_floor = (BYTE)m_lift->AddFloor(x, y);
+        int floor = m_lift->AddFloor(x, y);
+        if (floor >= 0) {
+            m_floor = (BYTE)floor;
+        }
     }
     Object::Initialise();
 }
@@ -116,8 +135,13 @@ void CallButton::Initialise()
 // 0x0040e950
 void CallButton::HandleActivate1(Message* message)
 {
+    if (message == NULL)
+        return;
     if (m_value22 != 0) {
         StimulateCreature(this, message->m_from, 0);
+        return;
+    }
+    if (m_lift == NULL || m_floor == 0xff) {
         return;
     }
     if (!m_lift->IsAtFloor(m_floor)) {

@@ -15,6 +15,12 @@
 #include "entity.h"
 #include "gallery.h"
 #include "display.h"
+#include "macro.h"
+#include "creature.h"
+#include "sfcdoc.h"
+
+void PurgeMessages(Object* object);
+void ResetKeyboardFocus();
 
 // RE_CLASS(Bubble)
 // RE_HOOK(CreateObject, 0x0040ab50)
@@ -99,6 +105,7 @@ void Bubble::Serialize(CArchive& ar)
         m_text[i] = *ar.m_lpBufCur++;
         i = next;
     } while (next < 0x19);
+    m_text[0x18] = '\0';
 }
 
 // Default members: no speaker, no timer, drawn on the left.
@@ -141,18 +148,51 @@ Bubble::~Bubble()
 {
 }
 
-// Removes the bubble at once: unlike other objects it is deleted immediately (not moved to g_deadObjects),
-// then the place where it was is repainted.
-// REVIEW-BUG R-GC-56: deleting directly skips the usual "is anything still referring to it" wait. A script
-// whose TARG is the bubble, or the hand's m_bubble pointer, can be left pointing at freed memory. It also
-// happens in the middle of the per-tick pass over g_objects, so the object after it is skipped that tick.
+// Removes the bubble and clears all references to it (macros, messages, PointerTool::m_bubble, other objects,
+// edit/focus globals) before deleting it and redrawing where it was. Immediate deletion avoids accumulating
+// ephemeral bubbles (and their locked sprite copies) in g_deadObjects, which is only reclaimed on world save;
+// note that the caller SFCDoc::UpdateObjectSounds (outside Unit GC) still increments its loop index after deletion.
+// FIXED (R-GC-56): clean up TARG/FROM/EXEC/_IT_, PointerTool::m_bubble, messages, and object references before delete.
 // 0x0040eb80
 void Bubble::Kill()
 {
     RECT rect;
-    m_entity->GetRect(&rect);
+    BOOL hasRect = FALSE;
+    if (m_entity != NULL) {
+        m_entity->GetRect(&rect);
+        hasRect = TRUE;
+    }
+    if (g_pointerTool != NULL && g_pointerTool->m_bubble == this) {
+        g_pointerTool->m_bubble = NULL;
+    }
+    if (g_freeObject == this) {
+        g_freeObject = NULL;
+    }
+    if (g_keyboardFocus == this) {
+        ResetKeyboardFocus();
+    }
+    if (g_pointer == this && g_doc != NULL) {
+        g_doc->SelectCreature(NULL, TRUE);
+    }
+    if (g_eventBar != NULL) {
+        g_eventBar->RemoveObject(this, TRUE);
+    }
+    m_owner = NULL;
+    m_timer = 0;
+    m_alive = 0;
+    Macro::KillOwnedBy(this);
+    PurgeMacros(this);
+    PurgeMessages(this);
+    for (int i = 0; i < g_objects.GetSize(); i++) {
+        Object* obj = (Object*)g_objects[i];
+        if (obj != NULL && obj != this) {
+            obj->ForgetReferences(this);
+        }
+    }
     delete this;
-    g_view->m_worldWnd->RedrawRect(rect.left, rect.top, rect.right, rect.bottom);
+    if (hasRect && g_view != NULL && g_view->m_worldWnd != NULL) {
+        g_view->m_worldWnd->RedrawRect(rect.left, rect.top, rect.right, rect.bottom);
+    }
 }
 
 // Replaces the bubble's text (cut to 24 characters, multi-byte safe) and redraws it: clears the text area of
@@ -160,53 +200,19 @@ void Bubble::Kill()
 // 0x0040ec00
 void Bubble::ChangeText(char* text)
 {
-    char cVar1;
-    unsigned int uVar4;
-    unsigned int uVar5;
-    char* pcVar6;
-    char* pcVar7;
+    if (text == NULL || m_entity == NULL || m_entity->m_gallery == NULL)
+        return;
 
-    // Inline strlen (repne scasb); ~uVar4 - 1 is the length of text.
-    uVar4 = 0xffffffff;
-    pcVar6 = text;
-    do {
-        if (uVar4 == 0) break;
-        uVar4 = uVar4 - 1;
-        cVar1 = *pcVar6;
-        pcVar6 = pcVar6 + 1;
-    } while (cVar1 != '\0');
-    if (~uVar4 - 1 < 0x18) {
-        uVar4 = 0xffffffff;
-        pcVar6 = text;
-        do {
-            pcVar7 = pcVar6;
-            if (uVar4 == 0) break;
-            uVar4 = uVar4 - 1;
-            pcVar7 = pcVar6 + 1;
-            cVar1 = *pcVar6;
-            pcVar6 = pcVar7;
-        } while (cVar1 != '\0');
-        uVar4 = ~uVar4;
-        pcVar6 = pcVar7 - uVar4;
-        pcVar7 = m_text;
-        for (uVar5 = uVar4 >> 2; uVar5 != 0; uVar5 = uVar5 - 1) {
-            *(unsigned int*)pcVar7 = *(unsigned int*)pcVar6;
-            pcVar6 = pcVar6 + 4;
-            pcVar7 = pcVar7 + 4;
-        }
-        for (uVar4 = uVar4 & 3; uVar4 != 0; uVar4 = uVar4 - 1) {
-            *pcVar7 = *pcVar6;
-            pcVar6 = pcVar6 + 1;
-            pcVar7 = pcVar7 + 1;
-        }
+    size_t len = strlen(text);
+    if (len < 0x18) {
+        lstrcpynA(m_text, text, (int)sizeof(m_text));
     } else {
         // 24 characters or more: copy at most 24 bytes without splitting a double-byte (e.g. Japanese) character.
         _mbsnbcpy((unsigned char*)m_text, (unsigned char*)text, 0x18);
         m_text[0x18] = '\0';
     }
-    // REVIEW-QUIRK R-GC-57: the centring uses the width of the whole original text, not the cut version, so a
-    // long text is drawn too far to the left (its start can fall outside the bubble's text area).
-    unsigned short width = (unsigned short)CImage::TextWidth((const unsigned char*)text);
+    // FIXED (R-GC-57): measure the truncated m_text so long text is centred properly inside the bubble.
+    unsigned short width = (unsigned short)CImage::TextWidth((const unsigned char*)m_text);
     CImage* image = &m_entity->m_gallery->m_images[m_entity->m_pose];
     // Clear the text area, from (6, 3) to (150, 15), with colour 0xf2 (the bubble's background).
     image->Fill(6, 3, 0x96, 0xf, 0xf2);
@@ -214,7 +220,9 @@ void Bubble::ChangeText(char* text)
     image->DrawString((0x90 - (int)width) / 2 + 6, 3, m_text, 0xf2, 0xb, 0xc2);
     RECT rect;
     m_entity->GetRect(&rect);
-    g_view->m_worldWnd->RedrawRect(rect.left, rect.top, rect.right, rect.bottom);
+    if (g_view != NULL && g_view->m_worldWnd != NULL) {
+        g_view->m_worldWnd->RedrawRect(rect.left, rect.top, rect.right, rect.bottom);
+    }
 }
 
 // Called every tick: keeps the bubble next to its speaker (160 pixels to its left, or just right of it, and

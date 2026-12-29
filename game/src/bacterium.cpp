@@ -140,6 +140,8 @@ void CBacterium::Serialize(CArchive& ar)
 // 0x0040a530
 void CBacterium::Infect(Creature* creature)
 {
+    if (creature == NULL)
+        return;
     if (creature->m_bacterium.m_value4 < 2) {
         MutateInto(&creature->m_bacterium);
     }
@@ -151,15 +153,15 @@ void CBacterium::Infect(Creature* creature)
 // 0x0040a550
 void CBacterium::MutateInto(CBacterium* dest)
 {
+    if (dest == NULL)
+        return;
     *dest = *this;
 
     int r = rand() % 101;
     if (r > 80) {
         int index = rand() % 4;
-        // REVIEW-BUG R-GA-10: the new toxin id is rand() % 4, i.e. chemical 0..3, not a toxin (232..235 as in the
-        // constructor, rand() % 4 - 24). So this "mutation" removes a toxin (0) or swaps it for one of the
-        // low-numbered ordinary chemicals 1..3; it looks like the "- 24" was forgotten.
-        dest->m_values[index] = (BYTE)(rand() % 4);
+        // FIXED (R-GA-10): assign a toxin id (232..235) matching the constructor instead of 0..3.
+        dest->m_values[index] = (BYTE)(232 + (rand() % 4));
         dest->m_value4 = 1;
         return;
     }
@@ -171,21 +173,28 @@ void CBacterium::MutateInto(CBacterium* dest)
                 return;
             }
         } else {
-            // +-10 in BYTE arithmetic: a cure level near 255 can wrap round to a small number, which is then raised to
-            // the floor 0x82 (REVIEW-QUIRK R-GA-11: the same wrap can happen to the establish level below if it falls
-            // under 10; it then wraps to about 250 and is cut back to 0x82)
-            dest->m_value6 = (BYTE)(dest->m_value6 + rand() % 21 - 10);
-            if (dest->m_value6 < 0x82) {
+            // FIXED (R-GA-11): compute +-10 nudge in int and clamp to [0x82, 255] instead of wrapping in BYTE.
+            int next = (int)dest->m_value6 + (rand() % 21) - 10;
+            if (next > 255) {
+                next = 255;
+            }
+            if (next < 0x82) {
                 dest->m_value6 = 0x82;
                 dest->m_value4 = 1;
                 return;
             }
+            dest->m_value6 = (BYTE)next;
         }
     } else {
-        dest->m_value7 = (BYTE)(dest->m_value7 + rand() % 21 - 10);
-        if (dest->m_value7 > 0x82) {
-            dest->m_value7 = 0x82;
+        // FIXED (R-GA-11): compute +-10 nudge in int and clamp to [0, 0x82] instead of wrapping in BYTE.
+        int next = (int)dest->m_value7 + (rand() % 21) - 10;
+        if (next < 0) {
+            next = 0;
         }
+        if (next > 0x82) {
+            next = 0x82;
+        }
+        dest->m_value7 = (BYTE)next;
     }
     dest->m_value4 = 1;
     return;
@@ -196,19 +205,20 @@ void CBacterium::MutateInto(CBacterium* dest)
 // 0x0040a620
 void CBacterium::Affect(CBiochemistry* biochemistry)
 {
+    if (biochemistry == NULL)
+        return;
     if (m_value4 != 0) {
         int id = m_value5;
-        BYTE antibody = biochemistry->m_chemicals[id - 8].m_concentration;
-        if (m_value4 == 1 && antibody < m_value7) {
-            m_value4 = 2;
-        }
-        if (m_value6 < antibody) {
-            m_value4 = 0;
-            return;
-        }
-        // REVIEW-QUIRK R-GA-12: this "no antigen" check comes after m_chemicals[id - 8] has already been read; with
-        // id 0 that would be index -8. Antigen ids are always 248..255 here, so the check is dead code in practice.
-        if (id != 0) {
+        // FIXED (R-GA-12): check for valid antigen id (>= 8) before indexing m_chemicals[id - 8].
+        if (id >= 8) {
+            BYTE antibody = biochemistry->m_chemicals[id - 8].m_concentration;
+            if (m_value4 == 1 && antibody < m_value7) {
+                m_value4 = 2;
+            }
+            if (m_value6 < antibody) {
+                m_value4 = 0;
+                return;
+            }
             UINT sum = biochemistry->m_chemicals[id].m_concentration + 0x50;
             if (sum > 0xfe) {
                 sum = 0xff;
@@ -236,19 +246,19 @@ void CBacterium::Affect(CBiochemistry* biochemistry)
 // 0x0040a6b0
 void CBacterium::Spread(Creature* creature)
 {
-    if (m_value4 == 0)
+    if (creature == NULL || m_value4 == 0)
         return;
     // only the first creature in earshot of the host is tried
     for (int i = 0; i < g_creatures.GetSize(); i++) {
         Creature* other = (Creature*)g_creatures.GetAt(i);
-        if (creature != other && creature->CanHear(other)) {
+        if (other != NULL && creature != other && creature->CanHear(other)) {
             if (rand() % 5 == 0)
                 Infect(other);
             return;
         }
     }
     // nobody to infect: now and then the oldest strain is dropped and this one mutates into the last slot
-    if (rand() % 11 == 0) {
+    if (g_mapData != NULL && rand() % 11 == 0) {
         for (int i = 0; i < 99; i++)
             g_mapData->m_bacteria[i] = g_mapData->m_bacteria[i + 1];
         MutateInto(&g_mapData->m_bacteria[99]);

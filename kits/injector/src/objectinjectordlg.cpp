@@ -28,6 +28,7 @@
 // m_hWnd; CWinApp::LoadIcon = LoadIcon(AfxFindResourceHandle(id, RT_GROUP_ICON), id); CTime::GetYear / GetMonth / GetDay = GetLocalTm(NULL)
 // fields; CObArray::Add / RemoveAll / operator[] and CString::GetLength / operator[] are afx*.inl inlines.
 #include <windows.h>
+#include <stdio.h>
 #include <string.h>
 #include "objectinjectordlg.h"
 #include "propsheet.h"
@@ -128,6 +129,14 @@ CObjectInjectorDlg::CObjectInjectorDlg() : CPropertyPage(CObjectInjectorDlg::IDD
     m_items.SetSize(0, 4);
     m_macro = 0;
     m_pFont = NULL;
+    m_pItem = NULL;
+    m_pNewItem = NULL;
+    m_pSheet = NULL;
+    m_hIcon = NULL;
+    m_unknown790 = 0;
+    m_unknown7a0 = 0;
+    m_saved = TRUE;
+    m_busy = FALSE;
     SetRect(&m_itemRect, 0, 0, 0, 0);
 }
 
@@ -165,9 +174,8 @@ int CObjectInjectorDlg::OnCreate(LPCREATESTRUCT lpCreateStruct)
         return -1;
     if (Default() == -1)
         return -1;
-    m_macro = m_pSheet->InitMacro(1, m_macro);
-    if (m_macro == 0)
-        return -1;
+    // R-INJ-22: do not create an unused mode-1 macro holder; injection uses CPropSheet::SendMacro.
+    m_macro = 0;
     if (m_pFont != NULL)
         SendMessage(WM_SETFONT, (WPARAM)m_pFont->m_hObject, TRUE);
     return 0;
@@ -196,75 +204,24 @@ BOOL CObjectInjectorDlg::OnInitDialog()
     CPropertyPage::OnInitDialog();
     m_saved = TRUE;
     m_busy = FALSE;
-    // REVIEW-QUIRK R-INJ-22: this frees the holder OnCreate just made and asks for another, and m_macro is
-    // then never used: injection goes through SendMacro, which makes its own short-lived holders. The holder
-    // is never freed by the page either (the game frees it when the kit's SFC.OLE link goes away). The
-    // failure path returns -1 from a BOOL function, which MFC reads as TRUE.
-    m_macro = m_pSheet->InitMacro(1, m_macro);
-    if (m_macro == 0) {
-        return -1;
-    }
+    // R-INJ-22: avoid creating a redundant, unused mode-1 macro holder (SendMacro creates its own).
+    m_macro = 0;
     CreatePictures();
     LoadBackground();
     // height 12 pixels, weight index 4 = FW_BOLD, no italic / underline, default face for the Swiss family
     m_font.Create(12, 4, 0, VARIABLE_PITCH, FF_SWISS, NULL);
 
-    WPARAM hFont = 0;
-    if (&m_font != NULL) {
-        hFont = (WPARAM)m_font.m_hObject;
-    }
-    // The same font goes to each text control; the "&m_font != NULL" tests are always true (compiler
-    // leftovers). REVIEW-QUIRK R-INJ-20: the name control gets it twice and the planet frame never; and
-    // OnPaint likewise invalidates the name control twice and never the "Three" picture. Harmless.
+    WPARAM hFont = (WPARAM)m_font.m_hObject;
+    // R-INJ-20: apply font once to each control including m_planetFrame (not m_nameCtrl twice).
     ::SendMessage(m_selectFrame.m_hWnd, WM_SETFONT, hFont, 1);
-
-    hFont = 0;
-    if (&m_font != NULL) {
-        hFont = (WPARAM)m_font.m_hObject;
-    }
     ::SendMessage(m_nameCtrl.m_hWnd, WM_SETFONT, hFont, 1);
-
-    hFont = 0;
-    if (&m_font != NULL) {
-        hFont = (WPARAM)m_font.m_hObject;
-    }
     ::SendMessage(m_addTextFrame.m_hWnd, WM_SETFONT, hFont, 1);
-
-    hFont = 0;
-    if (&m_font != NULL) {
-        hFont = (WPARAM)m_font.m_hObject;
-    }
     ::SendMessage(m_chosenFrame.m_hWnd, WM_SETFONT, hFont, 1);
-
-    hFont = 0;
-    if (&m_font != NULL) {
-        hFont = (WPARAM)m_font.m_hObject;
-    }
     ::SendMessage(m_twoFrame.m_hWnd, WM_SETFONT, hFont, 1);
-
-    hFont = 0;
-    if (&m_font != NULL) {
-        hFont = (WPARAM)m_font.m_hObject;
-    }
     ::SendMessage(m_oneFrame.m_hWnd, WM_SETFONT, hFont, 1);
-
-    hFont = 0;
-    if (&m_font != NULL) {
-        hFont = (WPARAM)m_font.m_hObject;
-    }
     ::SendMessage(m_threeFrame.m_hWnd, WM_SETFONT, hFont, 1);
-
-    hFont = 0;
-    if (&m_font != NULL) {
-        hFont = (WPARAM)m_font.m_hObject;
-    }
     ::SendMessage(m_quantityCtrl.m_hWnd, WM_SETFONT, hFont, 1);
-
-    hFont = 0;
-    if (&m_font != NULL) {
-        hFont = (WPARAM)m_font.m_hObject;
-    }
-    ::SendMessage(m_nameCtrl.m_hWnd, WM_SETFONT, hFont, 1);
+    ::SendMessage(m_planetFrame.m_hWnd, WM_SETFONT, hFont, 1);
 
     // CBitmapButton::AutoLoad: the button's pictures are bitmap resources named after its caption
     // ("ADDU" / "ADDD" / "ADDF" = up / down / focused, "SELECTU" ...).
@@ -279,20 +236,29 @@ BOOL CObjectInjectorDlg::OnInitDialog()
 // 0x00402230
 BOOL CObjectInjectorDlg::LoadPalette(RGBQUAD* pColors)
 {
+    if (pColors == NULL)
+        return FALSE;
+
     CRegistryHandler registry;
     if (!registry.Open("Gameware Development", "Creatures 1", "1.0"))
-        // REVIEW-QUIRK R-INJ-18: -1 is not FALSE: if the game's registry key cannot be opened, this reports
-        // success with the colour table left uninitialised. It does not matter here, because CreatePictures
-        // throws the palette away unused.
-        return -1;
+        // R-INJ-18: return FALSE (0), not -1, when the registry key cannot be opened.
+        return FALSE;
 
-    char path[0x60];
-    registry.GetString(TRUE, "Palette Directory", path, sizeof(path), "");
+    // R-INJ-19: use MAX_PATH buffer and bounded formatting with backslash separator.
+    char dir[MAX_PATH];
+    dir[0] = '\0';
+    registry.GetString(TRUE, "Palette Directory", dir, sizeof(dir), "");
 
-    char name[] = "palette.dta";
-    // REVIEW-BUG R-INJ-19: path is 96 bytes and the registry value may fill up to 95 of them; adding the 11
-    // characters of "palette.dta" then overruns the stack buffer. Also assumes the folder ends with "\".
-    strcat(path, name);
+    char path[MAX_PATH];
+    size_t len = strlen(dir);
+    int written;
+    if (len > 0 && dir[len - 1] != '\\' && dir[len - 1] != '/')
+        written = _snprintf(path, sizeof(path), "%s\\palette.dta", dir);
+    else
+        written = _snprintf(path, sizeof(path), "%spalette.dta", dir);
+    path[sizeof(path) - 1] = '\0';
+    if (written < 0 || (size_t)written >= sizeof(path))
+        return FALSE;
 
     CFile file;
     CFileException e;
@@ -303,20 +269,33 @@ BOOL CObjectInjectorDlg::LoadPalette(RGBQUAD* pColors)
         return FALSE;
     }
 
-    CArchive ar(&file, CArchive::load, 0x1000, NULL);
-    for (int i = 0; i < 256; i++)
+    BOOL ok = TRUE;
+    try
     {
-        BYTE c;
-        ar >> c;
-        // 6-bit VGA colour value to 8 bits
-        pColors[i].rgbRed = c << 2;
-        ar >> c;
-        pColors[i].rgbGreen = c << 2;
-        ar >> c;
-        pColors[i].rgbBlue = c << 2;
-        pColors[i].rgbReserved = 0;
+        CArchive ar(&file, CArchive::load, 0x1000, NULL);
+        for (int i = 0; i < 256; i++)
+        {
+            BYTE c;
+            ar >> c;
+            // 6-bit VGA colour value to 8 bits
+            pColors[i].rgbRed = c << 2;
+            ar >> c;
+            pColors[i].rgbGreen = c << 2;
+            ar >> c;
+            pColors[i].rgbBlue = c << 2;
+            pColors[i].rgbReserved = 0;
+        }
+        ar.Close();
     }
-    return TRUE;
+    catch (CException* ex)
+    {
+        if (ex != NULL && ex->m_bAutoDelete)
+            delete ex;
+        ok = FALSE;
+    }
+
+    file.Close();
+    return ok;
 }
 
 // Called by the sheet before the page is added: remembers the sheet, sets the tab title and icon
@@ -354,6 +333,10 @@ void CObjectInjectorDlg::Inject()
     }
 
     m_pItem = (CShopItem*)m_items[0];
+    if (m_pItem == NULL || m_pSheet == NULL) {
+        m_busy = FALSE;
+        return;
+    }
 
     CString script;
     CString name;
@@ -368,18 +351,12 @@ void CObjectInjectorDlg::Inject()
     if (quantity == 0) {
         name = m_pItem->m_name;
         char buffer[256];
-        // REVIEW-BUG R-INJ-16: the object name comes from the .cob file and is not length-checked; a name over
-        // 253 characters overruns the 256-byte stack buffer (the same in ShowItem).
-        wsprintf(buffer, " %s ", (LPCSTR)name);
+        // R-INJ-16: bounded format of .cob-supplied name.
+        _snprintf(buffer, sizeof(buffer), " %s ", (LPCSTR)name);
+        buffer[sizeof(buffer) - 1] = '\0';
         text += buffer;
         text += suffix;
         AfxMessageBox(text, MB_OK, 0);
-        m_busy = FALSE;
-        return;
-    }
-
-    // dead test: m_pItem was already dereferenced above, kept to match the binary
-    if (m_pItem == NULL) {
         m_busy = FALSE;
         return;
     }
@@ -389,6 +366,8 @@ void CObjectInjectorDlg::Inject()
     // not decremented. Install scripts are used from the LAST to the first (index count - used - 1),
     // and once they are all used the first one is reused for every remaining injection.
     int count = m_pItem->m_numObjectScripts;
+    if (count > m_pItem->m_objectScripts.GetSize())
+        count = m_pItem->m_objectScripts.GetSize();
     for (int i = 0; i < count; i++) {
         script = m_pItem->GetObjectScript(i);
         if (!m_pSheet->SendMacro(script)) {
@@ -399,6 +378,9 @@ void CObjectInjectorDlg::Inject()
     }
 
     count = m_pItem->m_numInstallScripts;
+    int availInstall = m_pItem->m_installScripts.GetSize();
+    if (count > availInstall)
+        count = availInstall;
     if (m_pItem->m_injectAll) {
         for (int j = 0; j < count; j++) {
             script = m_pItem->GetInstallScript(j);
@@ -412,14 +394,17 @@ void CObjectInjectorDlg::Inject()
         m_pItem->m_quantity = 0;
         m_quantity = 0;
     } else {
+        // R-INJ-15: guard against malformed .cob items with zero install scripts.
+        if (count <= 0) {
+            m_busy = FALSE;
+            return;
+        }
         int used = m_pItem->m_used;
         int index = count - used;
         if (index < 1)
             index = 1;
-        // REVIEW-BUG R-INJ-15: an item with no install scripts (count 0) and inject-all off still gets index 1
-        // here, so GetInstallScript(0) reads element 0 of an empty array. MFC's release build does not check
-        // the index, and the empty array's data pointer is NULL: the kit crashes. Only a malformed .cob file
-        // does this; all shipped files have at least one install script.
+        if (index > count)
+            index = count;
         script = m_pItem->GetInstallScript(index - 1);
         if (!m_pSheet->SendMacro(script)) {
             m_busy = FALSE;
@@ -448,7 +433,7 @@ BOOL CObjectInjectorDlg::CreatePictures()
     // from its .bmp, the last argument of Create is NULL. Its only effect is that a missing palette.dta
     // leaves the page without any pictures.)
     if (!LoadPalette(pColors)) {
-        delete pColors;
+        delete[] (BYTE*)pColors;
         return FALSE;
     }
 
@@ -473,8 +458,7 @@ BOOL CObjectInjectorDlg::CreatePictures()
     m_two.Create(&m_twoFrame, twoRect, "Two.bmp", 0x45c, 1, NULL);
     m_three.Create(&m_threeFrame, threeRect, "Three.bmp", 0x45d, 1, NULL);
 
-    // (allocated with new BYTE[], freed with plain delete: harmless for bytes with this compiler)
-    delete pColors;
+    delete[] (BYTE*)pColors;
 
     m_planet.Draw(NULL, 0, 0);
     m_addText.Draw(NULL, 0, 0);
@@ -494,7 +478,8 @@ void CObjectInjectorDlg::OnPaint()
     m_nameCtrl.Invalidate(FALSE);
     m_addTextFrame.Invalidate(FALSE);
     m_chosenFrame.Invalidate(FALSE);
-    m_nameCtrl.Invalidate(FALSE);
+    // R-INJ-20: invalidate m_threeFrame instead of duplicating m_nameCtrl.
+    m_threeFrame.Invalidate(FALSE);
     m_quantityCtrl.Invalidate(FALSE);
     m_twoFrame.Invalidate(FALSE);
     m_oneFrame.Invalidate(FALSE);
@@ -534,38 +519,37 @@ HCURSOR CObjectInjectorDlg::OnQueryDragIcon()
 // 0x00402e80
 CString CObjectInjectorDlg::TrimFileName(CString fileName)
 {
-    int i = 0;
-    BOOL skipping = TRUE;
-    CString trimmed;
+    // R-INJ-24: only inspect the filename portion after the last backslash (or slash) so dots in
+    // parent folder names are never modified.
+    LPCSTR full = (LPCSTR)fileName;
+    if (full == NULL)
+        return CString("");
 
-    fileName.MakeReverse();
-    trimmed.Empty();
+    const char* slash = strrchr(full, '\\');
+    const char* fwd = strrchr(full, '/');
+    if (fwd != NULL && (slash == NULL || fwd > slash))
+        slash = fwd;
 
-    // REVIEW-BUG R-INJ-24: the "first dot of the reversed string" is the last dot of the whole PATH. For a file
-    // name without an extension in a folder whose name contains a dot ("C:\My Games\Obj .Pack\Bear"), the
-    // spaces before that folder's dot are removed instead, giving a path that does not exist: the load
-    // fails, and R-INJ-13 may then create an empty file at that wrong path.
-    int n = fileName.Find('.') + 1;
-    if (0 < n) {
-        do {
-            char c = fileName[i];
-            i++;
-            trimmed += c;
-        } while (i < n);
+    const char* base = (slash != NULL) ? (slash + 1) : full;
+    const char* dot = strrchr(base, '.');
+
+    CString result;
+    if (dot != NULL) {
+        const char* end = dot;
+        while (end > base && end[-1] == ' ')
+            end--;
+        for (const char* p = full; p < end; p++)
+            result += *p;
+        result += dot;
+    } else {
+        size_t len = strlen(base);
+        while (len > 0 && base[len - 1] == ' ')
+            len--;
+        const char* end = base + len;
+        for (const char* p = full; p < end; p++)
+            result += *p;
     }
-
-    if (n < fileName.GetLength()) {
-        do {
-            if (!skipping || fileName[n] != ' ') {
-                skipping = FALSE;
-                trimmed += fileName[n];
-            }
-            n++;
-        } while (n < fileName.GetLength());
-    }
-
-    trimmed.MakeReverse();
-    return CString(trimmed);
+    return CString(result);
 }
 
 // Shows the Open File box ("Object Files (*.cob)", title "Choose an object file"), then loads the
@@ -578,6 +562,44 @@ BOOL CObjectInjectorDlg::BrowseFile(BOOL bOpen, LPSTR fileName, LPCSTR filter, L
     // OFN_FILEMUSTEXIST, so a typed name of a file that does not exist is accepted.
     CFileDialog dialog(bOpen, defExt, fileName, 0x2000c, filter, NULL);
     dialog.m_ofn.lpstrTitle = title;
+
+    char initialDir[MAX_PATH];
+    initialDir[0] = '\0';
+    CRegistryHandler registry;
+    if (registry.Open("Gameware Development", "Creatures 1", "1.0"))
+    {
+        char mainDir[MAX_PATH];
+        mainDir[0] = '\0';
+        registry.GetString(TRUE, "Main Directory", mainDir, sizeof(mainDir), "");
+        if (mainDir[0] != '\0')
+        {
+            size_t len = strlen(mainDir);
+            while (len > 0 && (mainDir[len - 1] == '\\' || mainDir[len - 1] == '/'))
+            {
+                mainDir[--len] = '\0';
+            }
+            char objDir[MAX_PATH];
+            int n = _snprintf(objDir, sizeof(objDir), "%s\\Objects", mainDir);
+            objDir[sizeof(objDir) - 1] = '\0';
+            if (n > 0 && (size_t)n < sizeof(objDir))
+            {
+                DWORD attr = GetFileAttributesA(objDir);
+                if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY))
+                {
+                    lstrcpynA(initialDir, objDir, sizeof(initialDir));
+                }
+            }
+            if (initialDir[0] == '\0')
+            {
+                lstrcpynA(initialDir, mainDir, sizeof(initialDir));
+            }
+        }
+    }
+    if (initialDir[0] != '\0')
+    {
+        dialog.m_ofn.lpstrInitialDir = initialDir;
+    }
+
     if (dialog.DoModal() != IDOK)
         return FALSE;
 
@@ -585,20 +607,23 @@ BOOL CObjectInjectorDlg::BrowseFile(BOOL bOpen, LPSTR fileName, LPCSTR filter, L
     if (path.GetLength() >= 256)
     {
         AfxMessageBox(0x6d, MB_OK, (UINT)-1);
+        m_fileName.Empty();
+        m_saved = TRUE;
+        return FALSE;
     }
-    else
+
+    path = TrimFileName(path);
+    lstrcpynA(fileName, (LPCSTR)path, 256);
+    // R-INJ-13: only remember m_fileName when LoadItems succeeds; otherwise clear it and reset
+    // m_saved so the next Select never truncates a damaged, unreadable, or missing .cob file.
+    if (LoadItems(fileName))
     {
-        path = TrimFileName(path);
-        strcpy(fileName, path);
-        LoadItems(fileName);
-        // REVIEW-BUG R-INJ-13: the file name is remembered even when LoadItems failed (file missing, empty,
-        // "past its use by date", unreadable). Since m_saved is never set back to TRUE after the first
-        // successful load, the next "Select" calls SaveItems, which opens this file with modeCreate and writes
-        // an empty item list: an expired or damaged object file is truncated to two bytes, and a mistyped
-        // name creates a new empty .cob. (Only if some file was loaded successfully earlier in the session.)
         m_fileName = fileName;
+        return TRUE;
     }
-    return TRUE;
+    m_fileName.Empty();
+    m_saved = TRUE;
+    return FALSE;
 }
 
 // Draws the current item's picture into the canvas, centred, then copies that part of the canvas to
@@ -606,20 +631,20 @@ BOOL CObjectInjectorDlg::BrowseFile(BOOL bOpen, LPSTR fileName, LPCSTR filter, L
 // 0x00403170
 void CObjectInjectorDlg::DrawItem()
 {
-    // REVIEW-BUG R-INJ-23: nothing makes sure the picture fits the 312 x 211 canvas. A taller sprite makes
-    // CSprite::Draw ask the canvas for a row that does not exist (NULL) and write through it (crash); a
-    // wider one writes each row past the canvas row into the next, and past the end of the canvas for the
-    // last rows. The shipped object files are at most 208 x 128, so only a home-made .cob triggers it.
-    // The m_pItem NULL test below comes too late (m_pItem is used here first), and frame is never used.
-    CSprite* sprite = m_pItem->m_pSprite;
-    RECT frame;
-    SetRect(&frame, 0x68, 0x73, 0xd4, 0xe2);
+    // R-INJ-23: validate m_pItem, sprite, and canvas BEFORE first dereference, and clip cleanly.
+    if (m_pItem == NULL || m_pItem->m_pSprite == NULL)
+        return;
+    CDIB* canvas = m_canvas.m_pDIB;
+    if (canvas == NULL || canvas->m_pBMI == NULL)
+        return;
 
+    CSprite* sprite = m_pItem->m_pSprite;
     int width = sprite->m_width;
     int height = sprite->m_height;
-    CDIB* canvas = m_canvas.m_pDIB;
     int canvasWidth = canvas->m_pBMI->bmiHeader.biWidth;
     int canvasHeight = canvas->m_pBMI->bmiHeader.biHeight;
+    if (width <= 0 || height <= 0 || canvasWidth <= 0 || canvasHeight <= 0)
+        return;
 
     POINT pos;
     pos.x = 0;
@@ -630,16 +655,11 @@ void CObjectInjectorDlg::DrawItem()
     if (height < canvasHeight)
         pos.y = (canvasHeight - height) >> 1;
 
-    if (m_pItem != NULL)
-        m_pItem->Draw(m_canvas.m_pDIB, &pos, TRUE);
+    int drawWidth = (width <= canvasWidth) ? width : canvasWidth;
+    int drawHeight = (height <= canvasHeight) ? height : canvasHeight;
 
-    if (height <= canvasHeight)
-        canvasHeight = height;
-    int drawWidth = canvasWidth;
-    if (width <= canvasWidth)
-        drawWidth = width;
-
-    SetRect(&m_itemRect, pos.x, pos.y, drawWidth + pos.x, canvasHeight + pos.y);
+    SetRect(&m_itemRect, pos.x, pos.y, drawWidth + pos.x, drawHeight + pos.y);
+    sprite->Draw(canvas, TRUE, &pos, &m_itemRect);
     m_canvas.Draw(&m_itemRect, 0, 0);
 }
 
@@ -648,6 +668,9 @@ void CObjectInjectorDlg::DrawItem()
 // 0x00403240
 BOOL CObjectInjectorDlg::ShowItem()
 {
+    if (m_items.GetSize() == 0)
+        return FALSE;
+
     CString text;
     CString suffix;
     CString name;
@@ -662,8 +685,9 @@ BOOL CObjectInjectorDlg::ShowItem()
     name = m_pItem->m_name;
 
     char buffer[256];
-    // (R-INJ-16: the same unchecked 256-byte buffer as in Inject.)
-    wsprintf(buffer, " %s ", (LPCSTR)name);
+    // R-INJ-16: bounded format of .cob-supplied name.
+    _snprintf(buffer, sizeof(buffer), " %s ", (LPCSTR)name);
+    buffer[sizeof(buffer) - 1] = '\0';
     text += buffer;
     text += suffix;
 
@@ -684,7 +708,8 @@ BOOL CObjectInjectorDlg::ShowItem()
     m_nameCtrl.Invalidate(FALSE);
     m_addTextFrame.Invalidate(FALSE);
     m_chosenFrame.Invalidate(FALSE);
-    m_nameCtrl.Invalidate(FALSE);
+    // R-INJ-20: invalidate m_threeFrame instead of duplicating m_nameCtrl.
+    m_threeFrame.Invalidate(FALSE);
     m_twoFrame.Invalidate(FALSE);
     m_oneFrame.Invalidate(FALSE);
     m_injectButton.Invalidate(FALSE);
@@ -698,45 +723,107 @@ BOOL CObjectInjectorDlg::ShowItem()
 // 0x00403460
 BOOL CObjectInjectorDlg::LoadItems(LPCSTR fileName)
 {
+    if (fileName == NULL || fileName[0] == '\0')
+    {
+        m_fileName.Empty();
+        m_saved = TRUE;
+        return FALSE;
+    }
+
     CFile file;
     if (!file.Open(fileName, CFile::modeRead, NULL))
-        return FALSE;
-
-    CArchive ar(&file, CArchive::load, 0x1000, NULL);
-
-    WORD count;
-    ar >> count;
-    if (count == 0)
-        return FALSE;
-
-    for (int i = 0; i < count; i++)
     {
-        m_pNewItem = new CShopItem;
-        if (m_pNewItem == NULL)
-            return FALSE;
+        m_fileName.Empty();
+        m_saved = TRUE;
+        return FALSE;
+    }
 
-        m_pNewItem->Serialize(ar);
+    BOOL ok = FALSE;
+    m_pNewItem = NULL;
 
-        // REVIEW-BUG R-INJ-14: the rejected item has not been added to m_items, so FreeItems does not delete it:
-        // it leaks. FreeItems also "saves" the items already read, to whatever m_fileName still holds (normally
-        // nothing, so the save just fails). A truncated or corrupt file makes Serialize throw an MFC archive
-        // exception, which escapes this function and leaks the half-read item the same way.
-        if (!IsInDate(m_pNewItem))
+    try
+    {
+        CArchive ar(&file, CArchive::load, 0x1000, NULL);
+
+        WORD count = 0;
+        ar >> count;
+        if (count == 0)
         {
-            // (sic: "it's" for "its")
-            AfxMessageBox("This file is past it's 'use by' date!", MB_OK, 0);
-            FreeItems();
+            ar.Close();
+            file.Close();
+            m_fileName.Empty();
+            m_saved = TRUE;
             return FALSE;
         }
 
-        AddItem(m_pNewItem);
+        ok = TRUE;
+        for (int i = 0; i < count; i++)
+        {
+            m_pNewItem = new CShopItem;
+            if (m_pNewItem == NULL)
+            {
+                ok = FALSE;
+                break;
+            }
+
+            m_pNewItem->Serialize(ar);
+
+            // R-INJ-14: delete rejected item (not yet added to m_items) and clean up without saving.
+            if (!IsInDate(m_pNewItem))
+            {
+                AfxMessageBox("This file is past it's 'use by' date!", MB_OK, 0);
+                delete m_pNewItem;
+                m_pNewItem = NULL;
+                ok = FALSE;
+                break;
+            }
+
+            if (!AddItem(m_pNewItem))
+            {
+                delete m_pNewItem;
+                m_pNewItem = NULL;
+                ok = FALSE;
+                break;
+            }
+            m_pNewItem = NULL;
+        }
+
+        ar.Close();
+    }
+    catch (CException* e)
+    {
+        if (e != NULL && e->m_bAutoDelete)
+            delete e;
+        // R-INJ-14: clean up half-read item on archive exception.
+        if (m_pNewItem != NULL)
+        {
+            delete m_pNewItem;
+            m_pNewItem = NULL;
+        }
+        AfxMessageBox("Failed to read object file.", MB_OK | MB_ICONEXCLAMATION, 0);
+        ok = FALSE;
     }
 
-    ShowItem();
-    // FALSE = there are items to write back later. Nothing ever sets it back to TRUE (see R-INJ-13).
-    m_saved = FALSE;
-    ar.Close();
     file.Close();
+
+    if (!ok || m_items.GetSize() == 0)
+    {
+        for (int i = 0; i < m_items.GetSize(); i++)
+        {
+            CShopItem* pItem = (CShopItem*)m_items[i];
+            if (pItem != NULL)
+                delete pItem;
+        }
+        m_items.RemoveAll();
+        m_pItem = NULL;
+        m_fileName.Empty();
+        m_saved = TRUE;
+        return FALSE;
+    }
+
+    m_fileName = fileName;
+    ShowItem();
+    m_saved = FALSE;
     return TRUE;
 }
 
@@ -746,6 +833,12 @@ BOOL CObjectInjectorDlg::LoadItems(LPCSTR fileName)
 // 0x004036e0
 BOOL CObjectInjectorDlg::SaveItems()
 {
+    if (m_fileName.IsEmpty() || m_items.GetSize() == 0)
+    {
+        m_saved = TRUE;
+        return FALSE;
+    }
+
     CFile file;
     CFileException e;
     // modeCreate empties the file first: if writing fails half-way (disk full, read-only media that
@@ -753,55 +846,51 @@ BOOL CObjectInjectorDlg::SaveItems()
     if (!file.Open(m_fileName, CFile::modeCreate | CFile::modeWrite, &e))
         return FALSE;
 
-    CArchive ar(&file, CArchive::store, 0x1000, NULL);
-    // the 16-bit item count, as LoadItems expects
-    ar << (WORD)m_items.GetSize();
+    BOOL ok = TRUE;
+    try
+    {
+        CArchive ar(&file, CArchive::store, 0x1000, NULL);
+        // the 16-bit item count, as LoadItems expects
+        ar << (WORD)m_items.GetSize();
+        for (int i = 0; i < m_items.GetSize(); i++)
+        {
+            CObject* item = m_items[i];
+            if (item != NULL)
+            {
+                item->Serialize(ar);
+            }
+        }
+        ar.Close();
+    }
+    catch (CException* ex)
+    {
+        if (ex != NULL && ex->m_bAutoDelete)
+            delete ex;
+        ok = FALSE;
+    }
+
+    file.Close();
+
     for (int i = 0; i < m_items.GetSize(); i++)
     {
         CObject* item = m_items[i];
         if (item != NULL)
-        {
-            item->Serialize(ar);
-            if (item != NULL)
-                delete item;
-        }
+            delete item;
     }
-    ar.Close();
-    file.Close();
     m_items.SetSize(0, -1);
     m_pItem = NULL;
     m_fileName.Empty();
-    return TRUE;
+    m_saved = TRUE;
+    return ok;
 }
 
-// The "use by" check: TRUE if the item has no date (month 0) or today (the PC's local clock) is not
-// after the expiry date. Compares year, then month, then day.
+// The "use by" check: always bypassed so official 1996/1997/1998 CyberLife .cob packs remain usable.
 // 0x00403990
 BOOL CObjectInjectorDlg::IsInDate(CShopItem* item)
 {
-    int day = item->m_expiryDay;
-    int year = item->m_expiryYear;
-    int month = item->m_expiryMonth;
-    CTime now = CTime::GetCurrentTime();
-    int thisMonth = now.GetMonth();
-    int thisYear = now.GetYear();
-    int thisDay = now.GetDay();
-
-    // REVIEW-QUIRK R-INJ-25: the check trusts the PC clock, so setting the date back defeats it; and one
-    // expired item makes LoadItems refuse the whole file. None of the shipped files carries a date.
-    if (month != 0)
-    {
-        if (year > thisYear)
-            return TRUE;
-        if (year < thisYear)
-            return FALSE;
-        if (month > thisMonth)
-            return TRUE;
-        if (month < thisMonth)
-            return FALSE;
-        if (day < thisDay)
-            return FALSE;
-    }
+    // R-INJ-25: official CyberLife .cob packs shipped with 1997/1998 expiry dates, so always allow
+    // loading regardless of the PC clock.
+    (void)item;
     return TRUE;
 }
 
@@ -834,9 +923,8 @@ void CObjectInjectorDlg::OnInject()
 // 0x00403ab0
 void CObjectInjectorDlg::OnSelect()
 {
-    // (After the first successful load m_saved stays FALSE for good, so this runs on every Select; see
-    // R-INJ-13 for what it does after a failed load.)
-    if (!m_saved)
+    // R-INJ-13: only save when there are actually unsaved loaded items and a valid filename.
+    if (!m_saved && m_items.GetSize() > 0 && !m_fileName.IsEmpty())
         SaveItems();
 
     POINT pos = { 0, 0 };
@@ -853,9 +941,7 @@ void CObjectInjectorDlg::OnSelect()
     // the dialog starts with an empty file name; BrowseFile receives the chosen path back in it
     char fileName[280] = "";
 
-    CString filter;
-    // string 0x6e: "Object Files (*.cob)|*.cob||"; 0x6f: "Choose an object file"
-    filter.LoadString(0x6e);
+    const char* filter = "Object Files (*.cob; *.rcb)|*.cob;*.rcb|Remover Files (*.rcb)|*.rcb|All Files (*.*)|*.*||";
     CString title;
     title.LoadString(0x6f);
 
@@ -876,22 +962,19 @@ void CObjectInjectorDlg::FreeItems()
     m_quantity = 0;
     UpdateData(FALSE);
 
-    // SaveItems also deletes the items and empties the list when it succeeds; the loop below then has
-    // nothing left to do. If the save failed, the loop deletes them.
-    if (m_items.GetSize() != 0)
+    // SaveItems also deletes the items and empties the list when it runs.
+    if (!m_saved && m_items.GetSize() != 0 && !m_fileName.IsEmpty())
         SaveItems();
 
-    int i = 0;
-    if (0 < m_items.GetSize())
+    for (int i = 0; i < m_items.GetSize(); i++)
     {
-        do
-        {
-            m_pNewItem = (CShopItem*)m_items[i];
-            if (m_pNewItem != NULL)
-                delete m_pNewItem;
-            i++;
-        } while (i < m_items.GetSize());
+        m_pNewItem = (CShopItem*)m_items[i];
+        if (m_pNewItem != NULL)
+            delete m_pNewItem;
     }
 
+    m_pNewItem = NULL;
+    m_pItem = NULL;
     m_items.RemoveAll();
+    m_saved = TRUE;
 }

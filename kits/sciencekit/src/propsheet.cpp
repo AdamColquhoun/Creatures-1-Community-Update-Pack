@@ -216,6 +216,16 @@ void CPropSheet::Init(CFont* font)
     m_psh.hIcon = AfxGetApp()->LoadIcon(128);
     m_onTop = FALSE;
     m_buffer = NULL;
+    m_reply = NULL;
+    m_macro = 0;
+    m_skipSubject = FALSE;
+    m_closing = FALSE;
+    m_paused = FALSE;
+    m_autoPaused = FALSE;
+    m_activatePaused = FALSE;
+    m_ignoreActivate = FALSE;
+    m_timerId = 0x10;
+    m_timer = 0;
     m_quitCode = 0;
     m_unlinked = 1;
     m_font = font;
@@ -280,9 +290,14 @@ void CPropSheet::OnDestroy()
     m_registry.SetInt(FALSE, "On Top", m_onTop);
     m_registry.SetInt(FALSE, "Page", GetActiveIndex());
     m_name.Empty();
-    SysFreeString((BSTR)m_buffer);
-    if (m_timerId != 0) {
-        KillTimer(m_timerId);
+    if (m_buffer != NULL) {
+        SysFreeString((BSTR)m_buffer);
+        m_buffer = NULL;
+        m_reply = NULL;
+    }
+    if (m_timer != 0) {
+        KillTimer(m_timer);
+        m_timer = 0;
     }
     Default();
 }
@@ -299,8 +314,11 @@ void CPropSheet::OnClose()
     m_closing = TRUE;
     if (m_sfc.m_lpDispatch != NULL) {
         char macro[96];
-        wsprintf(macro, "inst,app: quit %d,endm", (UINT)(BYTE)m_quitCode);
-        SendMacro(macro);
+        int n = _snprintf(macro, sizeof(macro), "inst,app: quit %d,endm", (UINT)(BYTE)m_quitCode);
+        if (n >= 0 && n < (int)sizeof(macro)) {
+            macro[sizeof(macro) - 1] = '\0';
+            SendMacro(macro);
+        }
     } else {
         WinHelp(0, HELP_QUIT);
         ::PostMessage(m_hWnd, WM_COMMAND, 0xE141, 0);
@@ -343,17 +361,20 @@ BOOL CPropSheet::OnInitDialog()
     else
         after = &wndTopMost;
 
-    // Keep the window from starting off the right / bottom edge of the screen
-    // (only these two edges are checked: see the ORIGINAL QUIRK in the header).
-    if (maxX < pos.x)
-        pos.x = maxX;
-    if (maxY < pos.y)
-        pos.y = maxY;
+    // Keep the window fully on screen.
+    if (pos.x < 0)
+        pos.x = 0;
+    else if (maxX < pos.x)
+        pos.x = maxX > 0 ? maxX : 0;
+    if (pos.y < 0)
+        pos.y = 0;
+    else if (maxY < pos.y)
+        pos.y = maxY > 0 ? maxY : 0;
 
     SetWindowPos(after, pos.x, pos.y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
 
-    // 90 ms timer; its id comes from m_timerId, which nobody set (see header QUIRK).
-    m_timer = SetTimer(m_timerId++, 90, NULL);
+    // 90 ms timer; do not post-increment m_timerId so OnTimer matches the timer ID.
+    m_timer = SetTimer(m_timerId, 90, NULL);
     return FALSE;
 }
 
@@ -369,7 +390,7 @@ void CPropSheet::OnPaint()
 // 0x0040b840
 void CPropSheet::OnTimer(UINT nIDEvent)
 {
-    if (m_timerId == nIDEvent) {
+    if (m_timer != 0 && m_timer == nIDEvent && g_soundManager != NULL) {
         g_soundManager->Update();
     }
     Default();
@@ -383,20 +404,33 @@ BOOL CPropSheet::OpenLink()
 {
     CWaitCursor wait;
     m_unlinked = 0;
-    if (!Connect("SFC.OLE"))
+    if (!Connect("SFC.OLE")) {
+        m_unlinked = 1;
         return FALSE;
+    }
     m_macro = 0;
     // A BSTR (OLE string) is used as a plain 4096-byte char buffer, because the
     // game reads and writes it as 8-bit text.
     m_buffer = (char*)SysAllocStringByteLen(NULL, 0x1000);
-    if (m_buffer == NULL)
+    m_reply = NULL;
+    if (m_buffer == NULL) {
+        m_sfc.ReleaseDispatch();
+        m_unlinked = 1;
         return FALSE;
-    // REVIEW-QUIRK R-SCI-01: QuerySubject's result is ignored. If there is no
-    // selected creature and the user presses Cancel in the "There is no subject"
-    // box, the link still counts as open and all pages are set up anyway, with no
-    // creature to look at.
+    }
     if (!m_skipSubject) {
-        QuerySubject();
+        if (!QuerySubject()) {
+            if (m_macro != 0) {
+                FreeMacro(m_macro);
+                m_macro = 0;
+            }
+            SysFreeString((BSTR)m_buffer);
+            m_buffer = NULL;
+            m_reply = NULL;
+            m_sfc.ReleaseDispatch();
+            m_unlinked = 1;
+            return FALSE;
+        }
         QueryName();
     }
     return TRUE;
@@ -410,7 +444,8 @@ BOOL CPropSheet::OpenLink()
 // 0x0040b930
 BOOL CPropSheet::QuerySubject()
 {
-    char* reply = m_buffer;
+    if (m_buffer == NULL)
+        return FALSE;
     BOOL retry;
     do {
         // Mode 1 = "run the script at once and write its reply into our buffer". The
@@ -422,8 +457,8 @@ BOOL CPropSheet::QuerySubject()
             return FALSE;
         if (!RequestReply(m_macro))
             return FALSE;
-        // The game wrote the reply into m_buffer, which "reply" points at.
-        if (reply[0] == '\0' || reply[0] == '0') {
+        LPCSTR reply = (m_reply != NULL) ? (LPCSTR)m_reply : m_buffer;
+        if (reply == NULL || reply[0] == '\0' || reply[0] == '0') {
             if (AfxMessageBox("There is no subject", MB_RETRYCANCEL | MB_ICONHAND, 0) == IDCANCEL)
                 return FALSE;
             retry = TRUE;
@@ -450,10 +485,11 @@ void CPropSheet::QueryName()
 // 0x0040ba10
 void CPropSheet::DecodeMoniker(LPCSTR hex, char* moniker)
 {
-    // ORIGINAL BUG: the binary leaves value uninitialised and ignores sscanf's result;
-    // 0x5a models the stack garbage the behaviour harness sees.
-    DWORD value = 0x5a;
-    sscanf(hex, "%lx", &value);
+    if (moniker == NULL)
+        return;
+    DWORD value = 0;
+    if (hex == NULL || sscanf(hex, "%lx", &value) != 1)
+        value = 0;
     int n = 4;
     do {
         *moniker++ = (char)value;
@@ -549,20 +585,24 @@ BOOL CPropSheet::Connect(LPCSTR progId)
 // 0x0040bd00
 LONG CPropSheet::InitMacro(short mode, LONG macro)
 {
+    if (m_sfc.m_lpDispatch == NULL)
+        return macro;
+
     VARIANT modeVar;
     VARIANT macroVar;
 
     modeVar.iVal = mode;
     macroVar.vt = VT_I4;
+    macroVar.lVal = 0;
     modeVar.vt = VT_I2;
-    // REVIEW-QUIRK R-SCI-02: if destroying the old macro fails, 0 is returned and
-    // the caller overwrites its handle with 0, so the old macro (if it still
-    // exists in the game) is forgotten and only freed when the link closes.
     if (macro != 0) {
         macroVar.lVal = macro;
-        if (!m_sfc.DestroyMacro(&macroVar, &macroVar))
-            return 0;
+        if (!m_sfc.DestroyMacro(&macroVar, &macroVar)) {
+            // Keep the old handle instead of returning 0 and leaking it.
+            return macro;
+        }
     }
+    macroVar.lVal = 0;
     if (!m_sfc.CreateMacro(&modeVar, &macroVar))
         return 0;
     return macroVar.lVal;
@@ -604,11 +644,16 @@ void CPropSheet::EnableAutoPause(BOOL enable)
 // 0x0040be00
 BOOL CPropSheet::LoadScript(LONG macro, LPCSTR text)
 {
+    if (m_buffer == NULL || text == NULL || m_sfc.m_lpDispatch == NULL)
+        return FALSE;
+
+    size_t len = strlen(text);
+    if (len >= 0x1000)
+        return FALSE;
+    memcpy(m_buffer, text, len + 1);
+
     VARIANT macroVar;   // local_10
     VARIANT scriptVar;  // local_20
-
-    // m_buffer: char* at this+0x22c; the inlined strlen + rep movs copy is strcpy
-    strcpy(m_buffer, text);
 
     macroVar.vt = VT_I4;
     scriptVar.bstrVal = (BSTR)m_buffer;
@@ -631,54 +676,27 @@ BOOL CPropSheet::LoadScript(LONG macro, LPCSTR text)
 // 0x0040be90
 BOOL CPropSheet::SendMacro(LPCSTR script)
 {
-    char cVar1;
-    LONG macro;
-    BOOL result;
-    UINT uVar3;
-    UINT uVar4;
-    const char* pcVar5;
-    char* pcVar6;
-    VARIANT macroVar;
-    VARIANT scriptVar;
+    if (m_buffer == NULL || script == NULL || m_sfc.m_lpDispatch == NULL)
+        return FALSE;
 
-    macro = InitMacro(0, 0);
+    size_t len = strlen(script);
+    if (len >= 0x1000)
+        return FALSE;
+
+    LONG macro = InitMacro(0, 0);
     if (macro == 0)
         return FALSE;
 
-    // The two loops below are the compiler's inlined strcpy(m_buffer, script):
-    // first find the length (counting down from 0xffffffff), then copy 4 bytes at a
-    // time and finally the 0-3 leftover bytes.
-    uVar3 = 0xffffffff;
-    do {
-        pcVar5 = script;
-        if (uVar3 == 0)
-            break;
-        uVar3 = uVar3 - 1;
-        pcVar5 = script + 1;
-        cVar1 = *script;
-        script = pcVar5;
-    } while (cVar1 != '\0');
+    memcpy(m_buffer, script, len + 1);
 
-    uVar3 = ~uVar3;
-    pcVar5 = pcVar5 - uVar3;
-    pcVar6 = m_buffer;
-    for (uVar4 = uVar3 >> 2; uVar4 != 0; uVar4 = uVar4 - 1) {
-        *(DWORD*)pcVar6 = *(const DWORD*)pcVar5;
-        pcVar5 = pcVar5 + 4;
-        pcVar6 = pcVar6 + 4;
-    }
-    for (uVar3 = uVar3 & 3; uVar3 != 0; uVar3 = uVar3 - 1) {
-        *pcVar6 = *pcVar5;
-        pcVar5 = pcVar5 + 1;
-        pcVar6 = pcVar6 + 1;
-    }
-
+    VARIANT macroVar;
+    VARIANT scriptVar;
     macroVar.vt = VT_I4;
     scriptVar.bstrVal = (BSTR)m_buffer;
     scriptVar.vt = VT_BSTR;
     macroVar.lVal = macro;
 
-    result = m_sfc.ExecuteMacro(&macroVar, &scriptVar);
+    BOOL result = m_sfc.ExecuteMacro(&macroVar, &scriptVar);
     if (result == 0) {
         FreeMacro(macro);
         return FALSE;
@@ -697,6 +715,9 @@ BOOL CPropSheet::SendMacro(LPCSTR script)
 // 0x0040bf50
 BOOL CPropSheet::RequestReply(LONG macro)
 {
+    if (m_buffer == NULL || m_sfc.m_lpDispatch == NULL)
+        return FALSE;
+
     VARIANT macroVar;
     VARIANT request;
 
@@ -755,9 +776,10 @@ BOOL CPropSheet::OnEvent2(BYTE* data, VARIANT* argument)
         // Before the link is open we cannot query anything: refuse.
         if (m_unlinked != 0)
             return FALSE;
-        OnNewSubject();
-        // Result ignored: with no subject selected the pages just show nothing.
+        // Refresh the subject macro before notifying pages so mode-2 holders
+        // (e.g. CScannerPage) rebind to the newly selected creature.
         QuerySubject();
+        OnNewSubject();
         // fall through
     case 7:
         QueryName();
@@ -776,48 +798,36 @@ BOOL CPropSheet::OnEvent2(BYTE* data, VARIANT* argument)
         return TRUE;
 
     if (m_paused == 0) {
+        m_paused = TRUE;
         if (!::IsIconic(m_hWnd)) {
             OnPauseChange();
-            OnPause();
         }
+        OnPause();
         ShowPausedTitle();
-        m_paused = TRUE;
         return TRUE;
     }
 
+    m_paused = FALSE;
     if (!::IsIconic(m_hWnd)) {
         OnPauseChange();
         OnResume();
         ShowTitle();
     }
-    m_paused = FALSE;
     return TRUE;
 }
 
-// Every window message passes through here first. When the kit is neither paused
-// nor minimised: if the window is activated WITHOUT the mouse (WA_ACTIVE: by the
-// keyboard, Alt+Tab, or by a program bringing it forward), the pages are paused
-// and the "paused" title is shown; the first click, mouse move, right-click or
-// system command on the window then resumes them.
-// REVIEW-QUIRK R-SCI-03: so activating the kit by keyboard freezes its displays
-// until the mouse touches it, while losing the focus (WA_INACTIVE) pauses
-// nothing. Odd, but it is how the original behaves.
+// Every window message passes through here first. Do not freeze the kit on
+// keyboard activation (WA_ACTIVE); if m_activatePaused is somehow set, resume
+// on user interaction.
 // 0x0040c180
 LRESULT CPropSheet::WindowProc(UINT message, WPARAM wParam, LPARAM lParam)
 {
     if (!::IsIconic(m_hWnd) && !m_paused) {
-        if (message == WM_ACTIVATE && !m_activatePaused && wParam == WA_ACTIVE) {
-            if (!m_ignoreActivate) {
-                OnPauseChange();
-                ShowPausedTitle();
-                m_autoPaused = TRUE;
-                m_activatePaused = TRUE;
-            } else {
-                m_ignoreActivate = FALSE;
-            }
+        if (message == WM_ACTIVATE && wParam == WA_ACTIVE && m_ignoreActivate) {
+            m_ignoreActivate = FALSE;
         }
         if ((message == WM_LBUTTONDOWN || message == WM_CONTEXTMENU || message == WM_SYSCOMMAND ||
-             message == WM_MOUSEACTIVATE || message == WM_CONTEXTMENU ||
+             message == WM_MOUSEACTIVATE ||
              (message == WM_ACTIVATE && wParam == WA_CLICKACTIVE) || message == WM_MOUSEMOVE) &&
             m_activatePaused) {
             OnPauseChange();

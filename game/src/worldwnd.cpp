@@ -13,6 +13,7 @@
 // Not source: the compiler-generated out-of-line CPen destructors 0x00420770 (scalar deleting) / 0x004207e0 that Render's
 // pen uses (vtable 0x004341a8).
 #include <windows.h>
+#include <stdlib.h>
 #include <string.h>
 #include "sfcview.h"
 #include "display.h"
@@ -108,21 +109,21 @@ void CWorldWnd::Resize(UINT type, int cx, int cy)
         if ((cx & 3) != 0) {
             cx = (cx & ~3) + 4;
         }
-        // CreateBitmap selects the new bitmap and returns the previous one, which is deleted here.
-        // REVIEW-BUG R-GD-31: if CreateDIBSection fails (very large window, low memory), CreateBitmap
-        // returns NULL and sets m_bits to NULL (or leaves the old, smaller bitmap selected), yet the
-        // view rectangle below still grows. The next render then writes outside the bitmap.
-        DeleteObject(this->CWorldWnd::CreateBitmap(cx, cy));
+        // FIXED (R-GD-31): only update m_viewRect if CreateBitmap succeeded.
+        HBITMAP old = this->CWorldWnd::CreateBitmap(cx, cy);
+        if (old == NULL) {
+            return;
+        }
+        DeleteObject(old);
         m_viewRect.right = m_viewRect.left + cx;
         int bottom = m_viewRect.top + cy;
         m_viewRect.bottom = bottom;
         if (bottom > 0x4b0) {
             m_viewRect.bottom = 0x4b0;
-            // REVIEW-BUG R-GD-32: if the window is taller than the world (cy > 1200), top becomes
-            // negative. Once it is below -150, RenderWorld computes background row -1 and reads
-            // m_images[-1 + 8 * column], i.e. the wrong tile or memory before the image array.
-            // Possible only when the window size is not capped (developer mode or smooth scrolling off).
+            // FIXED (R-GD-32): clamp view top to >= 0 when window is taller than the world.
             m_viewRect.top = (m_viewRect.top - bottom) + 0x4b0;
+            if (m_viewRect.top < 0)
+                m_viewRect.top = 0;
         }
     }
 }
@@ -142,17 +143,19 @@ void CWorldWnd::OnPaletteChanged(CWnd* focus)
 BOOL CWorldWnd::RealizePalette()
 {
     UINT changed = 1;
-    // REVIEW-BUG R-GD-33: ReleaseDC is inside the "if" below, so when the palette handle is still NULL
-    // the device context from GetDC is never released (a DC leak; Windows 95 had very few of them).
+    // FIXED (R-GD-33): always release the DC even when the palette handle is NULL.
     HDC hdc = GetDC(m_view->m_hWnd);
-    if (*(HPALETTE*)m_palette != NULL)
+    if (hdc != NULL)
     {
-        HPALETTE old = SelectPalette(hdc, *(HPALETTE*)m_palette, FALSE);
-        changed = ::RealizePalette(hdc);
-        SelectPalette(hdc, old, TRUE);
-        ::RealizePalette(hdc);
+        if (m_palette != NULL && *(HPALETTE*)m_palette != NULL)
+        {
+            HPALETTE old = SelectPalette(hdc, *(HPALETTE*)m_palette, FALSE);
+            changed = ::RealizePalette(hdc);
+            SelectPalette(hdc, old, TRUE);
+            ::RealizePalette(hdc);
+            InvalidateRect(m_view->m_hWnd, NULL, TRUE);
+        }
         ReleaseDC(m_view->m_hWnd, hdc);
-        InvalidateRect(m_view->m_hWnd, NULL, TRUE);
     }
     return changed;
 }
@@ -278,22 +281,52 @@ void CWorldWnd::RenderWorld(RECT clip, RECT view)
     // the background: 144 x 150 tiles, 8 rows per column, the columns repeat every 58
     // 8 rows of 150 = 1200 pixels high; 58 columns of 144 = 8352 pixels wide (so the world is made of
     // 464 background tiles; column % 58 handles the wrap-around).
-    for (int row = clip.top / 150; row <= (clip.bottom - 1) / 150; row++) {
-        for (int column = clip.left / 144; column <= (clip.right - 1) / 144; column++) {
-            int wrapped = column % 58;
-            g_mapData->m_background->m_images[row + 8 * wrapped].Draw(m_bits, wrapped * 144, row * 150, &clip, &view, 1);
+    if (g_mapData != NULL && g_mapData->m_background != NULL && clip.bottom > clip.top && clip.right > clip.left) {
+        // FIXED (R-GD-32): clamp background tile row index to 0..7 and wrap negative columns safely.
+        int r0 = clip.top / 150;
+        int r1 = (clip.bottom - 1) / 150;
+        if (r0 < 0) r0 = 0;
+        if (r1 > 7) r1 = 7;
+        for (int row = r0; row <= r1; row++) {
+            for (int column = clip.left / 144; column <= (clip.right - 1) / 144; column++) {
+                int wrapped = column % 58;
+                if (wrapped < 0) wrapped += 58;
+                g_mapData->m_background->m_images[row + 8 * wrapped].Draw(m_bits, wrapped * 144, row * 150, &clip, &view, 1);
+            }
         }
     }
     // the entities in the clip, lowest plane first (the first of equal planes first)
-    // REVIEW-BUG R-GD-34: index[] and plane[] hold 640 (0x280) entries but count is never checked.
-    // If more than 640 entities touch the clip area (a crowded world in a big view), the loop writes
-    // past the end of these stack arrays.
-    int index[0x280];
-    int plane[0x280];
+    // FIXED (R-GD-34): grow index/plane dynamically if more than 640 entities are visible.
+    int stackIndex[0x280];
+    int stackPlane[0x280];
+    int* index = stackIndex;
+    int* plane = stackPlane;
+    int capacity = 0x280;
+    BOOL heapAllocated = FALSE;
     int count = 0;
     for (int i = 0; i < g_entityList.GetSize(); i++) {
         Entity* entity = (Entity*)g_entityList.GetAt(i);
-        if (entity->HitTest(&clip)) {
+        if (entity != NULL && entity->HitTest(&clip)) {
+            if (count >= capacity) {
+                int newCap = capacity * 2;
+                int* newIndex = (int*)malloc(sizeof(int) * newCap);
+                int* newPlane = (int*)malloc(sizeof(int) * newCap);
+                if (newIndex == NULL || newPlane == NULL) {
+                    free(newIndex);
+                    free(newPlane);
+                    break;
+                }
+                memcpy(newIndex, index, sizeof(int) * count);
+                memcpy(newPlane, plane, sizeof(int) * count);
+                if (heapAllocated) {
+                    free(index);
+                    free(plane);
+                }
+                index = newIndex;
+                plane = newPlane;
+                capacity = newCap;
+                heapAllocated = TRUE;
+            }
             index[count] = i;
             plane[count] = entity->m_plane;
             count++;
@@ -314,6 +347,10 @@ void CWorldWnd::RenderWorld(RECT clip, RECT view)
             break;
         ((Entity*)g_entityList.GetAt(index[best]))->Draw(m_bits, &clip, &view);
         plane[best] = 0x7fff;
+    }
+    if (heapAllocated) {
+        free(index);
+        free(plane);
     }
     // m_overlayFile is 0 for the game's view, so this normally does nothing.
     // the picture drawn over the view
@@ -479,11 +516,17 @@ BOOL CWorldWnd::IsPointerInView()
 // 0x0041f710
 void CWorldWnd::ScrollTo(int x, int y)
 {
-    if (m_smoothScrolling == 0)
+    if (m_smoothScrolling == 0) {
+        // FIXED (R-GD-35): clear smooth-scroll state and return after jumping when smooth scrolling is off.
+        m_scrollLeft.x = 0;
+        m_scrollLeft.y = 0;
+        m_scrollSpeed.x = 0;
+        m_scrollSpeed.y = 0;
+        m_scrolled.x = 0;
+        m_scrolled.y = 0;
         JumpTo(x, y);
-    // REVIEW-QUIRK R-GD-35: there is no "return" after this jump, so the smooth-scroll state below is
-    // still set up (with the distance left after the jump). It is not used while smooth scrolling is
-    // off, but turning smooth scrolling on later could replay a stale leftover scroll.
+        return;
+    }
 
     int dx = x - m_viewRect.left;
     int dy = y - m_viewRect.top;
@@ -805,21 +848,35 @@ HBITMAP CWorldWnd::CreateBitmap(int cx, int cy)
 {
     if (cx <= 0 || cy <= 0)
         return NULL;
+    BITMAPINFOHEADER prevHeader = m_bmiHeader;
     m_bmiHeader.biWidth = cx;
     m_bmiHeader.biCompression = BI_RGB;
     m_bmiHeader.biHeight = -cy;  // top-down
     m_bmiHeader.biBitCount = 8;
-    PALETTEENTRY entries[256];
-    GetPaletteEntries(*(HPALETTE*)m_palette, 0, 256, entries);
-    for (int i = 0; i < 256; i++) {
-        m_bmiColors[i].rgbRed = entries[i].peRed;
-        m_bmiColors[i].rgbGreen = entries[i].peGreen;
-        m_bmiColors[i].rgbBlue = entries[i].peBlue;
-        m_bmiColors[i].rgbReserved = 0;
+    // FIXED (QUIRK-6 / R-GD-31): check palette handle and GetPaletteEntries result; preserve old
+    // bitmap and m_bits if CreateDIBSection fails.
+    RGBQUAD newColors[256];
+    memset(newColors, 0, sizeof(newColors));
+    if (m_palette != NULL && *(HPALETTE*)m_palette != NULL) {
+        PALETTEENTRY entries[256];
+        memset(entries, 0, sizeof(entries));
+        UINT count = GetPaletteEntries(*(HPALETTE*)m_palette, 0, 256, entries);
+        for (UINT i = 0; i < count; i++) {
+            newColors[i].rgbRed = entries[i].peRed;
+            newColors[i].rgbGreen = entries[i].peGreen;
+            newColors[i].rgbBlue = entries[i].peBlue;
+            newColors[i].rgbReserved = 0;
+        }
     }
-    m_bitmap = CreateDIBSection(m_dc, (BITMAPINFO*)&m_bmiHeader, DIB_RGB_COLORS, (void**)&m_bits, NULL, 0);
-    if (m_bitmap == NULL)
+    BYTE* newBits = NULL;
+    HBITMAP newBitmap = CreateDIBSection(m_dc, (BITMAPINFO*)&m_bmiHeader, DIB_RGB_COLORS, (void**)&newBits, NULL, 0);
+    if (newBitmap == NULL) {
+        m_bmiHeader = prevHeader;
         return NULL;
+    }
+    memcpy(m_bmiColors, newColors, sizeof(m_bmiColors));
+    m_bitmap = newBitmap;
+    m_bits = newBits;
     HBITMAP old = (HBITMAP)SelectObject(m_dc, m_bitmap);
     SyncPalette();
     return old;
@@ -829,11 +886,15 @@ HBITMAP CWorldWnd::CreateBitmap(int cx, int cy)
 // 0x00420070
 void CWorldWnd::SyncPalette()
 {
+    // FIXED (QUIRK-6): skip copying stack junk when m_palette is NULL or has no entries yet.
+    if (m_palette == NULL || *(HPALETTE*)m_palette == NULL)
+        return;
     PALETTEENTRY entries[256];
-    // QUIRK-6: the result is not checked; on the first call (from SFCView::CreateObject 0x004077e0, traces t1 / t2
-    // seq 7) the palette handle is still 0, GetPaletteEntries writes nothing and the loop copies 1 KB of stack junk
-    GetPaletteEntries(*(HPALETTE*)m_palette, 0, 256, entries);
-    for (int i = 0; i < 256; i++) {
+    memset(entries, 0, sizeof(entries));
+    UINT count = GetPaletteEntries(*(HPALETTE*)m_palette, 0, 256, entries);
+    if (count == 0)
+        return;
+    for (UINT i = 0; i < count; i++) {
         m_bmiColors[i].rgbRed = entries[i].peRed;
         m_bmiColors[i].rgbGreen = entries[i].peGreen;
         m_bmiColors[i].rgbBlue = entries[i].peBlue;

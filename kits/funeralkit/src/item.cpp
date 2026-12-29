@@ -72,35 +72,53 @@ void CItem::Serialize(CArchive& ar)
 {
     if (ar.IsStoring())
     {
-        // REVIEW-BUG R-FUN-25: no NULL check: storing an item without a picture crashes (items are normally
-        // read from a file first, so they have one).
-        m_pSprite->SerializeBits(ar, NULL);
+        // R-FUN-25: NULL-check m_pSprite; emit empty sprite header if missing so archive stays aligned.
+        if (m_pSprite != NULL) {
+            m_pSprite->SerializeBits(ar, NULL);
+        } else {
+            int zero[2] = { 0, 0 };
+            WORD w = 0;
+            ar.Write(zero, sizeof(zero));
+            ar << w;
+        }
         ar << m_name;
         ar << m_description;
     }
     else
     {
-        // REVIEW-BUG R-FUN-25 (cont.): the old picture is freed only when m_pCanvas is set, a pointer that has
-        // nothing to do with ownership of the picture; reading into an item that already has a picture and no
-        // canvas leaks the old one. (Harmless here: items are always read freshly constructed.) If the new
-        // CSprite cannot be allocated, the two strings are not read either, so the rest of the file is misread.
-        if (m_pCanvas != NULL)
-        {
+        // R-FUN-25: always free existing sprite regardless of m_pCanvas, and keep archive aligned on OOM.
+        if (m_pSprite != NULL) {
             delete m_pSprite;
+            m_pSprite = NULL;
         }
         m_pSprite = new CSprite;
-        if (m_pSprite != NULL)
-        {
+        if (m_pSprite != NULL) {
             m_pSprite->SerializeBits(ar, NULL);
-            ar >> m_name;
-            ar >> m_description;
+        } else {
+            int dims[2] = { 0, 0 };
+            WORD width = 0;
+            ar.Read(dims, sizeof(dims));
+            ar >> width;
+            if (dims[0] > 0 && dims[1] > 0) {
+                DWORD remaining = (DWORD)dims[0] * (DWORD)dims[1];
+                BYTE skip[256];
+                while (remaining > 0) {
+                    DWORD chunk = remaining > sizeof(skip) ? sizeof(skip) : remaining;
+                    ar.Read(skip, chunk);
+                    remaining -= chunk;
+                }
+            }
         }
+        ar >> m_name;
+        ar >> m_description;
     }
 }
 
-// Draws the picture into the given bitmap at *pPos (no NULL check on the picture).
+// Draws the picture into the given bitmap at *pPos.
 // 0x0040a9f0
 void CItem::Draw(CDIB* pDst, POINT* pPos, BOOL transparent)
 {
-    m_pSprite->Draw(pDst, transparent, pPos, NULL);
+    if (m_pSprite != NULL && pDst != NULL && pPos != NULL) {
+        m_pSprite->Draw(pDst, transparent, pPos, NULL);
+    }
 }

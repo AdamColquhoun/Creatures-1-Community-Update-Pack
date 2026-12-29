@@ -80,6 +80,9 @@ CDIBPal::~CDIBPal()
 // 0x004011f0
 BOOL CDIBPal::Create(CDIB* pDIB)
 {
+    if (pDIB == NULL || pDIB->m_pBMI == NULL) {
+        return FALSE;
+    }
     BYTE* pBMI = (BYTE*)pDIB->m_pBMI;
 
     m_pLogPal = (LOGPALETTE*)new BYTE[0x408];
@@ -122,7 +125,7 @@ BOOL CDIBPal::Create(CDIB* pDIB)
 
     HPALETTE hPalette = ::CreatePalette(m_pLogPal);
     BOOL result = Attach(hPalette);
-    delete m_pLogPal;
+    delete[] (BYTE*)m_pLogPal;
     m_pLogPal = NULL;
     return result;
 }

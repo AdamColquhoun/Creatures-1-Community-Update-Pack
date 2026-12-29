@@ -22,6 +22,7 @@
 // ~CRegistryHandler), 0x00402101 / 0x0040211a (GetMainDirectory: the result CString, ~CRegistryHandler), and the app file's inline MFC
 // copies 0x00402180 .. 0x00402347 (CObject / CGdiObject / CFont scalar deleting destructors and destructors with their funclets).
 #include <windows.h>
+#include <stdio.h>
 #include "observationapp.h"
 #include "overviewsheet.h"
 #include "coverpage.h"
@@ -70,13 +71,7 @@ CObservationApp::CObservationApp()
     m_sheet = NULL;
     m_cover = NULL;
     m_unknownD4 = 0;
-
-    // REVIEW-QUIRK R-OBS-20: this runs during global construction, before MFC or OLE are set up, and can
-    // show a message box from there. The kit opens no files of its own, so the directory change serves no
-    // purpose. Also: m_unknownD4 is never used, InitInstance loads string 0x66 into 'wait' and never uses
-    // it, and the sheet's two pages are never deleted (leaked at exit).
-    if (!SetCurrentDirectory(GetMainDirectory()))
-        AfxMessageBox("Unable to locate Creatures' directory.\nUsing current directory instead.\n", MB_OK, 0);
+    // R-OBS-20: do not change directory or show a message box during global construction.
 }
 
 // Program start-up. Starts OLE. Not started for automation: registers the server and the tool entry,
@@ -110,17 +105,16 @@ BOOL CObservationApp::InitInstance()
     if (!CreateAppFont())
         return FALSE;
 
-    CString wait;
-    wait.LoadString(0x66);
-
     CString caption;
     caption.LoadString(0x67);
 
     m_sheet = new COverviewSheet(caption, &m_font, NULL, 0);
-    m_cover = new CCoverPage;
     m_pMainWnd = m_sheet;
-
     if (m_pMainWnd == NULL)
+        return FALSE;
+
+    m_cover = new CCoverPage;
+    if (m_cover == NULL)
         return FALSE;
 
     m_sheet->AddPage(m_cover);
@@ -133,8 +127,7 @@ BOOL CObservationApp::InitInstance()
     return TRUE;
 }
 
-// Program exit: frees the font, destroys and deletes the main window, then the cover page (the sheet
-// does not delete its pages).
+// Program exit: frees the font, destroys and deletes the main window, then the cover page.
 // 0x00401eb0
 int CObservationApp::ExitInstance()
 {
@@ -142,13 +135,16 @@ int CObservationApp::ExitInstance()
         m_font.DeleteObject();
 
     if (m_sheet != NULL) {
-        m_sheet->DestroyWindow();
-        if (m_sheet != NULL)
-            delete m_sheet;
+        if (m_sheet->m_hWnd != NULL)
+            m_sheet->DestroyWindow();
+        delete m_sheet;
+        m_sheet = NULL;
     }
 
-    if (m_cover != NULL)
+    if (m_cover != NULL) {
         delete m_cover;
+        m_cover = NULL;
+    }
 
     return CWinApp::ExitInstance();
 }
@@ -171,8 +167,15 @@ BOOL CObservationApp::RegisterTool()
 
     char name[96];
     char value[192];
-    wsprintf(name, "Tool%d", 6);
-    wsprintf(value, "%s|%s|%s|%d", "Overview.OLE", (LPCSTR)title, (LPCSTR)description, 6);
+    int nName = _snprintf(name, sizeof(name), "Tool%d", 6);
+    if (nName < 0 || nName >= (int)sizeof(name))
+        return FALSE;
+    name[sizeof(name) - 1] = '\0';
+
+    int nVal = _snprintf(value, sizeof(value), "%s|%s|%s|%d", "Overview.OLE", (LPCSTR)title, (LPCSTR)description, 6);
+    if (nVal < 0 || nVal >= (int)sizeof(value))
+        return FALSE;
+    value[sizeof(value) - 1] = '\0';
 
     registry.SetString(FALSE, name, value);
     return TRUE;
@@ -188,8 +191,7 @@ CString CObservationApp::GetMainDirectory()
     if (!registry.Open("Gameware Development", "Creatures 1", "1.0"))
         return CString("");
 
-    char path[96] = "";
-    // (A path of 96 characters or more reads as missing, so "C:\" is used: see R-OBS-21.)
+    char path[MAX_PATH] = "";
     registry.GetString(TRUE, "Main Directory", path, sizeof(path), "C:\\");
     return CString(path);
 }

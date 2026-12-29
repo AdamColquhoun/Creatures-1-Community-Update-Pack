@@ -117,23 +117,23 @@ void CSprite::SerializeBits(CArchive& ar, BYTE* pBits)
 // 0x0040bcd0
 BOOL CSprite::LoadFile(LPCSTR pszFileName)
 {
+    if (pszFileName == NULL) {
+        return FALSE;
+    }
     LPCSTR extension = strrchr(pszFileName, '.');
     if (extension == NULL) {
         return FALSE;
     }
-    // REVIEW-QUIRK R-BRK-17: the extension test is case-sensitive, so "PICTURE.BMP" is rejected even though
-    // Windows file names are not case-sensitive.
-    if (strcmp(extension, ".bmp") == 0) {
+    if (_stricmp(extension, ".bmp") == 0) {
         return Load(pszFileName);
     }
-    if (strcmp(extension, ".spr") == 0) {
+    if (_stricmp(extension, ".spr") == 0) {
         return LoadSerialized(pszFileName);
     }
     return FALSE;
 }
 
-// Loads an 8-bit .bmp: headers, the 256-colour table (read and thrown away: the kit uses one shared
-// palette), then the pixel rows. Same assumptions as CDIB::Load (full palette right after the header).
+// Loads an 8-bit .bmp: headers, palette table (skipped), then the pixel rows.
 // 0x0040bd80
 BOOL CSprite::Load(LPCSTR pszFileName)
 {
@@ -141,7 +141,6 @@ BOOL CSprite::Load(LPCSTR pszFileName)
     CFileException e;
     BITMAPFILEHEADER bfh;
     BITMAPINFOHEADER bih;
-    RGBQUAD colors[256];
     LPCSTR lpszText;
     UINT size;
 
@@ -153,15 +152,16 @@ BOOL CSprite::Load(LPCSTR pszFileName)
         goto message;
     }
 
-    if (file.Read(&bfh, sizeof(bfh)) != sizeof(bfh)) {
+    if (file.Read(&bfh, sizeof(bfh)) != sizeof(bfh) || bfh.bfType != 0x4D42) {
         lpszText = "Failed to read file.";
         goto message;
     }
-    if (file.Read(&bih, sizeof(bih)) != sizeof(bih)) {
+    if (file.Read(&bih, sizeof(bih)) != sizeof(bih) || bih.biSize < sizeof(BITMAPINFOHEADER) ||
+        bih.biWidth <= 0 || bih.biHeight <= 0) {
         lpszText = "Failed to read file.";
         goto message;
     }
-    if (bih.biBitCount != 8) {
+    if (bih.biBitCount != 8 || bih.biCompression != BI_RGB) {
         lpszText = "256 colour bit map required.";
         goto message;
     }
@@ -169,13 +169,27 @@ BOOL CSprite::Load(LPCSTR pszFileName)
     m_width = bih.biWidth;
     m_height = bih.biHeight;
     m_stride = (bih.biWidth + 3) & ~3;
-    if (file.Read(colors, sizeof(colors)) != sizeof(colors)) {
-        lpszText = "Failed to read file.";
-        goto message;
+
+    {
+        DWORD fileLen = file.GetLength();
+        if (bfh.bfOffBits < sizeof(BITMAPFILEHEADER) + bih.biSize || bfh.bfOffBits > fileLen) {
+            lpszText = "Failed to read file.";
+            goto message;
+        }
+        file.Seek((LONG)bfh.bfOffBits, CFile::begin);
+        DWORD expected = (DWORD)m_stride * (DWORD)m_height;
+        DWORD remaining = fileLen - bfh.bfOffBits;
+        if (bfh.bfSize > bfh.bfOffBits && bfh.bfSize <= fileLen) {
+            size = bfh.bfSize - bfh.bfOffBits;
+        } else {
+            size = expected;
+        }
+        if (size == 0 || size > remaining) {
+            lpszText = "Failed to read file.";
+            goto message;
+        }
     }
 
-    // The pixel byte count is taken from the file header rather than computed from width x height.
-    size = bfh.bfSize - bfh.bfOffBits;
     if (m_pBits != NULL && m_bMyBits) {
         delete m_pBits;
         m_pBits = NULL;
@@ -196,6 +210,7 @@ BOOL CSprite::Load(LPCSTR pszFileName)
 message:
     AfxMessageBox(lpszText, MB_OK, 0);
 fail:
+    file.Close();
     return FALSE;
 }
 
@@ -213,22 +228,24 @@ BOOL CSprite::LoadSerialized(LPCSTR pszFileName)
         return FALSE;
     }
 
+    DWORD fileLen = file.GetLength();
+    if (fileLen < 2 * sizeof(int) + sizeof(WORD)) {
+        file.Close();
+        return FALSE;
+    }
+
     CArchive ar(&file, CArchive::load, 0x1000, NULL);
-    // REVIEW-QUIRK R-BRK-18: always returns TRUE once the file opens. A truncated .spr makes the archive
-    // throw an MFC exception (not caught here) rather than return FALSE, and the size fields read from
-    // the file are trusted without any sanity check.
     SerializeBits(ar, NULL);
-    ar.Flush();
+    ar.Close();
     file.Close();
-    return TRUE;
+    return (m_pBits != NULL && m_width > 0 && m_height > 0 && m_stride >= m_width);
 }
 
-// Address of pixel (x, y), y counted from the top. NULL past the right / bottom edge (negative values
-// are not checked).
+// Address of pixel (x, y), y counted from the top. NULL out of bounds.
 // 0x0040c0d0
 BYTE* CSprite::GetPixelAddress(int x, int y)
 {
-    if (x >= m_width || y >= m_height)
+    if (m_pBits == NULL || x < 0 || y < 0 || x >= m_width || y >= m_height)
         return NULL;
     return m_pBits + (m_height - y - 1) * m_stride + x;
 }
@@ -239,31 +256,43 @@ BYTE* CSprite::GetPixelAddress(int x, int y)
 // 0x0040c100
 void CSprite::Draw(CDIB* pDst, BOOL transparent, POINT* pPos, RECT* pClip)
 {
-    if (pDst == NULL)
+    if (pDst == NULL || pDst->m_pBMI == NULL || pDst->m_pBits == NULL || m_pBits == NULL || pPos == NULL)
         return;
 
-    int srcX = 0;
-    int srcY = 0;
-    unsigned int width = m_width;
-    int height = m_height;
-    int dstX = pPos->x;
-    int dstY = pPos->y;
+    int dstWidth = pDst->m_pBMI->bmiHeader.biWidth;
+    int dstHeight = pDst->m_pBMI->bmiHeader.biHeight;
+
+    int dstLeft = pPos->x;
+    int dstTop = pPos->y;
+    int dstRight = pPos->x + m_width;
+    int dstBottom = pPos->y + m_height;
 
     if (pClip != NULL) {
-        dstX = pClip->left;
-        dstY = pClip->top;
-        srcY = pClip->top - pPos->y;
-        width = pClip->right - dstX;
-        srcX = dstX - pPos->x;
-        height = pClip->bottom - pClip->top;
+        if (pClip->left > dstLeft) dstLeft = pClip->left;
+        if (pClip->top > dstTop) dstTop = pClip->top;
+        if (pClip->right < dstRight) dstRight = pClip->right;
+        if (pClip->bottom < dstBottom) dstBottom = pClip->bottom;
     }
 
-    // REVIEW-BUG R-BRK-19: nothing checks that the sprite (or the clip rectangle) lies inside both images.
-    // Without pClip, a sprite placed partly past pDst's right or bottom edge makes GetPixelAddress return
-    // NULL (crash), and past the left/top edge, or a clip rectangle larger than the sprite, reads or writes
-    // outside the pixel buffers.
+    if (dstLeft < 0) dstLeft = 0;
+    if (dstTop < 0) dstTop = 0;
+    if (dstRight > dstWidth) dstRight = dstWidth;
+    if (dstBottom > dstHeight) dstBottom = dstHeight;
+
+    if (dstLeft >= dstRight || dstTop >= dstBottom)
+        return;
+
+    int srcX = dstLeft - pPos->x;
+    int srcY = dstTop - pPos->y;
+    unsigned int width = (unsigned int)(dstRight - dstLeft);
+    int height = dstBottom - dstTop;
+    int dstX = dstLeft;
+    int dstY = dstTop;
+
     BYTE* src = GetPixelAddress(srcX, srcY + height - 1);
     BYTE* dst = pDst->GetPixelAddress(dstX, dstY + height - 1);
+    if (src == NULL || dst == NULL)
+        return;
     int stride = m_stride;
     unsigned int dstStride = (pDst->m_pBMI->bmiHeader.biWidth + 3) & 0xfffffffc;
 

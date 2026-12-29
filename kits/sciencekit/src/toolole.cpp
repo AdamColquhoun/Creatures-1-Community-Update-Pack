@@ -147,9 +147,9 @@ CToolOLE::~CToolOLE()
 // 0x00409ae0
 void CToolOLE::OnFinalRelease()
 {
-    CWnd* wnd = AfxGetApp()->m_pMainWnd;
-    if (wnd != NULL) {
-        ::PostMessage(wnd->m_hWnd, WM_CLOSE, 0, 0);
+    CWinApp* app = AfxGetApp();
+    if (app != NULL && app->m_pMainWnd != NULL) {
+        ::PostMessage(app->m_pMainWnd->m_hWnd, WM_CLOSE, 0, 0);
     }
     CCmdTarget::OnFinalRelease();
 }
@@ -158,5 +158,8 @@ void CToolOLE::OnFinalRelease()
 // 0x00409b10
 BOOL CToolOLE::Communicate(VARIANT* event, VARIANT* argument)
 {
-    return ((CScienceKitApp*)AfxGetApp())->m_sheet->OnCommunicate(event, argument);
+    CScienceKitApp* app = (CScienceKitApp*)AfxGetApp();
+    if (app == NULL || app->m_sheet == NULL || event == NULL)
+        return FALSE;
+    return app->m_sheet->OnCommunicate(event, argument);
 }

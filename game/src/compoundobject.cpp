@@ -131,11 +131,15 @@ void CompoundObject::Serialize(CArchive& ar)
 
     if (ar.m_lpBufCur + 4 > ar.m_lpBufMax)
         ar.FillBuffer(4 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
-    m_partCount = *(int*)ar.m_lpBufCur;
+    int partCount = *(int*)ar.m_lpBufCur;
     ar.m_lpBufCur += 4;
 
-    // REVIEW-BUG R-GC-43: the part count read from the file is trusted; a count above 10 (a damaged or hand-made
-    // file) writes past the m_parts array.
+    // FIXED (R-GC-43): clamp loaded part count to [0, 10] so corrupted files cannot overflow m_parts.
+    if (partCount < 0)
+        partCount = 0;
+    if (partCount > 10)
+        partCount = 10;
+    m_partCount = partCount;
     if (m_partCount > 0)
     {
         int i = 0;
@@ -212,25 +216,30 @@ void CompoundObject::Update()
 // 0x0040ef30
 int CompoundObject::GetX()
 {
-    return m_parts[0].entity->m_x;
+    return m_parts[0].entity != NULL ? m_parts[0].entity->m_x : 0;
 }
 
 // 0x0040ef40
 int CompoundObject::GetY()
 {
-    return m_parts[0].entity->m_y;
+    return m_parts[0].entity != NULL ? m_parts[0].entity->m_y : 0;
 }
 
 // 0x0040ef50
 int CompoundObject::GetWidth()
 {
-    return m_parts[0].entity->m_gallery->m_images[m_parts[0].entity->m_pose].m_width;
+    Entity* entity = m_parts[0].entity;
+    if (entity == NULL || entity->m_gallery == NULL)
+        return 0;
+    return entity->m_gallery->m_images[entity->m_pose].m_width;
 }
 
 // 0x0040ef70
 int CompoundObject::GetHeight()
 {
     Entity* entity = m_parts[0].entity;
+    if (entity == NULL || entity->m_gallery == NULL)
+        return 0;
     return entity->m_gallery->m_images[entity->m_pose].m_height;
 }
 
@@ -259,8 +268,13 @@ CompoundObject::~CompoundObject()
 // 0x0040f0e0
 void CompoundObject::AddPart(int index, int dx, int dy, BYTE pose, int plane)
 {
-    // REVIEW-BUG R-GC-44: index is not range-checked (there are 10 slots), and adding a part over an existing one
-    // overwrites its sprite pointer without deleting it (a leak, and the old sprite stays on screen).
+    // FIXED (R-GC-44): range-check index (0..9) and delete any replaced entity before overwriting it.
+    if (index < 0 || index >= 10)
+        return;
+    if (m_parts[index].entity != NULL) {
+        delete m_parts[index].entity;
+        m_parts[index].entity = NULL;
+    }
     m_parts[index].dx = dx;
     m_parts[index].dy = dy;
     m_parts[index].entity = new Entity(plane, 0, 0, m_gallery, pose);
@@ -304,10 +318,27 @@ void CompoundObject::MoveTo(int x, int y)
     }
 }
 
-// Moves the object and repaints the area of part 0 before and after (enlarged a little by ExpandRedrawRect).
-// REVIEW-QUIRK R-GC-45: only part 0's rectangle is repainted, here and in MoveToAndRedraw; parts that stick
-// out beyond part 0 (beyond what ExpandRedrawRect adds) can leave trails on screen until something else
-// repaints there.
+// Computes the union rectangle of all non-NULL parts (helper for redrawing).
+static BOOL GetCompoundUnionRect(CompoundPart* parts, int partCount, RECT* out)
+{
+    BOOL have = FALSE;
+    RECT tmp;
+    for (int i = 0; i < partCount && i < 10; i++) {
+        if (parts[i].entity != NULL) {
+            parts[i].entity->GetRect(&tmp);
+            if (!have) {
+                *out = tmp;
+                have = TRUE;
+            } else {
+                *out = *UnionWorldRect(out, out, &tmp);
+            }
+        }
+    }
+    return have;
+}
+
+// Moves the object and repaints the union of all parts' old and new areas (enlarged by ExpandRedrawRect).
+// FIXED (R-GC-45): repaint the union of all non-NULL parts, not just part 0.
 // 0x0040f230
 void CompoundObject::MoveByAndRedraw(int dx, int dy)
 {
@@ -315,37 +346,50 @@ void CompoundObject::MoveByAndRedraw(int dx, int dy)
     RECT after;
     RECT rect;
 
-    m_parts[0].entity->GetRect(&before);
+    BOOL hasBefore = GetCompoundUnionRect(m_parts, m_partCount, &before);
     MoveBy(dx, dy);
-    m_parts[0].entity->GetRect(&after);
-    rect = *UnionWorldRect(&rect, &after, &before);
+    BOOL hasAfter = GetCompoundUnionRect(m_parts, m_partCount, &after);
+    if (hasBefore && hasAfter) {
+        rect = *UnionWorldRect(&rect, &after, &before);
+    } else if (hasAfter) {
+        rect = after;
+    } else if (hasBefore) {
+        rect = before;
+    } else {
+        return;
+    }
     ExpandRedrawRect(&rect);
     g_view->m_worldWnd->RedrawRect(rect.left, rect.top, rect.right, rect.bottom);
 }
 
-// Moves the object to x, y and repaints part 0's old and new areas.
+// Moves the object to x, y and repaints all parts' old and new areas.
 // 0x0040f2f0
 void CompoundObject::MoveToAndRedraw(int x, int y)
 {
     RECT before;
     RECT after;
 
-    m_parts[0].entity->GetRect(&before);
+    BOOL hasBefore = GetCompoundUnionRect(m_parts, m_partCount, &before);
     MoveTo(x, y);
-    m_parts[0].entity->GetRect(&after);
-    ExpandRedrawRect(&before);
-    g_view->m_worldWnd->RedrawRect(before.left, before.top, before.right, before.bottom);
-    ExpandRedrawRect(&after);
-    g_view->m_worldWnd->RedrawRect(after.left, after.top, after.right, after.bottom);
+    BOOL hasAfter = GetCompoundUnionRect(m_parts, m_partCount, &after);
+    if (hasBefore) {
+        ExpandRedrawRect(&before);
+        g_view->m_worldWnd->RedrawRect(before.left, before.top, before.right, before.bottom);
+    }
+    if (hasAfter) {
+        ExpandRedrawRect(&after);
+        g_view->m_worldWnd->RedrawRect(after.left, after.top, after.right, after.bottom);
+    }
 }
 
-// Repaints part 0's area.
+// Repaints all parts' area.
 // 0x0040f3d0
 void CompoundObject::Redraw()
 {
     RECT rect;
-    m_parts[0].entity->GetRect(&rect);
-    g_view->m_worldWnd->RedrawRect(rect.left, rect.top, rect.right, rect.bottom);
+    if (GetCompoundUnionRect(m_parts, m_partCount, &rect)) {
+        g_view->m_worldWnd->RedrawRect(rect.left, rect.top, rect.right, rect.bottom);
+    }
 }
 
 // Activate 1 message. Already in state 1: a creature just gets a neutral stimulus. Otherwise a creature may only
@@ -354,15 +398,17 @@ void CompoundObject::Redraw()
 // 0x0040f440
 void CompoundObject::HandleActivate1(Message* message)
 {
+    if (message == NULL)
+        return;
     BYTE state = m_value22;
+    BOOL isCreature = message->m_from != NULL && (message->m_from->m_classifier & 0xff000000) == 0x04000000;
     if (state == 1) {
-        if ((message->m_from->m_classifier & 0xff000000) == 0x04000000) {
+        if (isCreature) {
             StimulateCreature(this, message->m_from, 0);
             return;
         }
     } else {
-        if ((message->m_from->m_classifier & 0xff000000) == 0x04000000 &&
-            m_hotspotFunctions[0] == -1) {
+        if (isCreature && m_hotspotFunctions[0] == -1) {
             StimulateCreature(this, message->m_from, 0);
             return;
         }
@@ -378,15 +424,17 @@ void CompoundObject::HandleActivate1(Message* message)
 // 0x0040f4e0
 void CompoundObject::HandleActivate2(Message* message)
 {
+    if (message == NULL)
+        return;
     BYTE state = m_value22;
+    BOOL isCreature = message->m_from != NULL && (message->m_from->m_classifier & 0xff000000) == 0x04000000;
     if (state == 2) {
-        if ((message->m_from->m_classifier & 0xff000000) == 0x04000000) {
+        if (isCreature) {
             StimulateCreature(this, message->m_from, 0);
             return;
         }
     } else {
-        if ((message->m_from->m_classifier & 0xff000000) == 0x04000000 &&
-            m_hotspotFunctions[1] == -1) {
+        if (isCreature && m_hotspotFunctions[1] == -1) {
             StimulateCreature(this, message->m_from, 0);
             return;
         }
@@ -402,14 +450,17 @@ void CompoundObject::HandleActivate2(Message* message)
 // 0x0040f580
 void CompoundObject::HandleDeactivate(Message* message)
 {
+    if (message == NULL)
+        return;
     BYTE state = m_value22;
+    BOOL isCreature = message->m_from != NULL && (message->m_from->m_classifier & 0xff000000) == 0x04000000;
     if (state == 0) {
-        if ((message->m_from->m_classifier & 0xff000000) == 0x04000000) {
+        if (isCreature) {
             StimulateCreature(this, message->m_from, 0);
             return;
         }
     } else {
-        if ((message->m_from->m_classifier & 0xff000000) == 0x04000000 && m_hotspotFunctions[2] == -1) {
+        if (isCreature && m_hotspotFunctions[2] == -1) {
             StimulateCreature(this, message->m_from, 0);
             return;
         }
@@ -425,7 +476,8 @@ void CompoundObject::HandleDeactivate(Message* message)
 // 0x0040f620
 void CompoundObject::HandleHit(Message* message)
 {
-    if ((message->m_from->m_classifier & 0xff000000) == 0x04000000) {
+    if (message != NULL && message->m_from != NULL &&
+        (message->m_from->m_classifier & 0xff000000) == 0x04000000) {
         StimulateCreature(this, message->m_from, 0);
     }
 }
@@ -457,13 +509,17 @@ void CompoundObject::UpdateSound()
 // 0x0040f6b0
 void CompoundObject::GetRect(RECT* rect)
 {
-    m_parts[0].entity->GetRect(rect);
+    if (m_parts[0].entity != NULL) {
+        m_parts[0].entity->GetRect(rect);
+    } else {
+        SetRectEmpty(rect);
+    }
 }
 
 // 0x0040f6c0
 int CompoundObject::GetPlane()
 {
-    return m_parts[0].entity->m_plane;
+    return m_parts[0].entity != NULL ? m_parts[0].entity->m_plane : 0;
 }
 
 // Given a click position in the world, returns the message the hand's click sends: 0 activate 1, 1 activate 2,
@@ -471,16 +527,19 @@ int CompoundObject::GetPlane()
 // 0x0040f6d0
 int CompoundObject::GetActivePose(int x, int y)
 {
+    if (m_parts[0].entity == NULL)
+        return -1;
     // Make the point relative to part 0 (wrapping around the world's width).
     x = x - m_parts[0].entity->m_x;
     WrapX(&x);
     y = y - m_parts[0].entity->m_y;
     for (int i = 3; i < 6; i++) {
-        if (m_hotspotFunctions[i] != -1) {
+        int fn = m_hotspotFunctions[i];
+        if (fn >= 0 && fn < 6) {
             POINT pt;
             pt.x = x;
             pt.y = y;
-            if (PtInWorldRect(&m_hotspots[m_hotspotFunctions[i]], &pt)) {
+            if (PtInWorldRect(&m_hotspots[fn], &pt)) {
                 return i - 3;
             }
         }
@@ -493,11 +552,14 @@ int CompoundObject::GetActivePose(int x, int y)
 // 0x0040f760
 void CompoundObject::GetCenter(int* x, int* y, int function)
 {
+    if (x == NULL || y == NULL || m_parts[0].entity == NULL)
+        return;
     RECT rect;
-    // The index is not range-checked: only 0-5 are valid functions.
-    int hotspot = m_hotspotFunctions[function];
-    if (hotspot == -1) {
+    int hotspot = (function >= 0 && function < 6) ? m_hotspotFunctions[function] : -1;
+    if (hotspot < 0 || hotspot >= 6) {
         Entity* entity = m_parts[0].entity;
+        if (entity->m_gallery == NULL)
+            return;
         rect.top = 0;
         rect.left = 0;
         CImage* image = &entity->m_gallery->m_images[entity->m_pose];
@@ -515,23 +577,28 @@ void CompoundObject::GetCenter(int* x, int* y, int function)
 }
 
 // Animation and pose functions for one part (CAOS PART selects which).
-// REVIEW-BUG R-GC-46: part is not checked: a PART number that was never added (or above 9) makes these
-// call through a NULL or garbage sprite pointer, which crashes the script.
+// FIXED (R-GC-46): range-check part (0..9) and NULL-check m_parts[part].entity before calling through it.
 // 0x0040f830
 char* CompoundObject::SetAnimation(char* text, int part)
 {
+    if (part < 0 || part >= 10 || m_parts[part].entity == NULL)
+        return Object::SetAnimation(text, part);
     return m_parts[part].entity->SetAnimation(text);
 }
 
 // 0x0040f850
 BOOL CompoundObject::IsAnimationDone(int part)
 {
+    if (part < 0 || part >= 10 || m_parts[part].entity == NULL)
+        return TRUE;
     return m_parts[part].entity->IsAnimationDone();
 }
 
 // 0x0040f870
 BOOL CompoundObject::SetPose(BYTE pose, int part)
 {
+    if (part < 0 || part >= 10 || m_parts[part].entity == NULL)
+        return TRUE;
     m_parts[part].entity->SetPoseAndRedraw(pose);
     return TRUE;
 }
@@ -539,6 +606,8 @@ BOOL CompoundObject::SetPose(BYTE pose, int part)
 // 0x0040f890
 int CompoundObject::GetPose(int part)
 {
+    if (part < 0 || part >= 10 || m_parts[part].entity == NULL)
+        return 0;
     Entity* entity = m_parts[part].entity;
     return entity->m_pose - entity->m_basePose;
 }
@@ -546,11 +615,15 @@ int CompoundObject::GetPose(int part)
 // 0x0040f8b0
 char* CompoundObject::TouchAnimation(char* text, int part)
 {
+    if (part < 0 || part >= 10 || m_parts[part].entity == NULL)
+        return Object::TouchAnimation(text, part);
     return m_parts[part].entity->TouchAnimation(text);
 }
 
 // 0x0040f8d0
 void CompoundObject::SetBasePose(BYTE pose, int part)
 {
+    if (part < 0 || part >= 10 || m_parts[part].entity == NULL)
+        return;
     m_parts[part].entity->SetBasePose(pose);
 }

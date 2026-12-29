@@ -104,6 +104,10 @@ const AFX_MSGMAP* CSexSheet::GetMessageMap() const
 // 0x0040ac60
 CSexSheet::CSexSheet(LPCSTR caption, CFont* font, CWnd* pParentWnd, UINT iSelectPage) : CPropSheet(caption, font, pParentWnd, iSelectPage)
 {
+    m_pagePaused = FALSE;
+    m_iconPaused = FALSE;
+    m_monikerMacro = 0;
+    m_unknown35a4 = 0;
     InitSheet(font);
 }
 
@@ -163,8 +167,9 @@ void CSexSheet::OnShutdown()
 // 0x0040af00
 void CSexSheet::OnTimer(UINT nIDEvent)
 {
-    if (m_unknown220 == nIDEvent) {
+    if (m_unknown220 != 0 && m_unknown220 == nIDEvent) {
         ::KillTimer(m_hWnd, nIDEvent);
+        m_unknown220 = 0;
         AddPages();
         return;
     }
@@ -199,6 +204,9 @@ void CSexSheet::AddPages()
 void CSexSheet::OnPauseChange()
 {
     m_pagePaused = !m_pagePaused;
+    if (!m_pagePaused) {
+        m_iconPaused = FALSE;
+    }
     m_fertilityPage.TogglePause();
     m_addObjectPage.TogglePause();
 }
@@ -219,7 +227,7 @@ BOOL CSexSheet::OnEvent2(BYTE* data, VARIANT* argument)
 void CSexSheet::ReadMoniker()
 {
     m_monikerMacro = InitMacro(1, m_monikerMacro);
-    if (LoadScript(m_monikerMacro, "dde: getb monk") && RequestReply(m_monikerMacro))
+    if (m_monikerMacro != 0 && LoadScript(m_monikerMacro, "dde: getb monk") && RequestReply(m_monikerMacro) && m_reply != NULL)
         m_lastMoniker = (LPCSTR)m_reply;
 }
 
@@ -232,16 +240,17 @@ BOOL CSexSheet::CheckSubjectChange()
         return FALSE;
     }
     m_monikerMacro = InitMacro(1, m_monikerMacro);
-    if (LoadScript(m_monikerMacro, "dde: getb monk")) {
-        if (!RequestReply(m_monikerMacro)) {
-            return FALSE;
-        }
-        m_moniker.operator=((LPCSTR)m_reply);
+    if (m_monikerMacro == 0 || !LoadScript(m_monikerMacro, "dde: getb monk")) {
+        return FALSE;
     }
+    if (!RequestReply(m_monikerMacro) || m_reply == NULL) {
+        return FALSE;
+    }
+    m_moniker.operator=((LPCSTR)m_reply);
     // Compare the new moniker with the remembered one (multi-byte-safe string compare).
     if (_mbscmp((const unsigned char*)(LPCSTR)m_moniker, (const unsigned char*)(LPCSTR)m_lastMoniker) != 0) {
         if (LoadScript(m_monikerMacro, "dde: getb cnam")) {
-            if (RequestReply(m_monikerMacro)) {
+            if (RequestReply(m_monikerMacro) && m_reply != NULL) {
                 m_name.operator=((LPCSTR)m_reply);
             }
         }
@@ -313,22 +322,22 @@ void CSexSheet::OnSize(UINT nType, int cx, int cy)
         return;
     }
     if (nType == SIZE_MINIMIZED && !m_iconPaused) {
-        EnableAutoPause(TRUE);
-        OnPauseChange();
-        ShowPausedTitle();
-        m_iconPaused = TRUE;
-    }
-    // REVIEW-QUIRK R-BRK-10: this un-pauses whenever the pages are paused and the window is not
-    // minimized, not only when minimizing caused the pause (m_iconPaused is not tested). Any resize or
-    // restore message while the window has auto-paused itself (WindowProc) also un-pauses the pages,
-    // leaving WindowProc's m_activatePaused flag set while the pages run; the next mouse move then
-    // toggles them (OnPauseChange) back to paused while the caption says they are running.
-    if (m_pagePaused == TRUE && nType != SIZE_MINIMIZED) {
-        if (!IsIconic()) {
-            EnableAutoPause(FALSE);
-            OnPauseChange();
-            ShowTitle();
-            m_iconPaused = FALSE;
+        if (!m_autoPaused && !m_activatePaused) {
+            EnableAutoPause(TRUE);
+            if (!m_pagePaused) {
+                OnPauseChange();
+            }
+            ShowPausedTitle();
+            m_iconPaused = TRUE;
         }
+    }
+    if ((m_iconPaused || (m_pagePaused && !m_autoPaused && !m_activatePaused)) &&
+        nType != SIZE_MINIMIZED && !IsIconic()) {
+        EnableAutoPause(FALSE);
+        if (m_pagePaused) {
+            OnPauseChange();
+        }
+        ShowTitle();
+        m_iconPaused = FALSE;
     }
 }

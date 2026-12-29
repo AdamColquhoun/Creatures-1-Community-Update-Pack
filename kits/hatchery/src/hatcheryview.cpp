@@ -26,10 +26,20 @@
 // (RemoveFile: the CATCH block, ~AFX_EXCEPTION_LINK), 0x00404561 / 0x00404591 / 0x004045a3 (CopyGenetics), 0x0040476d /
 // 0x00404845 / 0x004048cc (the registry handlers' destructors), 0x00404b2b (HatchEgg: ~CDialog).
 #include <windows.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include "hatcheryview.h"
+
+static void EnsureSeeded()
+{
+    static BOOL s_seeded = FALSE;
+    if (!s_seeded) {
+        srand(GetTickCount());
+        s_seeded = TRUE;
+    }
+}
 
 // RE_CLASS(CHatcheryView)
 // RE_HOOK(CreateObject, 0x00402cc0)
@@ -171,19 +181,29 @@ CHatcheryView::CHatcheryView()
     m_redrawAll = TRUE;
     m_ready = FALSE;
     m_nextTimerId = 1;
+    m_connectTimer = 0;
+    m_animTimer = 0;
+    m_privileged = FALSE;
+    m_originX = 0;
+    m_originY = 0;
+    m_clientWidth = 0;
+    m_clientHeight = 0;
     m_firstDraw = TRUE;
     m_lastForce = TRUE;
+    memset(m_mumFile, 0, sizeof(m_mumFile));
+    memset(m_dadFile, 0, sizeof(m_dadFile));
+    EnsureSeeded();
 
     // The cheat: the user's "Privileges" value (HKCU; "User" is written there if missing) is compared,
     // ignoring case, with two hidden words. They are stored scrambled: taking every second letter of
     // "rxovtbcdotdo" from position 10 down to 0 gives "doctor", and of "yitkrjigkcsf" gives "skirty".
-    // REVIEW-BUG R-HAT-01: when the registry key cannot be opened, m_privileged is never set and keeps
-    // whatever value the memory had (the view is allocated with new), so the user may get the unlimited
-    // random eggs of the cheat by accident.
+    // Fixed R-HAT-01: m_privileged is initialised to FALSE above before opening the registry.
     CRegistryHandler registry;
     if (registry.Open("Gameware Development", "Creatures 1", "1.0")) {
         char value[29];
-        registry.GetString(FALSE, "Privileges", value, 29, "User");
+        memset(value, 0, sizeof(value));
+        registry.GetString(FALSE, "Privileges", value, sizeof(value), "User");
+        value[sizeof(value) - 1] = '\0';
 
         const char code[2][13] = { "rxovtbcdotdo", "yitkrjigkcsf" };
         char key[2][7];
@@ -209,8 +229,10 @@ CHatcheryView::CHatcheryView()
 // 0x00403400
 CHatcheryView::~CHatcheryView()
 {
-    if (m_palette != NULL)
+    if (m_palette != NULL) {
         delete m_palette;
+        m_palette = NULL;
+    }
 }
 
 // Standard MFC hook before the window is created; nothing changed.
@@ -282,14 +304,14 @@ void CHatcheryView::DrawScene()
     m_background.Draw(0, 0);
     // The fan's whirr: looping, full volume, panned right (3000) where the fan is. Started on the first
     // drawing and never stopped until the program ends.
-    if (m_fanSound == -1)
+    if (m_fanSound == -1 && g_soundManager != NULL)
         g_soundManager->Play(0x6e616668, &m_fanSound, 0, 3000, TRUE);  // "hfan"
     m_fan[m_frame % 4].Draw(229, 54);
     // In nine frames out of ten the "light off" picture covers the lamp; in the tenth the lamp shows lit and
     // a short buzz "hlgt" plays: a flickering light.
     if (rand() % 10 < 9)
         m_lightOff.Draw(109, 0);
-    else
+    else if (g_soundManager != NULL)
         g_soundManager->PlayOrQueue(0x74676c68, 0, 0, 0);  // "hlgt"
     for (int i = 0; i < 6; i++) {
         if (!m_eggPresent[i])
@@ -301,25 +323,39 @@ void CHatcheryView::DrawScene()
             m_eggs[i].Draw(m_eggPos[i].x + m_wobble[i] % 3 - 2, m_eggPos[i].y + (m_wobble[i] % 2) * 2);
     }
     m_mask.Draw(0, 169);
+    // Fixed R-HAT-04: clear hover state if the cursor has left the view window so the spinner and
+    // egg sound stop cleanly (Win95 RTM compatible; does not rely on TrackMouseEvent).
+    if (m_hoverEgg >= 0 && m_hWnd != NULL) {
+        POINT cursor;
+        if (GetCursorPos(&cursor)) {
+            HWND hwndAt = WindowFromPoint(cursor);
+            POINT clientPt = cursor;
+            ::ScreenToClient(m_hWnd, &clientPt);
+            RECT clientRect;
+            ::GetClientRect(m_hWnd, &clientRect);
+            if (hwndAt != m_hWnd || !PtInRect(&clientRect, clientPt)) {
+                m_hoverEgg = -1;
+            }
+        }
+    }
     // The spinner: a 28 x 24 cell of genspin.bmp centred above the egg. Frames are 29 pixels apart (6 frames,
     // one step every 2 ticks); row 0 (y 0) is the female symbol, row 1 (y 25) the male one.
-    // REVIEW-QUIRK R-HAT-04: m_hoverEgg is only updated on mouse moves inside the view. If the mouse leaves the
-    // window over an egg, the spinner and the egg's looping male / female sound go on until the mouse comes
-    // back.
-    if (m_hoverEgg >= 0) {
+    if (m_hoverEgg >= 0 && m_hoverEgg < 6) {
         int egg = m_hoverEgg;
         m_spin[0].DrawMasked((int)((UINT)(m_eggs[egg].m_width - 28) >> 1) + m_eggPos[egg].x, m_eggPos[egg].y - 32, 28, 24,
                              (m_frame / 2) % 6 * 29, (1 - m_eggGender[egg]) * 25);
     } else if (m_eggSound != -1) {
-        g_soundManager->Stop(m_eggSound, TRUE);
+        if (g_soundManager != NULL)
+            g_soundManager->Stop(m_eggSound, TRUE);
         m_eggSound = -1;
     }
     if (!m_ready) {
-        if (m_scanSound == -1)
+        if (m_scanSound == -1 && g_soundManager != NULL)
             g_soundManager->Play(0x6b736468, &m_scanSound, -1000, 0, TRUE);  // "hdsk"
         m_scan[m_frame % 6].Draw(120, 80);
     } else if (m_scanSound != -1) {
-        g_soundManager->Stop(m_scanSound, TRUE);
+        if (g_soundManager != NULL)
+            g_soundManager->Stop(m_scanSound, TRUE);
         m_scanSound = -1;
     }
     // Restore the full clip rectangle (inclusive coordinates, 320 x 240).
@@ -328,10 +364,15 @@ void CHatcheryView::DrawScene()
     // Copy the changed rectangle to the window with the scene's palette selected, at the scene's centred
     // position in the window.
     CClientDC dc(this);
-    CPalette* oldPalette = dc.SelectPalette(m_palette, FALSE);
-    dc.RealizePalette();
+    CPalette* oldPalette = NULL;
+    if (m_palette != NULL) {
+        oldPalette = dc.SelectPalette(m_palette, FALSE);
+        dc.RealizePalette();
+    }
     m_dib.Blit(&dc, m_originX + dirty.left, m_originY + dirty.top, dirty.left, dirty.top, dirty.Width(), dirty.Height());
-    dc.SelectPalette(oldPalette, FALSE);
+    if (oldPalette != NULL) {
+        dc.SelectPalette(oldPalette, FALSE);
+    }
     m_redrawAll = FALSE;
     for (int i = 0; i < 6; i++)
         m_eggDirty[i] = FALSE;
@@ -344,11 +385,11 @@ void CHatcheryView::DrawScene()
 // 0x004039c0
 void CHatcheryView::LoadPalette(LPCSTR path)
 {
-    // REVIEW-QUIRK R-HAT-05: the old palette is deleted but m_palette is not cleared; if the file then failed
-    // to open, the view would keep a pointer to the deleted palette (used by DrawScene, deleted again by the
-    // destructor). LoadPalette is only called once, while m_palette is still NULL, so this does not happen.
-    if (m_palette != NULL)
+    // Fixed R-HAT-05: clear m_palette after delete so a failed open never leaves a dangling pointer.
+    if (m_palette != NULL) {
         delete m_palette;
+        m_palette = NULL;
+    }
 
     CFile file;
     if (file.Open(path, CFile::modeRead)) {
@@ -357,6 +398,7 @@ void CHatcheryView::LoadPalette(LPCSTR path)
             WORD palNumEntries;
             PALETTEENTRY palPalEntry[256];
         } pal;
+        memset(&pal, 0, sizeof(pal));
 
         int last = 256;
         // Skip the 14-byte file header and the 40-byte info header: the colour table follows.
@@ -364,28 +406,34 @@ void CHatcheryView::LoadPalette(LPCSTR path)
         pal.palNumEntries = 256;
         pal.palVersion = 0x300;
 
-        CDC* pDC = CDC::FromHandle(::GetDC(m_hWnd));
-        int bits = ::GetDeviceCaps(pDC->m_hAttribDC, BITSPIXEL);
-        ::ReleaseDC(m_hWnd, pDC->m_hDC);
+        int bits = 0;
+        HDC hdc = ::GetDC(m_hWnd);
+        if (hdc != NULL) {
+            bits = ::GetDeviceCaps(hdc, BITSPIXEL);
+            ::ReleaseDC(m_hWnd, hdc);
+        }
 
         HDC hScreen = ::GetDC(NULL);
         int first = 0;
-        if (bits == 8) {
+        if (bits == 8 && hScreen != NULL) {
             last = 246;
             ::GetSystemPaletteEntries(hScreen, 0, 256, pal.palPalEntry);
             // Skip the file's first 10 colours (4 bytes each), which are replaced by the system colours.
             file.Seek(40, CFile::current);
             first = 10;
         }
-        ::ReleaseDC(NULL, hScreen);
+        if (hScreen != NULL) {
+            ::ReleaseDC(NULL, hScreen);
+        }
 
         if (first < last) {
             int remaining = last - first;
             PALETTEENTRY* entry = pal.palPalEntry + first;
             do {
                 RGBQUAD q;
-                // The colour table stores blue, green, red, reserved (RGBQUAD); read results are not checked.
-                file.Read(&q, 4);
+                if (file.Read(&q, 4) != 4) {
+                    break;
+                }
                 entry->peRed = q.rgbRed;
                 entry->peGreen = q.rgbGreen;
                 entry->peBlue = q.rgbBlue;
@@ -397,12 +445,21 @@ void CHatcheryView::LoadPalette(LPCSTR path)
 
         file.Close();
 
-        m_palette = new CPalette;
-        m_palette->Attach(::CreatePalette((LPLOGPALETTE)&pal));
-
-        pDC = CDC::FromHandle(::GetDC(m_hWnd));
-        m_dib.SetPalette(pDC, m_palette, pal.palPalEntry);
-        ::ReleaseDC(m_hWnd, pDC->m_hDC);
+        HPALETTE hPal = ::CreatePalette((LPLOGPALETTE)&pal);
+        if (hPal != NULL) {
+            m_palette = new CPalette;
+            if (m_palette != NULL) {
+                m_palette->Attach(hPal);
+                hdc = ::GetDC(m_hWnd);
+                if (hdc != NULL) {
+                    CDC* pDC = CDC::FromHandle(hdc);
+                    m_dib.SetPalette(pDC, m_palette, pal.palPalEntry);
+                    ::ReleaseDC(m_hWnd, hdc);
+                }
+            } else {
+                ::DeleteObject(hPal);
+            }
+        }
     }
 }
 
@@ -444,83 +501,71 @@ void CHatcheryView::OnLButtonDblClk(UINT nFlags, CPoint point)
 
     if (found) {
         // "hslt" (0x746c7368), panned to the egg's position.
-        g_soundManager->PlayOrQueue(0x746c7368, 0, 0, m_eggPan[egg]);
-        BOOL hatched = HatchEgg(egg);
-        m_redrawAll = TRUE;
-        if (!hatched) {
-            DrawScene();
+        if (g_soundManager != NULL)
+            g_soundManager->PlayOrQueue(0x746c7368, 0, 0, m_eggPan[egg]);
+
+        // The script sent to the game (run at once, "inst"):
+        //   sys: wtop                      bring the game's window to the front
+        //   sys: cmra 2223 724             move the camera to the hatchery area of the world
+        //   new: simp eggs 8 <egg*8> 2000 0
+        //                                  create a simple object using sprite file "eggs": 8 images starting at
+        //                                  image egg*8 (each egg has its own set of 8), on plane 2000, not locked
+        //   pose 3                         show its 4th image
+        //   setv clas 33882624             classifier 0x02050000: family 2 (simple object), genus 5, species 0;
+        //                                  the world's scripts for this classifier (its timer
+        //                                  script) do the actual hatching
+        //   setv attr 67                   attributes 64 + 2 + 1: creatures can carry it, the hand can pick
+        //                                  it up, and it stays inside the room it is in
+        //   new: gene tokn mumN tokn dadN obv0
+        //                                  make a new genome by crossing over the genome files mumN.gen and
+        //                                  dadN.gen (N = egg + 1), storing the child's moniker in OBV0
+        //   setv obv1 2 (female) / 1 (male) the sex, read by the egg's hatching script
+        //   tick 2400                      start the egg's timer: its timer script runs every 2400 ticks
+        //   dde: hatc                      add one to the game's "eggs hatched" score counter
+        //   mvto <2408 + egg*40> 870       put the egg on the hatchery floor
+        // No "endm" is added here: the game's Macro::SetScript appends ",endm" itself.
+        // REVIEW-QUIRK R-HAT-06: the "eggs hatched" score is counted when the egg is put into the world, not when
+        // it actually hatches (an egg that is later removed still counts).
+        char macro[1024];
+        int n = _snprintf(
+            macro, sizeof(macro),
+            "inst,sys: wtop,sys: cmra 2223 724,new: simp eggs 8 %d 2000 0,"
+            "pose 3,setv clas 33882624,setv attr 67,"
+            "new: gene tokn mum%d tokn dad%d obv0,setv obv1 %d,"
+            "tick 2400,dde: hatc,mvto %d 870",
+            egg * 8, 1 + egg, 1 + egg, m_eggGender[egg] != 0 ? 2 : 1, egg * 40 + 2408);
+        if (n < 0 || n >= (int)sizeof(macro)) {
+            CView::OnLButtonDblClk(nFlags, point);
+            return;
+        }
+        macro[sizeof(macro) - 1] = '\0';
+
+        // Fixed R-HAT-07: for registry / cheat eggs, send the script to the game FIRST and only
+        // remove the egg from the registry if the send succeeded, so a failed link cannot lose the egg.
+        CHatcheryDoc* pDoc = (CHatcheryDoc*)m_pDocument;
+        BOOL hatched = FALSE;
+        if (m_privileged || m_eggstra) {
+            if (pDoc != NULL && pDoc->SendMacro(macro)) {
+                hatched = HatchEgg(egg);
+            }
         } else {
-            DrawScene();
-
-            // The script sent to the game (run at once, "inst"):
-            //   sys: wtop                      bring the game's window to the front
-            //   sys: cmra 2223 724             move the camera to the hatchery area of the world
-            //   new: simp eggs 8 <egg*8> 2000 0
-            //                                  create a simple object using sprite file "eggs": 8 images starting at
-            //                                  image egg*8 (each egg has its own set of 8), on plane 2000, not locked
-            //   pose 3                         show its 4th image
-            //   setv clas 33882624             classifier 0x02050000: family 2 (simple object), genus 5, species 0;
-            //                                  the world's scripts for this classifier (its timer
-            //                                  script) do the actual hatching
-            //   setv attr 67                   attributes 64 + 2 + 1: creatures can carry it, the hand can pick
-            //                                  it up, and it stays inside the room it is in
-            //   new: gene tokn mumN tokn dadN obv0
-            //                                  make a new genome by crossing over the genome files mumN.gen and
-            //                                  dadN.gen (N = egg + 1), storing the child's moniker in OBV0
-            //   setv obv1 2 (female) / 1 (male) the sex, read by the egg's hatching script
-            //   tick 2400                      start the egg's timer: its timer script runs every 2400 ticks
-            //   dde: hatc                      add one to the game's "eggs hatched" score counter
-            //   mvto <2408 + egg*40> 870       put the egg on the hatchery floor
-            // No "endm" is added here: the game's Macro::SetScript appends ",endm" itself.
-            // REVIEW-QUIRK R-HAT-06: the "eggs hatched" score is counted when the egg is put into the world, not when
-            // it actually hatches (an egg that is later removed still counts).
-            char macro[1024];
-            char text[128];
-            char mum[11];
-            char dad[11];
-
-            memset(macro, 0, sizeof(macro));
-
-            strcat(macro, "inst,");
-            strcat(macro, "sys: wtop,");
-            strcat(macro, "sys: cmra 2223 724,");
-            wsprintf(text, "new: simp eggs 8 %d 2000 0,", egg * 8);
-            strcat(macro, text);
-            strcat(macro, "pose 3,");
-            strcat(macro, "setv clas 33882624,");
-            strcat(macro, "setv attr 67,");
-
-            // "tokn mumx " is 10 characters; position 8 (the 'x') becomes the egg's digit, giving "tokn mum1 " ...
-            strcpy(mum, "tokn mumx ");
-            strcpy(dad, "tokn dadx ");
-            mum[8] = (char)('1' + egg);
-            dad[8] = (char)('1' + egg);
-
-            strcat(macro, "new: gene ");
-            strcat(macro, mum);
-            strcat(macro, dad);
-            strcat(macro, "obv0,");
-            if (m_eggGender[egg] != 0)
-                strcat(macro, "setv obv1 2,");
-            else
-                strcat(macro, "setv obv1 1,");
-
-            wsprintf(text, "tick 2400,");
-            strcat(macro, text);
-            wsprintf(text, "dde: hatc,");
-            strcat(macro, text);
-            wsprintf(text, "mvto %d 870", egg * 40 + 2408);
-            strcat(macro, text);
-
-            // The document owns the link to the game: send the script, then "app: quit 0" so the game closes the
-            // Hatchery (applet slot 0).
-            // REVIEW-QUIRK R-HAT-07: the egg was already removed from the registry by HatchEgg; if the game does not
-            // accept the script (the link is broken), the egg is lost without appearing in the world.
-            CHatcheryDoc* pDoc = (CHatcheryDoc*)m_pDocument;
-            if (pDoc != NULL) {
+            hatched = HatchEgg(egg);
+            if (hatched && pDoc != NULL) {
                 pDoc->SendMacro(macro);
+            }
+        }
+
+        m_redrawAll = TRUE;
+        if (hatched) {
+            if (m_hoverEgg == egg) {
+                m_hoverEgg = -1;
+            }
+            DrawScene();
+            if (pDoc != NULL) {
                 pDoc->SendQuit();
             }
+        } else {
+            DrawScene();
         }
     }
 
@@ -559,9 +604,9 @@ BOOL CHatcheryView::RemoveFile(LPCSTR path)
 BOOL CHatcheryView::InitEggs()
 {
     m_ready = TRUE;
+    EnsureSeeded();
 
     if (m_privileged) {
-        srand((unsigned)time(NULL));
         for (int i = 0; i < 6; i++) {
             m_eggPresent[i] = TRUE;
             m_eggGender[i] = rand() % 2;
@@ -579,48 +624,66 @@ BOOL CHatcheryView::InitEggs()
 
 // Copies egg `egg`'s two genome files from the egg disk (a:\eggN\) into the game's Genetics Directory.
 // Only reachable through the unreachable disk path of HatchEgg.
-// REVIEW-BUG R-HAT-08: the file names m_mumFile / m_dadFile are never filled in anywhere, so this would
-// build paths from uninitialised memory (and strcat could run past the 32 / 256-byte buffers, since the
-// 9-byte name fields need not contain a terminator). CopyFile is a plain Windows call that never throws,
-// so the TRY / CATCH does nothing and the function always reports success.
+// Fixed R-HAT-08: m_mumFile / m_dadFile are zero-initialised in ctor, paths are bounded and checked,
+// and CopyFile's boolean return value is checked directly instead of a dead TRY/CATCH.
 // 0x004042d0
 BOOL CHatcheryView::CopyGenetics(int egg)
 {
-    CRegistryHandler registry;
+    if (egg < 0 || egg >= 6) {
+        return FALSE;
+    }
 
+    char mumName[sizeof(m_mumFile[0]) + 1];
+    char dadName[sizeof(m_dadFile[0]) + 1];
+    memcpy(mumName, m_mumFile[egg], sizeof(m_mumFile[0]));
+    mumName[sizeof(m_mumFile[0])] = '\0';
+    memcpy(dadName, m_dadFile[egg], sizeof(m_dadFile[0]));
+    dadName[sizeof(m_dadFile[0])] = '\0';
+    if (mumName[0] == '\0' || dadName[0] == '\0') {
+        return FALSE;
+    }
+
+    CRegistryHandler registry;
     if (!registry.Open("Gameware Development", "Creatures 1", "1.0")) {
         return FALSE;
     }
 
-    char directory[128];
-    registry.GetString(TRUE, "Genetics Directory", directory, 128, "");
-
-    char mumSource[32] = "a:\\eggx\\";
-    char dadSource[32] = "a:\\eggx\\";
-    mumSource[6] = (char)('1' + egg);
-    dadSource[6] = (char)('1' + egg);
-
-    strcat(mumSource, m_mumFile[egg]);
-    strcat(dadSource, m_dadFile[egg]);
-
-    char mumTarget[256];
-    strcpy(mumTarget, directory);
-    strcat(mumTarget, m_mumFile[egg]);
-
-    char dadTarget[256];
-    strcpy(dadTarget, directory);
-    strcat(dadTarget, m_dadFile[egg]);
-
-    TRY
-    {
-        CopyFile(mumSource, mumTarget, FALSE);
-        CopyFile(dadSource, dadTarget, FALSE);
-    }
-    CATCH(CFileException, e)
-    {
+    char directory[MAX_PATH];
+    memset(directory, 0, sizeof(directory));
+    registry.GetString(TRUE, "Genetics Directory", directory, sizeof(directory), "");
+    directory[sizeof(directory) - 1] = '\0';
+    if (directory[0] == '\0') {
         return FALSE;
     }
-    END_CATCH
+
+    char mumSource[MAX_PATH];
+    char dadSource[MAX_PATH];
+    char mumTarget[MAX_PATH];
+    char dadTarget[MAX_PATH];
+    size_t dirLen = strlen(directory);
+    const char* sep = (dirLen > 0 && directory[dirLen - 1] == '\\') ? "" : "\\";
+
+    int n1 = _snprintf(mumSource, sizeof(mumSource), "a:\\egg%d\\%s", 1 + egg, mumName);
+    int n2 = _snprintf(dadSource, sizeof(dadSource), "a:\\egg%d\\%s", 1 + egg, dadName);
+    int n3 = _snprintf(mumTarget, sizeof(mumTarget), "%s%s%s", directory, sep, mumName);
+    int n4 = _snprintf(dadTarget, sizeof(dadTarget), "%s%s%s", directory, sep, dadName);
+    if (n1 < 0 || n1 >= (int)sizeof(mumSource) ||
+        n2 < 0 || n2 >= (int)sizeof(dadSource) ||
+        n3 < 0 || n3 >= (int)sizeof(mumTarget) ||
+        n4 < 0 || n4 >= (int)sizeof(dadTarget)) {
+        return FALSE;
+    }
+    mumSource[sizeof(mumSource) - 1] = '\0';
+    dadSource[sizeof(dadSource) - 1] = '\0';
+    mumTarget[sizeof(mumTarget) - 1] = '\0';
+    dadTarget[sizeof(dadTarget) - 1] = '\0';
+
+    if (!CopyFile(mumSource, mumTarget, FALSE)) {
+        return FALSE;
+    }
+    if (!CopyFile(dadSource, dadTarget, FALSE)) {
+        return FALSE;
+    }
 
     return TRUE;
 }
@@ -639,13 +702,14 @@ BOOL CHatcheryView::LoadEggstra()
     }
 
     char eggs[256];
-    registry.GetString(FALSE, "Eggstra", eggs, 255, "empty");
+    memset(eggs, 0, sizeof(eggs));
+    registry.GetString(FALSE, "Eggstra", eggs, sizeof(eggs), "empty");
+    eggs[sizeof(eggs) - 1] = '\0';
 
-    // REVIEW-QUIRK R-HAT-09: rand() is never seeded on this path (only the cheat path calls srand), so the deal
-    // depends only on how many random numbers the light flicker used before; the "random" sets are much
-    // the same from one run to the next. Because a used-up set is refilled automatically, ordinary players
-    // never run out of eggs either: the set of six only limits how many can be hatched per batch.
-    if (_stricmp(eggs, "xxxxxx") == 0) {
+    // Fixed R-HAT-09: ensure rand() is seeded on all paths.
+    EnsureSeeded();
+
+    if (_stricmp(eggs, "xxxxxx") == 0 || _stricmp(eggs, "empty") == 0) {
         int count;
         do {
             count = 0;
@@ -655,36 +719,26 @@ BOOL CHatcheryView::LoadEggstra()
                 eggs[i] = (char)(b + '0');
             }
         } while (count != 3);
-        eggs[6] = 0;
+        eggs[6] = '\0';
         registry.SetString(FALSE, "Eggstra", eggs);
     }
 
-    if (_stricmp(eggs, "empty") == 0) {
-        int count;
-        do {
-            count = 0;
-            for (int i = 0; i < 6; i++) {
-                int b = rand() % 2;
-                count += b;
-                eggs[i] = (char)(b + '0');
-            }
-        } while (count != 3);
-        eggs[6] = 0;
-        registry.SetString(FALSE, "Eggstra", eggs);
-    }
-
-    // REVIEW-QUIRK R-HAT-10: a stored string shorter than six characters is read past its terminator: the
-    // bytes after it are left over from whatever the buffer held and may happen to be '0' / '1', creating
-    // phantom eggs.
+    // Fixed R-HAT-10: zero-initialised buffer + verify length >= 6 before reading eggs[0..5].
     BOOL any = FALSE;
-    for (int i = 0; i < 6; i++) {
-        int c = (int)eggs[i];
-        if (c < '0' || c > '1') {
+    if (strlen(eggs) >= 6) {
+        for (int i = 0; i < 6; i++) {
+            int c = (unsigned char)eggs[i];
+            if (c < '0' || c > '1') {
+                m_eggPresent[i] = FALSE;
+            } else {
+                any = TRUE;
+                m_eggGender[i] = c - '0';
+                m_eggPresent[i] = TRUE;
+            }
+        }
+    } else {
+        for (int i = 0; i < 6; i++) {
             m_eggPresent[i] = FALSE;
-        } else {
-            any = TRUE;
-            m_eggGender[i] = c - '0';
-            m_eggPresent[i] = TRUE;
         }
     }
     m_eggstra = any;
@@ -729,6 +783,10 @@ void CHatcheryView::ClearEggstra()
 // 0x004048e0
 BOOL CHatcheryView::HatchEgg(int egg)
 {
+    if (egg < 0 || egg >= 6) {
+        return FALSE;
+    }
+
     if (m_privileged) {
         m_eggPresent[egg] = FALSE;
         return TRUE;
@@ -741,7 +799,7 @@ BOOL CHatcheryView::HatchEgg(int egg)
 
     // REVIEW-QUIRK R-HAT-11: this disk path can never run. Eggs are only ever present through the cheat or
     // through the registry (which sets m_eggstra), so with m_eggstra FALSE there is no egg to double-click.
-    // It is a leftover of a planned "egg disk" feature (it would also fail, see R-HAT-08).
+    // It is a leftover of a planned "egg disk" feature.
     while (!FileExists("a:\\header.dat")) {
         CDialog dialog(0x82);
         if (dialog.DoModal() == IDCANCEL) {
@@ -750,31 +808,39 @@ BOOL CHatcheryView::HatchEgg(int egg)
     }
 
     if (CopyGenetics(egg)) {
-        char mumFile[32] = "a:\\eggx\\";
-        char dadFile[32] = "a:\\eggx\\";
-        mumFile[6] = (char)('1' + egg);
-        dadFile[6] = (char)('1' + egg);
+        char mumName[sizeof(m_mumFile[0]) + 1];
+        char dadName[sizeof(m_dadFile[0]) + 1];
+        memcpy(mumName, m_mumFile[egg], sizeof(m_mumFile[0]));
+        mumName[sizeof(m_mumFile[0])] = '\0';
+        memcpy(dadName, m_dadFile[egg], sizeof(m_dadFile[0]));
+        dadName[sizeof(m_dadFile[0])] = '\0';
 
-        strcat(mumFile, m_mumFile[egg]);
-        strcat(dadFile, m_dadFile[egg]);
+        char mumFile[MAX_PATH];
+        char dadFile[MAX_PATH];
+        int n1 = _snprintf(mumFile, sizeof(mumFile), "a:\\egg%d\\%s", 1 + egg, mumName);
+        int n2 = _snprintf(dadFile, sizeof(dadFile), "a:\\egg%d\\%s", 1 + egg, dadName);
+        if (n1 >= 0 && n1 < (int)sizeof(mumFile) && n2 >= 0 && n2 < (int)sizeof(dadFile)) {
+            mumFile[sizeof(mumFile) - 1] = '\0';
+            dadFile[sizeof(dadFile) - 1] = '\0';
 
-        if (RemoveFile(mumFile) && RemoveFile(dadFile)) {
-            char directory[8] = "a:\\eggx";
-            directory[6] = (char)('1' + egg);
-            RemoveDirectory(directory);
+            if (RemoveFile(mumFile) && RemoveFile(dadFile)) {
+                char directory[8] = "a:\\eggx";
+                directory[6] = (char)('1' + egg);
+                RemoveDirectory(directory);
 
-            m_eggPresent[egg] = FALSE;
+                m_eggPresent[egg] = FALSE;
 
-            BOOL anyPresent = FALSE;
-            for (int i = 0; i < 6; i++) {
-                if (m_eggPresent[i] != FALSE) {
-                    anyPresent = TRUE;
+                BOOL anyPresent = FALSE;
+                for (int i = 0; i < 6; i++) {
+                    if (m_eggPresent[i] != FALSE) {
+                        anyPresent = TRUE;
+                    }
                 }
+                if (!anyPresent) {
+                    ClearEggstra();
+                }
+                return TRUE;
             }
-            if (!anyPresent) {
-                ClearEggstra();
-            }
-            return TRUE;
         }
     }
 
@@ -787,7 +853,7 @@ BOOL CHatcheryView::HatchEgg(int egg)
 // 0x00404b60
 void CHatcheryView::SetWobble(int egg)
 {
-    m_wobble[egg] = (int)time(NULL) % 5 + 5;
+    m_wobble[egg] = (int)((DWORD)time(NULL) % 5) + 5;
 }
 
 // WM_MOUSEMOVE: finds the egg under the mouse (front eggs first). When the mouse reaches an egg that is not
@@ -830,14 +896,16 @@ void CHatcheryView::OnMouseMove(UINT nFlags, CPoint point)
         // its sounds again and again.
         if (m_wobble[egg] == 0) {
             SetWobble(egg);
-            g_soundManager->PlayOrQueue(0x67676568, 0, 0, m_eggPan[egg]);
-            if (m_eggSound != -1) {
-                g_soundManager->Stop(m_eggSound, TRUE);
-            }
-            if (m_eggGender[egg] == 0) {
-                g_soundManager->Play(0x656c6d68, &m_eggSound, 0, m_eggPan[egg], TRUE);
-            } else {
-                g_soundManager->Play(0x6c6d6668, &m_eggSound, 0, m_eggPan[egg], TRUE);
+            if (g_soundManager != NULL) {
+                g_soundManager->PlayOrQueue(0x67676568, 0, 0, m_eggPan[egg]);
+                if (m_eggSound != -1) {
+                    g_soundManager->Stop(m_eggSound, TRUE);
+                }
+                if (m_eggGender[egg] == 0) {
+                    g_soundManager->Play(0x656c6d68, &m_eggSound, 0, m_eggPan[egg], TRUE);
+                } else {
+                    g_soundManager->Play(0x6c6d6668, &m_eggSound, 0, m_eggPan[egg], TRUE);
+                }
             }
         }
     } else {
@@ -853,7 +921,7 @@ void CHatcheryView::OnMouseMove(UINT nFlags, CPoint point)
 // 0x00404d10
 void CHatcheryView::OnTimer(UINT nIDEvent)
 {
-    if (m_animTimer == nIDEvent) {
+    if (m_animTimer != 0 && m_animTimer == nIDEvent) {
         for (int i = 0; i < 6; i++) {
             if (m_wobble[i] != 0) {
                 m_eggDirty[i] = TRUE;
@@ -864,7 +932,7 @@ void CHatcheryView::OnTimer(UINT nIDEvent)
         m_redrawAll = TRUE;
         DrawScene();
     }
-    else if (m_connectTimer == nIDEvent) {
+    else if (m_connectTimer != 0 && m_connectTimer == nIDEvent) {
         KillTimer(nIDEvent);
         CHatcheryDoc* pDoc = (CHatcheryDoc*)m_pDocument;
         // If the connection fails (the document shows a message), the eggs are never loaded: the scanner keeps
@@ -876,7 +944,8 @@ void CHatcheryView::OnTimer(UINT nIDEvent)
         Invalidate(FALSE);
         return;
     }
-    g_soundManager->Update();
+    if (g_soundManager != NULL)
+        g_soundManager->Update();
     Default();
 }
 
@@ -899,12 +968,21 @@ int CHatcheryView::OnCreate(LPCREATESTRUCT lpCreateStruct)
 // 0x00404df0
 UINT CHatcheryView::DoRealizePalette(BOOL bForceBackground)
 {
-    CDC* pDC = CDC::FromHandle(::GetDC(m_hWnd));
+    if (m_palette == NULL || m_hWnd == NULL) {
+        return 0;
+    }
+    HDC hdc = ::GetDC(m_hWnd);
+    if (hdc == NULL) {
+        return 0;
+    }
+    CDC* pDC = CDC::FromHandle(hdc);
     CPalette* old = pDC->SelectPalette(m_palette, bForceBackground);
-    UINT changed = ::RealizePalette(pDC->m_hDC);
-    pDC->SelectPalette(old, TRUE);
-    ::RealizePalette(pDC->m_hDC);
-    ::ReleaseDC(m_hWnd, pDC->m_hDC);
+    UINT changed = ::RealizePalette(hdc);
+    if (old != NULL) {
+        pDC->SelectPalette(old, TRUE);
+    }
+    ::RealizePalette(hdc);
+    ::ReleaseDC(m_hWnd, hdc);
     if (changed != 0 || bForceBackground != 0) {
         ::InvalidateRect(m_hWnd, NULL, FALSE);
     }
@@ -923,12 +1001,9 @@ void CHatcheryView::OnPaletteChanged(CWnd* pFocusWnd)
 }
 
 // WM_QUERYNEWPALETTE: realise our palette when the window becomes active.
-// REVIEW-QUIRK R-HAT-12: it returns the default handler's result instead of whether colours changed, so
-// the frame (CMainFrame::OnQueryNewPalette) may think nothing was realised and broadcast WM_PALETTECHANGED
-// to the children as well.
+// Fixed R-HAT-12: return whether any colours were realised instead of Default()'s result.
 // 0x00404ea0
 BOOL CHatcheryView::OnQueryNewPalette()
 {
-    DoRealizePalette(FALSE);
-    return (BOOL)Default();
+    return DoRealizePalette(FALSE) != 0;
 }

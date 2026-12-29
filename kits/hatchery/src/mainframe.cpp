@@ -12,6 +12,7 @@
 // funclets 0x00401b75 (CreateObject: operator delete 0x00401810), 0x00401c44 / 0x00401c5c (constructor: ~CRegistryHandler
 // of m_registry, ~CFrameWnd), 0x00401cda / 0x00401cf2 (destructor: the same two, called directly at its end).
 #include <windows.h>
+#include <stdio.h>
 #include "mainframe.h"
 #include "hatcherydoc.h"
 
@@ -114,17 +115,27 @@ int CMainFrame::OnCreate(LPCREATESTRUCT lpCreateStruct)
     def.y = 128;
     m_registry.GetPoint(FALSE, "Location", &pos, &def);
 
-    if (pos.x >= GetSystemMetrics(SM_CXFULLSCREEN) || pos.y >= GetSystemMetrics(SM_CYFULLSCREEN))
-        pos = def;
-
-    // REVIEW-QUIRK R-HAT-14: the height adds only one dialog-frame border, while the width adds two. The
-    // client area may come out a few pixels short of 240, so the centred scene loses a row or two at the top
-    // and bottom (OnSize centres it with a negative offset).
+    int screenW = GetSystemMetrics(SM_CXSCREEN);
+    int screenH = GetSystemMetrics(SM_CYSCREEN);
+    // Fixed R-HAT-14: add both dialog-frame borders to the height so the full 240px scene fits.
     int cx = GetSystemMetrics(SM_CXDLGFRAME) * 2 + 320;
     int cy = GetSystemMetrics(SM_CYCAPTION);
     cy += GetSystemMetrics(SM_CYMENU);
     cy += 240;
-    cy += GetSystemMetrics(SM_CYDLGFRAME);
+    cy += GetSystemMetrics(SM_CYDLGFRAME) * 2;
+
+    int maxX = screenW - cx;
+    int maxY = screenH - cy;
+    if (maxX < 0)
+        maxX = 0;
+    if (maxY < 0)
+        maxY = 0;
+    if (pos.x < 0 || pos.y < 0 || pos.x >= screenW || pos.y >= screenH)
+        pos = def;
+    if (pos.x > maxX)
+        pos.x = maxX;
+    if (pos.y > maxY)
+        pos.y = maxY;
 
     if (!SetWindowPos(&wndTop, pos.x, pos.y, cx, cy, SWP_SHOWWINDOW))
         return -1;
@@ -133,21 +144,26 @@ int CMainFrame::OnCreate(LPCREATESTRUCT lpCreateStruct)
 }
 
 // WM_DESTROY: stores the window's top-left corner in the registry.
-// REVIEW-QUIRK R-HAT-15: the position is clamped to x 0..640 and y 0..330, numbers made for a 640 x 480
-// screen; on a larger screen a window placed further right or down comes back at 640 / 330 next time.
+// Fixed R-HAT-15: clamp against actual screen dimensions instead of hardcoded 640x480 bounds.
 // 0x00401e20
 void CMainFrame::OnDestroy()
 {
     CRect rect;
     GetWindowRect(&rect);
+    int maxX = GetSystemMetrics(SM_CXSCREEN) - rect.Width();
+    int maxY = GetSystemMetrics(SM_CYSCREEN) - rect.Height();
+    if (maxX < 0)
+        maxX = 0;
+    if (maxY < 0)
+        maxY = 0;
     if (rect.left < 0)
         rect.left = 0;
-    else if (rect.left > 640)
-        rect.left = 640;
+    else if (rect.left > maxX)
+        rect.left = maxX;
     if (rect.top < 0)
         rect.top = 0;
-    else if (rect.top > 330)
-        rect.top = 330;
+    else if (rect.top > maxY)
+        rect.top = maxY;
     POINT pos;
     pos.x = rect.left;
     pos.y = rect.top;
@@ -174,21 +190,31 @@ BOOL CMainFrame::OnQueryNewPalette()
 // 0x00401f00
 void CMainFrame::OnPaletteChanged(CWnd* pFocusWnd)
 {
-    SendMessageToDescendants(WM_PALETTECHANGED, (WPARAM)pFocusWnd->GetSafeHwnd(), 0, TRUE, FALSE);
+    if (pFocusWnd != NULL) {
+        SendMessageToDescendants(WM_PALETTECHANGED, (WPARAM)pFocusWnd->GetSafeHwnd(), 0, TRUE, FALSE);
+    }
 }
 
 // WM_CLOSE: while connected to the game, asks the game to unload the Hatchery and does NOT close the
 // window itself; the game's release of "Hatchery.OLE" (CToolOLE::OnFinalRelease) clears the flag and
 // posts WM_CLOSE again, which then closes normally.
-// REVIEW-BUG R-HAT-16: if the link to the game was never made (Connect failed) or is broken, SendQuit
-// does nothing and the flag is never cleared, so the close box and "Exit" do nothing: the window cannot
-// be closed. GetActiveDocument() is also used without a NULL check.
+// Fixed R-HAT-16: NULL-check GetActiveDocument(), and if the OLE link was never established or
+// sending quit fails, close directly via CFrameWnd::OnClose() so the window is never uncloseable.
 // 0x00401f30
 void CMainFrame::OnClose()
 {
     if (m_notifyGameOnClose) {
-        ((CHatcheryDoc*)GetActiveDocument())->SendQuit();
-        return;
+        CHatcheryDoc* pDoc = (CHatcheryDoc*)GetActiveDocument();
+        if (pDoc != NULL && pDoc->m_macro != 0) {
+            char macro[128];
+            int n = _snprintf(macro, sizeof(macro), "inst,app: quit %d,endm", 0);
+            if (n >= 0 && n < (int)sizeof(macro)) {
+                macro[sizeof(macro) - 1] = '\0';
+                if (pDoc->SendMacro(macro)) {
+                    return;
+                }
+            }
+        }
     }
     CFrameWnd::OnClose();
 }

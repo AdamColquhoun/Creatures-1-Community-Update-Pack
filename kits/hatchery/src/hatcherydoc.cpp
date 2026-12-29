@@ -14,6 +14,7 @@
 // (constructor), 0x004052c1 / 0x00405322 / 0x00405337 (destructor), 0x0040542f / 0x00405441 (Connect), 0x00405607 /
 // 0x0040566f / 0x004056ff / 0x00405757 (exception destructors).
 #include <windows.h>
+#include <stdio.h>
 #include "hatcherydoc.h"
 
 // RE_CLASS(CHatcheryDoc)
@@ -122,6 +123,7 @@ CHatcheryDoc::CHatcheryDoc()
     EnableAutomation();
     AfxOleLockApp();
     m_macro = 0;
+    m_unknown60 = FALSE;
 }
 
 // Destructor: allows the program to exit again.
@@ -139,7 +141,8 @@ BOOL CHatcheryDoc::OnNewDocument()
         return FALSE;
 
     POSITION pos = GetFirstViewPosition();
-    GetNextView(pos);
+    if (pos != NULL)
+        GetNextView(pos);
     return TRUE;
 }
 
@@ -177,6 +180,7 @@ BOOL CHatcheryDoc::InitMacro()
         macro.lVal = m_macro;
         if (!m_sfc.DestroyMacro(&macro, &macro))
             return FALSE;
+        m_macro = 0;
     }
     if (!m_sfc.CreateMacro(&mode, &macro))
         return FALSE;
@@ -195,7 +199,7 @@ void CHatcheryDoc::Serialize(CArchive& ar)
 // 0x004054e0
 BOOL CHatcheryDoc::SendMacro(LPCSTR script)
 {
-    if (m_macro == 0)
+    if (script == NULL || m_macro == 0)
         return FALSE;
 
     BSTR text = SysAllocStringByteLen(script, strlen(script));
@@ -227,6 +231,9 @@ BOOL CHatcheryDoc::SendMacro(LPCSTR script)
 void CHatcheryDoc::SendQuit()
 {
     char macro[128];
-    wsprintf(macro, "inst,app: quit %d,endm", 0);
-    SendMacro(macro);
+    int n = _snprintf(macro, sizeof(macro), "inst,app: quit %d,endm", 0);
+    if (n >= 0 && n < (int)sizeof(macro)) {
+        macro[sizeof(macro) - 1] = '\0';
+        SendMacro(macro);
+    }
 }

@@ -197,7 +197,9 @@ void CDIBStatic::OnDestroy()
 // 0x0040c770
 void CDIBStatic::OnPaletteChanged(CWnd* pFocusWnd)
 {
-    if (pFocusWnd->m_hWnd != AfxGetApp()->m_pMainWnd->GetSafeHwnd())
+    CWinApp* app = AfxGetApp();
+    if (pFocusWnd != NULL && app != NULL && app->m_pMainWnd != NULL &&
+        pFocusWnd->m_hWnd != app->m_pMainWnd->GetSafeHwnd())
         OnQueryNewPalette();
 }
 
@@ -298,7 +300,11 @@ BOOL CDIBStatic::CreateDIB()
 // 0x0040ca10
 BOOL CDIBStatic::MakeBitmap()
 {
-    if (m_pDIB != NULL) {
+    if (m_pDIB != NULL && m_pDIB->m_pBMI != NULL && m_pDIB->m_pBits != NULL) {
+        BITMAPINFOHEADER* bi = &m_pDIB->m_pBMI->bmiHeader;
+        if (bi->biWidth <= 0 || bi->biHeight <= 0)
+            return FALSE;
+
         if (m_pBMI != NULL) {
             ::operator delete(m_pBMI);
             m_pBMI = NULL;
@@ -316,47 +322,44 @@ BOOL CDIBStatic::MakeBitmap()
             m_pBMI->bmiHeader.biClrUsed = 0;
 
             WORD* pIndices = (WORD*)m_pBMI->bmiColors;
-            int i = 0;
-            do {
+            for (int i = 0; i < 0x100; i++)
                 *pIndices++ = (WORD)i;
-                i++;
-            } while (i < 0x100);
 
-            if (m_pPal != NULL)
+            if (m_pPal != NULL) {
                 delete m_pPal;
+                m_pPal = NULL;
+            }
 
             m_pPal = new CDIBPal;
             if (m_pPal != NULL) {
                 CClientDC dc(this);
 
                 if (m_pPal->Create(m_pDIB)) {
-                    if (m_hBitmap != NULL)
+                    if (m_hBitmap != NULL) {
                         ::DeleteObject(m_hBitmap);
+                        m_hBitmap = NULL;
+                    }
 
                     CPalette* pOldPal = dc.SelectPalette(m_pPal, FALSE);
                     dc.RealizePalette();
 
                     void* pBits = NULL;
-                    // REVIEW-BUG R-SCI-07: the result is not checked. If Windows cannot create the
-                    // DIB section (for example out of memory), pBits stays NULL and the copy below
-                    // writes through a NULL pointer and crashes.
                     m_hBitmap = ::CreateDIBSection(dc.m_hDC, m_pBMI, DIB_PAL_COLORS, &pBits, NULL, 0);
 
                     dc.SelectPalette(pOldPal, FALSE);
 
-                    BITMAPINFOHEADER* bi = &m_pDIB->m_pBMI->bmiHeader;
-                    const DWORD* src = (const DWORD*)m_pDIB->m_pBits;
-                    DWORD* dst = (DWORD*)pBits;
-                    // Copy the pixels 4 bytes at a time: (padded row width * height) / 4 DWORDs.
-                    for (UINT count = (((bi->biWidth + 3) & ~3) * bi->biHeight) >> 2; count != 0; count--)
-                        *dst++ = *src++;
+                    if (m_hBitmap == NULL || pBits == NULL) {
+                        if (m_hBitmap != NULL) {
+                            ::DeleteObject(m_hBitmap);
+                            m_hBitmap = NULL;
+                        }
+                        delete m_pPal;
+                        m_pPal = NULL;
+                        return FALSE;
+                    }
 
-                    const BYTE* bsrc = (const BYTE*)src;
-                    BYTE* bdst = (BYTE*)dst;
-                    // Dead loop (count 0): leftover of the compiler's inline copy for the 1-3 byte
-                    // remainder, which is always 0 here because rows are padded to 4 bytes.
-                    for (int rem = 0; rem != 0; rem--)
-                        *bdst++ = *bsrc++;
+                    DWORD copyBytes = (((DWORD)bi->biWidth + 3U) & ~3U) * (DWORD)bi->biHeight;
+                    memcpy(pBits, m_pDIB->m_pBits, copyBytes);
 
                     // From now on the CDIB's pixels ARE the DIB section's pixels: drawing into the
                     // CDIB changes what Draw blits. m_bMyBits FALSE stops the CDIB freeing them.
@@ -380,7 +383,7 @@ BOOL CDIBStatic::MakeBitmap()
 // 0x0040cc00
 void CDIBStatic::Draw(RECT* pRect, int x, int y)
 {
-    if (m_pDIB == NULL)
+    if (m_pDIB == NULL || m_hBitmap == NULL)
         return;
     CClientDC dc(this);
     RECT rcDraw, rcDIB, rc;
@@ -392,6 +395,8 @@ void CDIBStatic::Draw(RECT* pRect, int x, int y)
     ::IntersectRect(&rc, &rcDraw, &rcDIB);
     int width = rc.right - rc.left;
     int height = rc.bottom - rc.top;
+    if (width <= 0 || height <= 0)
+        return;
     int srcX = x + rc.left;
     int dstX = m_x;
     int srcY = y + rc.top;
@@ -400,12 +405,12 @@ void CDIBStatic::Draw(RECT* pRect, int x, int y)
     if (m_pPal != NULL)
         pOldPal = dc.SelectPalette(m_pPal, FALSE);
     HDC hMemDC = ::CreateCompatibleDC(dc.m_hDC);
-    HGDIOBJ hOld = ::SelectObject(hMemDC, m_hBitmap);
-    // Note the asymmetry: dstY already includes rc.top but dstX gets rc.left only
-    // here; the result is the same position.
-    ::BitBlt(dc.m_hDC, dstX + rc.left, dstY, width, height, hMemDC, srcX, srcY, SRCCOPY);
-    ::SelectObject(hMemDC, hOld);
-    ::DeleteDC(hMemDC);
+    if (hMemDC != NULL) {
+        HGDIOBJ hOld = ::SelectObject(hMemDC, m_hBitmap);
+        ::BitBlt(dc.m_hDC, dstX + rc.left, dstY, width, height, hMemDC, srcX, srcY, SRCCOPY);
+        ::SelectObject(hMemDC, hOld);
+        ::DeleteDC(hMemDC);
+    }
     if (pOldPal != NULL)
         dc.SelectPalette(pOldPal, FALSE);
 }

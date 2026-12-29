@@ -119,6 +119,8 @@ public:
     virtual void HandleActivate1(Message* message);    // +0x14 0x0040e950 calls the lift unless it is already there
     virtual void HandleActivate2(Message* message);    // +0x18 0x0040e9a0 the same as activate 1
     virtual void Initialise();                         // +0x34 0x0040e920 finds its floor, then Object::Initialise
+    virtual BOOL References(Object* object);           // +0x48 reports m_lift (R-GC-51)
+    virtual void ForgetReferences(Object* object);     // +0x4c clears m_lift (R-GC-51)
     void Init();     // 0x0040e790
     void Release();  // 0x0040e9b0 the lift has come (or cannot take the call): back to state 0
 };

@@ -59,22 +59,30 @@ SoundManager::SoundManager()
     static_assert(sizeof(WAVEFORMATEX) == 0x12);
 #endif
 
+    m_directSound = NULL;
+    m_primary = NULL;
+    m_playing = 0;
+    m_nextId = 1;
     m_cacheSize = 0;
     m_cacheUsed = 0;
     m_clock = 0;
     m_initialised = FALSE;
+    m_muted = FALSE;
 
-    if (DirectSoundCreate(NULL, &m_directSound, NULL) != DS_OK)
-        goto done;
+    if (DirectSoundCreate(NULL, &m_directSound, NULL) != DS_OK || m_directSound == NULL) {
+        m_directSound = NULL;
+        goto fail;
+    }
 
     {
-        CWnd* mainWindow = AfxGetApp()->m_pMainWnd;
+        CWinApp* app = AfxGetApp();
+        CWnd* mainWindow = (app != NULL) ? app->m_pMainWnd : NULL;
         HWND hwnd = NULL;
         if (mainWindow != NULL)
             hwnd = mainWindow->m_hWnd;
 
         if (m_directSound->SetCooperativeLevel(hwnd, DSSCL_PRIORITY) != DS_OK)
-            goto done;
+            goto fail;
 
         DSBUFFERDESC desc;
         memset(&desc, 0, sizeof desc);
@@ -82,10 +90,13 @@ SoundManager::SoundManager()
         desc.lpwfxFormat = NULL;
         desc.dwSize = sizeof desc;
         desc.dwFlags = DSBCAPS_PRIMARYBUFFER;
-        if (m_directSound->CreateSoundBuffer(&desc, &m_primary, NULL) != DS_OK)
-            goto done;
+        if (m_directSound->CreateSoundBuffer(&desc, &m_primary, NULL) != DS_OK || m_primary == NULL) {
+            m_primary = NULL;
+            goto fail;
+        }
 
         WAVEFORMATEX format;
+        memset(&format, 0, sizeof format);
         m_primary->GetFormat(&format, sizeof format, NULL);
         format.nChannels = 2;
         format.nSamplesPerSec = 22050;
@@ -106,27 +117,36 @@ SoundManager::SoundManager()
             } while (remaining != 0);
             m_initialised = TRUE;
             m_muted = FALSE;
-        } else {
-            // (Re-reads the format and ignores it: leftover of debugging.)
-            m_primary->GetFormat(&format, sizeof format, NULL);
+            return;
         }
     }
 
-done:
-    return;
+fail:
+    if (m_primary != NULL) {
+        m_primary->Release();
+        m_primary = NULL;
+    }
+    if (m_directSound != NULL) {
+        m_directSound->Release();
+        m_directSound = NULL;
+    }
 }
 
-// Destructor: stop everything, free all cached sounds, release DirectSound.
+// Destructor: stop everything, free all cached sounds, release primary buffer and DirectSound.
 // 0x00401310
 SoundManager::~SoundManager()
 {
     if (m_initialised) {
         StopAll();
         FlushCache();
-        // REVIEW-QUIRK R-BRK-26: the primary buffer (m_primary) is never released; DirectSound frees it when
-        // the device itself is released here, so nothing leaks in practice. When initialisation fails half
-        // way, the device is not released at all (m_initialised stays FALSE).
+    }
+    if (m_primary != NULL) {
+        m_primary->Release();
+        m_primary = NULL;
+    }
+    if (m_directSound != NULL) {
         m_directSound->Release();
+        m_directSound = NULL;
     }
 }
 
@@ -378,19 +398,21 @@ Sample* SoundManager::LoadSample(DWORD id)
             buffer->Restore();
             result = buffer->Lock(0, dataSize, &part1, &size1, &part2, &size2, 0);
         }
-        // REVIEW-BUG R-BRK-27: when Lock fails the new DirectSound buffer is returned to nobody and never
-        // released (a leak of sound memory for every failed load).
-        if (result != DS_OK)
+        if (result != DS_OK) {
+            buffer->Release();
             return nullptr;
+        }
 
         file.CFile::Read(part1, size1);
         if (part2 != nullptr)
             file.CFile::Read(part2, size2);
         buffer->Unlock(part1, size1, part2, size2);
 
-        // The Win32 build binds scalar new and delete to MFC40 ordinals 729 and 731.
-        // The null allocation path joins the same field stores.
         Sample* sample = new Sample;
+        if (sample == nullptr) {
+            buffer->Release();
+            return nullptr;
+        }
         volatile Sample* fields = sample;
         volatile int& clock = m_clock;
         fields->m_id = id;
@@ -487,189 +509,66 @@ static_assert(offsetof(Sample, m_buffer) == 0x14 &&
 // If the sample's own buffer is already playing, a duplicate buffer is made so both copies can sound
 // together. Returns the slot number, or -1 if sound is off or all slots are busy.
 // 0x00401890
-// KQUIRK-1 (ORIGINAL BUG, kept; xpvalidate/NOTES-kits-step2.md): with all 32 slots busy the search ends at slot 32,
-// one past the array, and its fields are written over the members that follow it (m_nextId, m_initialised, m_queue)
-#if defined(_WIN32) && defined(__i386__)
-// xpvalidate KF09: the Win32 body is the whole function in assembly (its own prologue, `ret $0x10`): it must be naked.
-// Without the attribute the compiler adds its own frame around it (and clang -O1 inlines it into its callers, defining
-// the .Lstartslot_* labels twice: "symbol '.Lstartslot_play' is already defined")
-__attribute__((naked, noinline))
-#endif
+// Fixed KQUIRK-1: check slot >= 32 before indexing m_slots, and properly handle DuplicateSoundBuffer/Play failures.
 int SoundManager::StartSlot(Sample* sample, int volume, int pan, BOOL loop)
 {
-#if defined(_WIN32) && defined(__i386__)
-    // Install the full definition, including the naked attribute. This Win32
-    // entry matches all 267 bytes of BreedersKit.exe at 0x00401890, including
-    // its five COM call sites. The 17 existing scenarios and eight additional
-    // slot and untouched-status cases matched in x86 emulation.
-    //
-    // GetStatus receives incoming ESP-4. The binary leaves that word untouched
-    // before the call, ignores the HRESULT, and tests bit 0 in place. This
-    // handles an untouched byte without assuming what DSOUND.DLL writes on
-    // failure. The .byte directives retain the original instruction encodings.
-    __asm__(R"(
-        movl 4(%esp), %eax
-        subl $0x10, %esp
-        pushl %ebx
-        pushl %esi
-        pushl %edi
-        .byte 0x8b, 0xf1              # movl %ecx, %esi
-        pushl %ebp
-        movl 0x14(%eax), %ebx         # sample->m_buffer
-        .byte 0x33, 0xff              # xorl %edi, %edi (slot index)
-        movl %edi, 0x18(%esp)         # flags = 0
-        movl %edi, 0x14(%esp)         # duplication HRESULT = DS_OK
-        cmpl %edi, 0x294(%esi)        # m_initialised
-        je .Lstartslot_unavailable
-        cmpl $32, 0x0c(%esi)          # m_playing
-        je .Lstartslot_unavailable
-
-        leal 0x14(%esi), %eax         # &m_slots[0].id
-        cmpl %edi, (%eax)
-        je .Lstartslot_found
-
-    .Lstartslot_scan:
-        cmpl $32, %edi
-        jge .Lstartslot_found
-        addl $0x14, %eax
-        incl %edi
-        cmpl $0, (%eax)               # At index 32 reads m_initialised
-        jne .Lstartslot_scan
-
-    .Lstartslot_found:
-        leal (,%edi,4), %eax
-        leal (%eax,%eax,4), %edx
-        leal 0x1c(%esp), %eax         # &status
-        .byte 0x03, 0xd6              # addl %esi, %edx
-        pushl %eax
-        pushl %ebx
-        movl (%ebx), %eax
-        leal 0x10(%edx), %ebp         # Slot base, or &m_nextId at 32
-        movl %edx, 0x18(%esp)         # Save this + index * 0x14
-        call *0x24(%eax)              # buffer->GetStatus(&status)
-        testb $1, 0x1c(%esp)          # DSBSTATUS_PLAYING
-        jz .Lstartslot_use_original
-
-        movl 4(%esi), %eax            # m_directSound
-        pushl %ebp                   # COM out address is &m_nextId at 32
-        pushl %ebx
-        pushl %eax
-        movl (%eax), %ebx
-        call *0x14(%ebx)              # DuplicateSoundBuffer
-        movl 0x24(%esp), %ecx         # sample
-        movl %eax, 0x14(%esp)         # duplication HRESULT
-        movl %ecx, 0x10(%ebp)         # slot->sample, or m_queue.m_nSize at 32
-        incl 0x10(%ecx)               # ++sample->m_useCount
-        jmp .Lstartslot_check_result
-
-    .Lstartslot_use_original:
-        movl %ebx, (%ebp)             # slot->buffer, or m_nextId at 32
-        movl $0, 0x10(%ebp)           # slot->sample, or m_queue.m_nSize at 32
-
-    .Lstartslot_check_result:
-        cmpl $0, 0x14(%esp)
-        jne .Lstartslot_finish
-        cmpl $0, 0x30(%esp)           # loop
-        je .Lstartslot_play
-        movl $1, 0x18(%esp)           # DSBPLAY_LOOPING
-
-    .Lstartslot_play:
-        movl (%ebp), %ebx             # Reload the selected buffer once
-        movl 0x28(%esp), %eax         # volume
-        pushl %eax
-        pushl %ebx
-        movl (%ebx), %eax
-        call *0x3c(%eax)              # SetVolume
-        movl 0x2c(%esp), %ecx         # pan
-        movl (%ebx), %eax
-        pushl %ecx
-        pushl %ebx
-        call *0x40(%eax)              # SetPan
-        movl 0x18(%esp), %ecx         # flags
-        pushl %ecx
-        pushl $0
-        pushl $0
-        pushl %ebx
-        movl (%ebx), %ebx
-        call *0x30(%ebx)              # Play(0, 0, flags)
-        testl %eax, %eax
-        jne .Lstartslot_finish
-
-        movl 0x290(%esi), %eax        # m_nextId
-        incl %eax
-        movl %eax, 0x290(%esi)
-        movl %eax, 4(%ebp)            # slot->id, or m_initialised at 32
-        incl 0x0c(%esi)               # ++m_playing
-
-    .Lstartslot_finish:
-        .byte 0x33, 0xc0              # xorl %eax, %eax
-        movl 0x10(%esp), %ecx         # Saved this + index * 0x14
-        popl %ebp
-        movl %eax, 0x18(%ecx)         # controlled, or m_queue's vptr at 32
-        movl %eax, 0x1c(%ecx)         # fadeStep, or m_queue.m_pData at 32
-        .byte 0x8b, 0xc7              # movl %edi, %eax
-        popl %edi
-        popl %esi
-        popl %ebx
-        addl $0x10, %esp
-        ret $0x10
-
-    .Lstartslot_unavailable:
-        movl $-1, %eax
-        popl %ebp
-        popl %edi
-        popl %esi
-        popl %ebx
-        addl $0x10, %esp
-        ret $0x10
-    )");
-#else
-    // Native behavior-test path. Its GetStatus fake always writes the output.
-    IDirectSoundBuffer* buffer =
-        static_cast<IDirectSoundBuffer* const volatile&>(sample->m_buffer);
-    if (!m_initialised || m_playing == 32) {
+    if (!m_initialised || m_directSound == nullptr || sample == nullptr || sample->m_buffer == nullptr || m_playing >= 32) {
         return -1;
     }
 
-    // (Test-harness copy of the logic; the real Win32 body is the assembly above.)
     int index = 0;
     while (index < 32 && m_slots[index].id != 0) {
         ++index;
     }
-    if (index == 32) {
-        return index;  // The Win32 entry above implements the slot-32 writes.
+    if (index >= 32) {
+        return -1;
     }
 
+    IDirectSoundBuffer* buffer = sample->m_buffer;
     SoundSlot& slot = m_slots[index];
-    HRESULT result = DS_OK;
     DWORD status = 0;
     buffer->GetStatus(&status);
     if (status & DSBSTATUS_PLAYING) {
-        result = m_directSound->DuplicateSoundBuffer(buffer, &slot.buffer);
+        IDirectSoundBuffer* dup = nullptr;
+        HRESULT result = m_directSound->DuplicateSoundBuffer(buffer, &dup);
+        if (result != DS_OK || dup == nullptr) {
+            slot.buffer = nullptr;
+            slot.sample = nullptr;
+            return -1;
+        }
+        slot.buffer = dup;
         slot.sample = sample;
-        sample->m_useCount =
-            static_cast<int>(static_cast<unsigned int>(sample->m_useCount) + 1u);
+        sample->m_useCount++;
     } else {
         slot.buffer = buffer;
         slot.sample = nullptr;
     }
 
-    if (result == DS_OK) {
-        const DWORD flags = loop ? DSBPLAY_LOOPING : 0;
-        buffer = slot.buffer;
-        buffer->SetVolume(volume);
-        buffer->SetPan(pan);
-        if (buffer->Play(0, 0, flags) == DS_OK) {
-            m_nextId = static_cast<int>(static_cast<unsigned int>(m_nextId) + 1u);
-            slot.id = m_nextId;
-            m_playing = static_cast<int>(static_cast<unsigned int>(m_playing) + 1u);
+    const DWORD flags = loop ? DSBPLAY_LOOPING : 0;
+    slot.buffer->SetVolume(volume);
+    slot.buffer->SetPan(pan);
+    if (slot.buffer->Play(0, 0, flags) != DS_OK) {
+        if (slot.sample != nullptr) {
+            slot.buffer->Release();
+            slot.sample->m_useCount--;
         }
+        slot.buffer = nullptr;
+        slot.sample = nullptr;
+        slot.id = 0;
+        slot.controlled = FALSE;
+        slot.fadeStep = 0;
+        return -1;
     }
 
+    m_nextId++;
+    if (m_nextId == 0) {
+        m_nextId = 1;
+    }
+    slot.id = m_nextId;
     slot.controlled = FALSE;
     slot.fadeStep = 0;
+    m_playing++;
     return index;
-#endif
 }
 
 // Clears the delay queue and stops every slot.
@@ -819,14 +718,14 @@ void SoundManager::Update()
         if (m_playing != 0) {
             for (int i = 0; i < 32; i++) {
                 SoundSlot* slot = &m_slots[i];
-                if (slot->id != 0) {
-                    DWORD status;
+                if (slot->id != 0 && slot->buffer != NULL) {
+                    DWORD status = 0;
                     slot->buffer->GetStatus(&status);
                     if (!(status & DSBSTATUS_PLAYING)) {
                         if (!slot->controlled)
                             StopSlot(i);  // finished: free the slot (Play's caller frees its own with Stop)
                     } else if (slot->fadeStep != 0) {
-                        long volume;
+                        long volume = 0;
                         slot->buffer->GetVolume(&volume);
                         volume += slot->fadeStep;
                         if (volume < -9999)
@@ -845,39 +744,40 @@ void SoundManager::Update()
 // 0x00401b20
 void SoundManager::StopSlot(int slot)
 {
+    if (slot < 0 || slot >= 32)
+        return;
     if (m_playing != 0 && m_initialised) {
         SoundSlot* s = &m_slots[slot];
         if (s->id != 0) {
             s->id = 0;
-            s->buffer->Stop();
-            if (s->sample != NULL) {  // a duplicate of the sample's buffer
-                s->buffer->Release();
-                s->sample->m_useCount--;
+            if (s->buffer != NULL) {
+                s->buffer->Stop();
+                if (s->sample != NULL) {  // a duplicate of the sample's buffer
+                    s->buffer->Release();
+                    s->sample->m_useCount--;
+                }
             }
+            s->buffer = NULL;
+            s->sample = NULL;
+            s->controlled = FALSE;
+            s->fadeStep = 0;
             m_playing--;
         }
     }
 }
 
-// Frees a cached sample: first stops any finished duplicate copies, then releases its buffer.
+// Frees a cached sample: first stops any slots playing it or a duplicate, then releases its buffer.
 // 0x00401b80
 void SoundManager::DeleteSample(Sample* sample)
 {
     if (sample != NULL) {
-        if (sample->m_useCount > 0) {
-            // the slots playing a duplicate of it, once they have finished
-            for (int i = 0; i < 32; i++) {
-                if (m_slots[i].id != 0 && m_slots[i].sample == sample) {
-                    DWORD status;
-                    m_slots[i].buffer->GetStatus(&status);
-                    if (!(status & DSBSTATUS_PLAYING))
-                        StopSlot(i);
-                }
+        for (int i = 0; i < 32; i++) {
+            if (m_slots[i].id != 0 &&
+                (m_slots[i].sample == sample ||
+                 (sample->m_buffer != NULL && m_slots[i].buffer == sample->m_buffer))) {
+                StopSlot(i);
             }
         }
-        // REVIEW-QUIRK R-BRK-28: duplicates that are still PLAYING are left in their slots with a pointer to
-        // the sample that is about to be deleted; when they are stopped later, StopSlot decrements m_useCount
-        // in freed memory. In practice FlushCache calls StopAll first and MakeRoom skips samples in use.
         if (sample->m_buffer != NULL) {
             sample->m_buffer->Release();
             sample->m_buffer = NULL;
@@ -916,13 +816,13 @@ int SoundManager::FlushCache()
 // 0x00401ca0
 int SoundManager::RemoveSample(int index)
 {
-    // REVIEW-QUIRK R-BRK-29: off-by-one: index == size passes this test and reads one past the end
-    // of the list. Only MakeRoom calls it, always with a valid index, so it does not happen.
-    if (index > m_samples.GetSize())
+    if (index < 0 || index >= m_samples.GetSize())
         return 3;
     Sample* sample = (Sample*)m_samples.GetAt(index);
-    m_cacheUsed -= sample->m_size;
-    DeleteSample(sample);
+    if (sample != NULL) {
+        m_cacheUsed -= sample->m_size;
+        DeleteSample(sample);
+    }
     m_samples.RemoveAt(index);
     return 0;
 }
@@ -1045,6 +945,8 @@ int SoundManager::Play(DWORD id, int* handle, int volume, int pan, BOOL looping)
 {
     if (m_muted || !m_initialised)
         return 6;
+    if (handle == NULL)
+        return 3;
     Sample* sample = GetSample(id);
     if (sample == NULL)
         return 3;
@@ -1062,16 +964,18 @@ int SoundManager::Stop(int handle, BOOL fade)
 {
     if (m_muted)
         return 6;
-    if (handle < 0 || handle >= 32)
+    if (handle < 0 || handle >= 32 || m_slots[handle].id == 0 || m_slots[handle].buffer == NULL)
         return 4;
     m_slots[handle].controlled = FALSE;
     if (!fade) {
         StopSlot(handle);
         return 0;
     }
-    long volume;
+    long volume = 0;
     m_slots[handle].buffer->GetVolume(&volume);
-    // Note: the fade only progresses when Update runs (see R-BRK-03 in propsheet.cpp).
-    m_slots[handle].fadeStep = (-10000 - volume) / 15;  // silent in 15 Update calls
+    int step = (-10000 - volume) / 15;  // silent in 15 Update calls
+    if (step >= 0)
+        step = -1;  // avoid rounding to 0 near silence
+    m_slots[handle].fadeStep = step;
     return 0;
 }

@@ -53,6 +53,9 @@ CRuntimeClass* CSprite::GetRuntimeClass() const
 // 0x00404600
 CSprite::CSprite()
 {
+    m_width = 0;
+    m_height = 0;
+    m_stride = 0;
     m_pBits = NULL;
     m_bMyBits = TRUE;
 }
@@ -62,7 +65,7 @@ CSprite::CSprite()
 CSprite::~CSprite()
 {
     if (m_bMyBits && m_pBits != NULL) {
-        delete m_pBits;
+        delete[] m_pBits;
         m_pBits = NULL;
     }
 }
@@ -75,6 +78,17 @@ void CSprite::SerializeBits(CArchive& ar, BYTE* pBits)
 {
     if (ar.IsStoring())
     {
+        if (m_pBits == NULL || m_stride < 0 || m_height < 0)
+        {
+            int zero[2] = {0, 0};
+            WORD zeroW = 0;
+            ar.Write(zero, sizeof(zero));
+            if (ar.m_lpBufMax < ar.m_lpBufCur + 2)
+                ar.Flush();
+            *(WORD*)ar.m_lpBufCur = zeroW;
+            ar.m_lpBufCur += 2;
+            return;
+        }
         ar.Write(&m_stride, 2 * sizeof(int));
 
         WORD width = (WORD)m_width;
@@ -83,12 +97,18 @@ void CSprite::SerializeBits(CArchive& ar, BYTE* pBits)
         *(WORD*)ar.m_lpBufCur = width;
         ar.m_lpBufCur += 2;
 
-        ar.Write(m_pBits, m_height * m_stride);
+        ar.Write(m_pBits, (UINT)(m_height * m_stride));
         return;
     }
 
     // reads m_stride and m_height in one go (they are adjacent members)
-    ar.Read(&m_stride, 2 * sizeof(int));
+    if (ar.Read(&m_stride, 2 * sizeof(int)) != 2 * sizeof(int))
+    {
+        m_stride = 0;
+        m_height = 0;
+        m_width = 0;
+        return;
+    }
 
     if (ar.m_lpBufMax < ar.m_lpBufCur + 2)
         ar.FillBuffer((UINT)(ar.m_lpBufCur - ar.m_lpBufMax) + 2);
@@ -97,17 +117,38 @@ void CSprite::SerializeBits(CArchive& ar, BYTE* pBits)
     m_width = width;
 
     if (m_pBits != NULL && m_bMyBits)
-        delete m_pBits;
+    {
+        delete[] m_pBits;
+        m_pBits = NULL;
+    }
+
+    // R-INJ-35: validate stride, height, and width before allocating/reading pixel data.
+    if (m_stride < 0 || m_height < 0 || m_width < 0 || m_width > m_stride ||
+        m_stride > 16384 || m_height > 16384 ||
+        (m_stride > 0 && (UINT)m_height > 0x04000000U / (UINT)m_stride))
+    {
+        m_stride = 0;
+        m_height = 0;
+        m_width = 0;
+        return;
+    }
+
+    UINT totalBytes = (UINT)(m_height * m_stride);
+    if (totalBytes == 0)
+    {
+        return;
+    }
 
     if (pBits == NULL)
     {
-        // REVIEW-QUIRK R-INJ-35: the size comes straight from the file and is not checked against anything
-        // (nor the width against the stride). A damaged file gives a huge allocation or a picture that Draw
-        // reads past. If the allocation fails the pixel bytes are not read, so the rest of the file is
-        // misread (MFC's new normally throws instead).
-        m_pBits = new BYTE[m_height * m_stride];
+        m_pBits = new BYTE[totalBytes];
         if (m_pBits == NULL)
+        {
+            m_stride = 0;
+            m_height = 0;
+            m_width = 0;
             return;
+        }
         m_bMyBits = TRUE;
     }
     else
@@ -116,13 +157,26 @@ void CSprite::SerializeBits(CArchive& ar, BYTE* pBits)
         m_pBits = pBits;
     }
 
-    ar.Read(m_pBits, m_height * m_stride);
+    if (ar.Read(m_pBits, totalBytes) != totalBytes)
+    {
+        if (m_bMyBits)
+        {
+            delete[] m_pBits;
+            m_pBits = NULL;
+        }
+        m_stride = 0;
+        m_height = 0;
+        m_width = 0;
+    }
 }
 
 // Loads an uncompressed 256-colour .bmp file as the sprite (the Injector's canvas background).
 // 0x00404810
 BOOL CSprite::Load(LPCSTR pszFileName)
 {
+    if (pszFileName == NULL)
+        return FALSE;
+
     CFile file;
     CFileException e;
 
@@ -133,66 +187,95 @@ BOOL CSprite::Load(LPCSTR pszFileName)
     }
 
     BITMAPFILEHEADER bfh;
-    if (file.Read(&bfh, sizeof(bfh)) != sizeof(bfh)) {
+    if (file.Read(&bfh, sizeof(bfh)) != sizeof(bfh) || bfh.bfType != 0x4D42) {
         AfxMessageBox("Failed to read file.", MB_OK, 0);
+        file.Close();
         return FALSE;
     }
 
     BITMAPINFOHEADER bih;
-    if (file.Read(&bih, sizeof(bih)) != sizeof(bih)) {
+    if (file.Read(&bih, sizeof(bih)) != sizeof(bih) || bih.biSize < sizeof(BITMAPINFOHEADER)) {
         AfxMessageBox("Failed to read file.", MB_OK, 0);
+        file.Close();
         return FALSE;
     }
 
-    if (bih.biBitCount != 8) {
+    if (bih.biBitCount != 8 || bih.biCompression != BI_RGB) {
         AfxMessageBox("256 colour bit map required.", MB_OK, 0);
+        file.Close();
         return FALSE;
     }
 
-    m_width = bih.biWidth;
-    m_height = bih.biHeight;
-    // round the width up to a multiple of 4: the DWORD-aligned row length of a DIB
-    m_stride = (bih.biWidth + 3) & ~3;
-
-    // REVIEW-QUIRK R-INJ-27: like CDIB::Load, this assumes the file has exactly 256 palette entries right
-    // after the header and the pixels right after those (bfOffBits is never used), sizes the pixel block
-    // from bfSize - bfOffBits rather than from width x height, and ignores top-down (negative height)
-    // bitmaps. Fine for the game's own files; another .bmp may come out garbled or be read past its end.
-    RGBQUAD colors[256];
-    if (file.Read(colors, sizeof(colors)) != sizeof(colors)) {
+    BOOL topDown = (bih.biHeight < 0);
+    int width = bih.biWidth;
+    int height = topDown ? -bih.biHeight : bih.biHeight;
+    if (width <= 0 || height <= 0 || width > 16384 || height > 16384) {
         AfxMessageBox("Failed to read file.", MB_OK, 0);
+        file.Close();
         return FALSE;
     }
+    int stride = (width + 3) & ~3;
+    if ((UINT)height > 0x04000000U / (UINT)stride) {
+        AfxMessageBox("Failed to read file.", MB_OK, 0);
+        file.Close();
+        return FALSE;
+    }
+    UINT size = (UINT)(height * stride);
 
-    UINT size = bfh.bfSize - bfh.bfOffBits;
+    // R-INJ-27: respect bfOffBits (also supports <256 palette entries and top-down BMPs).
+    DWORD fileLen = file.GetLength();
+    if (bfh.bfOffBits < sizeof(BITMAPFILEHEADER) + bih.biSize || bfh.bfOffBits >= fileLen) {
+        AfxMessageBox("Failed to read file.", MB_OK, 0);
+        file.Close();
+        return FALSE;
+    }
+    file.Seek((LONG)bfh.bfOffBits, CFile::begin);
 
     if (m_pBits != NULL && m_bMyBits) {
-        delete m_pBits;
+        delete[] m_pBits;
         m_pBits = NULL;
     }
     m_bMyBits = TRUE;
     m_pBits = new BYTE[size];
-    if (m_pBits == NULL)
-        return FALSE;
-
-    if (file.Read(m_pBits, size) != size) {
-        AfxMessageBox("Failed to read file", MB_OK, 0);
+    if (m_pBits == NULL) {
+        file.Close();
         return FALSE;
     }
 
+    if (!topDown) {
+        if (file.Read(m_pBits, size) != size) {
+            delete[] m_pBits;
+            m_pBits = NULL;
+            AfxMessageBox("Failed to read file", MB_OK, 0);
+            file.Close();
+            return FALSE;
+        }
+    } else {
+        for (int y = height - 1; y >= 0; y--) {
+            BYTE* row = m_pBits + y * stride;
+            if (file.Read(row, (UINT)stride) != (UINT)stride) {
+                delete[] m_pBits;
+                m_pBits = NULL;
+                AfxMessageBox("Failed to read file", MB_OK, 0);
+                file.Close();
+                return FALSE;
+            }
+        }
+    }
+
+    m_width = width;
+    m_height = height;
+    m_stride = stride;
     file.Close();
     return TRUE;
 }
 
-// Address of pixel (x, y) with y counted from the TOP (rows are stored bottom-up). NULL when x or y is
-// too large; negative values are not checked.
+// Address of pixel (x, y) with y counted from the TOP (rows are stored bottom-up).
 // 0x00404a10
 BYTE* CSprite::GetPixelAddress(int x, int y)
 {
-    if (x < m_width) {
-        if (y < m_height) {
-            return m_pBits + (m_height - y - 1) * m_stride + x;
-        }
+    if (m_pBits != NULL && x >= 0 && y >= 0 && x < m_width && y < m_height) {
+        return m_pBits + (m_height - y - 1) * m_stride + x;
     }
     return NULL;
 }
@@ -202,70 +285,78 @@ BYTE* CSprite::GetPixelAddress(int x, int y)
 // 0x00404a40
 void CSprite::Draw(CDIB* pDst, BOOL transparent, POINT* pPos, RECT* pClip)
 {
-    if (pDst == NULL) {
+    // R-INJ-23: clip cleanly against both source sprite and destination canvas dimensions.
+    if (pDst == NULL || pPos == NULL || m_pBits == NULL || pDst->m_pBits == NULL || pDst->m_pBMI == NULL) {
+        return;
+    }
+    if (m_width <= 0 || m_height <= 0 || m_stride <= 0) {
         return;
     }
 
-    int srcX = 0;
-    int srcY = 0;
-    UINT width = m_width;
-    int dstX = pPos->x;
-    int dstY = pPos->y;
-    int height = m_height;
-
-    if (pClip != NULL) {
-        dstX = pClip->left;
-        dstY = pClip->top;
-        srcY = pClip->top - pPos->y;
-        width = pClip->right - dstX;
-        srcX = dstX - pPos->x;
-        height = pClip->bottom - pClip->top;
+    int dstCanvasWidth = pDst->m_pBMI->bmiHeader.biWidth;
+    int dstCanvasHeight = pDst->m_pBMI->bmiHeader.biHeight;
+    if (dstCanvasWidth <= 0 || dstCanvasHeight <= 0) {
+        return;
     }
 
-    // Start at the BOTTOM row of the area (the lowest address, rows are stored bottom-up) and walk up
-    // through memory, row by row.
-    BYTE* src = GetPixelAddress(srcX, height + srcY - 1);
-    // (R-INJ-23: no clipping against pDst. If the sprite reaches below the destination's last row this is
-    // NULL and the loops write through it; if it is too wide, each row spills into the next.)
-    BYTE* dst = pDst->GetPixelAddress(dstX, dstY + height - 1);
-    int srcStride = m_stride;
-    UINT dstStride = (pDst->m_pBMI->bmiHeader.biWidth + 3) & ~3;
+    int left = pPos->x;
+    int top = pPos->y;
+    int right = pPos->x + m_width;
+    int bottom = pPos->y + m_height;
 
-    if (transparent == 0) {
-        while (height != 0) {
-            height--;
-            BYTE* s = src;
-            BYTE* d = dst;
-            // opaque copy: 4 bytes at a time, then the 0..3 left over
-            for (UINT n = width >> 2; n != 0; n--) {
-                *(DWORD*)d = *(DWORD*)s;
-                s += 4;
-                d += 4;
-            }
-            for (UINT n = width & 3; n != 0; n--) {
-                *d = *s;
-                s++;
+    if (pClip != NULL) {
+        if (left < pClip->left) left = pClip->left;
+        if (top < pClip->top) top = pClip->top;
+        if (right > pClip->right) right = pClip->right;
+        if (bottom > pClip->bottom) bottom = pClip->bottom;
+    }
+
+    if (left < 0) left = 0;
+    if (top < 0) top = 0;
+    if (right > dstCanvasWidth) right = dstCanvasWidth;
+    if (bottom > dstCanvasHeight) bottom = dstCanvasHeight;
+
+    int drawWidth = right - left;
+    int drawHeight = bottom - top;
+    if (drawWidth <= 0 || drawHeight <= 0) {
+        return;
+    }
+
+    int srcX = left - pPos->x;
+    int srcY = top - pPos->y;
+    if (srcX < 0 || srcY < 0 || srcX + drawWidth > m_width || srcY + drawHeight > m_height) {
+        return;
+    }
+
+    // Start at the BOTTOM row of the clipped area (rows are stored bottom-up) and walk up.
+    BYTE* srcRow = GetPixelAddress(srcX, srcY + drawHeight - 1);
+    BYTE* dstRow = pDst->GetPixelAddress(left, top + drawHeight - 1);
+    if (srcRow == NULL || dstRow == NULL) {
+        return;
+    }
+
+    int srcStride = m_stride;
+    int dstStride = (dstCanvasWidth + 3) & ~3;
+
+    if (!transparent) {
+        for (int row = 0; row < drawHeight; row++) {
+            memcpy(dstRow, srcRow, (size_t)drawWidth);
+            srcRow += srcStride;
+            dstRow += dstStride;
+        }
+    } else {
+        for (int row = 0; row < drawHeight; row++) {
+            BYTE* s = srcRow;
+            BYTE* d = dstRow;
+            for (int x = 0; x < drawWidth; x++) {
+                BYTE c = *s++;
+                if (c != 0) {
+                    *d = c;
+                }
                 d++;
             }
-            src += srcStride;
-            dst += dstStride;
+            srcRow += srcStride;
+            dstRow += dstStride;
         }
-    } else if (height != 0) {
-        do {
-            height--;
-            UINT n = width;
-            while (n != 0) {
-                n--;
-                BYTE c = *src;
-                src++;
-                if (c != 0) {
-                    *dst = c;
-                }
-                dst++;
-            }
-            // next row up: skip the rest of this row (stride minus what was drawn)
-            src += srcStride - width;
-            dst += (dstStride - srcStride) + (srcStride - width);
-        } while (height != 0);
     }
 }

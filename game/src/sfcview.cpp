@@ -147,13 +147,13 @@ SFCView::SFCView()
 // 0x00407a10
 SFCView::~SFCView()
 {
-    g_registry.SetSize(TRUE, "MaxViewSize", m_worldWnd->m_maxViewSize);
-    g_registry.SetInt(TRUE, "SmoothScrolling", m_worldWnd->m_smoothScrolling);
-    // REVIEW-QUIRK R-GD-25: m_worldWnd is used on the two lines above before this NULL check, so the
-    // check could never help. (It is never NULL in practice.)
+    // FIXED (R-GD-25): guard m_worldWnd before reading its fields.
     if (m_worldWnd != NULL) {
+        g_registry.SetSize(TRUE, "MaxViewSize", m_worldWnd->m_maxViewSize);
+        g_registry.SetInt(TRUE, "SmoothScrolling", m_worldWnd->m_smoothScrolling);
         m_worldWnd->~CWorldWnd();
         ::operator delete(m_worldWnd);
+        m_worldWnd = NULL;
     }
 }
 

@@ -84,10 +84,8 @@ Sample::~Sample()
 #endif
 
     IDirectSoundBuffer* const buffer = m_buffer;
-    // REVIEW-QUIRK R-BRK-25: a DirectSound buffer is a COM object and should be freed with Release(),
-    // not with operator delete. This never matters in practice: SoundManager::DeleteSample, the only
-    // place samples are destroyed, releases the buffer and clears m_buffer first, so it is always NULL here.
     if (buffer != nullptr) {
-        ::operator delete(buffer);
+        buffer->Release();
+        m_buffer = nullptr;
     }
 }

@@ -22,6 +22,7 @@
 // CWnd::OnPaint / OnQueryNewPalette / OnTimer's base = Default(). ORIGINAL BUGs and QUIRKs: see the header; the ones in a body are
 // tagged there.
 #include <windows.h>
+#include <stdio.h>
 #include <string.h>
 #include "ownerpage.h"
 #include "ownersheet.h"
@@ -115,10 +116,18 @@ const AFX_MSGMAP* COwnerPage::GetMessageMap() const
 COwnerPage::COwnerPage() : CPropertyPage(COwnerPage::IDD), m_initialized(FALSE)
 {
     m_pSheet = NULL;
+    m_unregistered = TRUE;
+    for (int i = 0; i < 10; i++)
+        m_fields[i] = NULL;
     m_macro = 0;
     m_scriptOk = FALSE;
     m_timerId = 1;
+    m_timer = 0;
+    m_timerSet = FALSE;
+    m_unknownE4 = 0;
     m_pFont = NULL;
+    m_paused = FALSE;
+    m_active = FALSE;
     m_name = "";
     m_ownerName = "";
     m_address = "";
@@ -203,9 +212,10 @@ void COwnerPage::OnDestroy()
 {
     SaveSettings();
     m_title.Empty();
-    for (int i = 0; i < 10; i++)
-        // (m_fields is only set by InitFields in OnInitDialog: see the ORIGINAL BUG in the header.)
-        m_fields[i]->Empty();
+    for (int i = 0; i < 10; i++) {
+        if (m_fields[i] != NULL)
+            m_fields[i]->Empty();
+    }
     Default();
 }
 
@@ -392,46 +402,40 @@ BOOL COwnerPage::ExchangeRecord(BOOL send)
         if (!UpdateData(TRUE))
             goto fail;
 
-        // REVIEW-BUG R-OWN-04: the joined text is not checked for characters that the game's script
-        // syntax treats specially. A ']' typed into any box ends the PUTB text early, and the rest of
-        // the fields are then read as script commands (a syntax error, the record is cut short). A '|'
-        // shifts every later field into the wrong slot. And the game copies the text between [ and ]
-        // into a 256-byte buffer (Macro::DdeCommand, char text[256]) without a length check, so ten
-        // fields longer than about 250 characters in total (owner name, address, phone and e-mail
-        // have no length limit) overwrite the game's stack and can crash Creatures itself.
-        char fields[0x1000];
-        memset(fields, 0, sizeof(fields));
+        // Fix R-OWN-04: sanitize ']' and '|' (replace with ')' / '/') so user text cannot break
+        // the CAOS putb [...] script syntax or shift register fields, and cap total length so
+        // it fits safely inside Creatures.exe's 256-byte Macro::DdeCommand stack buffer.
+        const size_t MAX_DDE_FIELDS = 250;
+        char fields[256];
+        size_t pos = 0;
 
         for (int i = 0; i < 10; i++) {
-            // inline strcat(fields, *m_fields[i])
-            const char* src = (LPCSTR)*m_fields[i];
-            unsigned int srcLen = 0;
-            while (src[srcLen] != '\0')
-                srcLen++;
-            srcLen++;
-            char* dst = fields;
-            while (*dst != '\0')
-                dst++;
-            for (unsigned int n = srcLen; n != 0; n--)
-                *dst++ = *src++;
-
-            // inline strcat(fields, "|")
-            const char* bar = "|";
-            unsigned int barLen = 0;
-            while (bar[barLen] != '\0')
-                barLen++;
-            barLen++;
-            dst = fields;
-            while (*dst != '\0')
-                dst++;
-            for (unsigned int n = barLen; n != 0; n--)
-                *dst++ = *bar++;
+            size_t sepNeeded = (size_t)(10 - i); // including this field's '|' and remaining fields' '|'
+            if (m_fields[i] != NULL) {
+                const char* src = (LPCSTR)*m_fields[i];
+                if (src != NULL) {
+                    while (*src != '\0' && (pos + sepNeeded) < MAX_DDE_FIELDS) {
+                        char ch = *src++;
+                        if (ch == ']')
+                            ch = ')';
+                        else if (ch == '|')
+                            ch = '/';
+                        else if (ch == '\r' || ch == '\n')
+                            ch = ' ';
+                        fields[pos++] = ch;
+                    }
+                }
+            }
+            if (pos < sizeof(fields) - 1)
+                fields[pos++] = '|';
         }
+        fields[pos] = '\0';
 
-        // (The script buffer has the same size as the fields buffer, and wsprintf stops at 1024
-        // characters: see the ORIGINAL BUG in the header.)
-        char script[0x1000];
-        wsprintf(script, "dde: putb [%s] data,endm", fields);
+        char script[512];
+        int n = _snprintf(script, sizeof(script), "dde: putb [%s] data,endm", fields);
+        if (n < 0 || n >= (int)sizeof(script))
+            goto fail;
+        script[sizeof(script) - 1] = '\0';
 
         if (!RunScript(script))
             goto fail;
@@ -447,7 +451,7 @@ BOOL COwnerPage::ExchangeRecord(BOOL send)
 
     {
         CCreatureRegister* reg = &m_pSheet->m_register;
-        if (reg != NULL) {
+        if (reg != NULL && m_pSheet->m_reply != NULL) {
             // The reply is cut up in place: each '|' becomes a string end.
             char* part = (char*)(LPCSTR)m_pSheet->m_reply;
             int count = 0;
@@ -462,8 +466,10 @@ BOOL COwnerPage::ExchangeRecord(BOOL send)
             } while (count < 10);
 
             // Copy the record (all ten slots, including ones not updated above) into the page.
-            for (int i = 0; i < 10; i++)
-                *m_fields[i] = reg->m_strings[i];
+            for (int i = 0; i < 10; i++) {
+                if (m_fields[i] != NULL)
+                    *m_fields[i] = reg->m_strings[i];
+            }
 
             InitPage();
         }
@@ -520,15 +526,17 @@ void COwnerPage::OnRegister()
         return;
     }
     if (m_unregistered) {
-        ExchangeRecord(TRUE);
-        m_unregistered = FALSE;
-        RegisterBirth();
+        if (ExchangeRecord(TRUE)) {
+            m_unregistered = FALSE;
+            RegisterBirth();
+        }
         return;
     }
-    ExchangeRecord(TRUE);
-    m_pSheet->UpdateRecordName(m_moniker);
-    m_pSheet->RemoveCertificatePage();
-    m_pSheet->AddCertificatePage(FALSE);
+    if (ExchangeRecord(TRUE)) {
+        m_pSheet->UpdateRecordName(m_moniker);
+        m_pSheet->RemoveCertificatePage();
+        m_pSheet->AddCertificatePage(FALSE);
+    }
 }
 
 // WM_TIMER: every minute, refresh the age display.

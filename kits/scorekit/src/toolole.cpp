@@ -139,19 +139,18 @@ CToolOLE::~CToolOLE()
 // 0x00401750
 void CToolOLE::OnFinalRelease()
 {
-    CWnd* wnd = AfxGetApp()->m_pMainWnd;
-    if (wnd != NULL)
-        PostMessage(wnd->m_hWnd, WM_CLOSE, 0, 0);
+    CWinApp* app = AfxGetApp();
+    if (app != NULL && app->m_pMainWnd != NULL && app->m_pMainWnd->m_hWnd != NULL)
+        PostMessage(app->m_pMainWnd->m_hWnd, WM_CLOSE, 0, 0);
     CCmdTarget::OnFinalRelease();
 }
 
 // The game's applet event: forwarded to the main window, whose answer goes back to the game.
-// REVIEW-QUIRK R-SCO-21: m_sheet is used without a NULL check. It is set before the window is created,
-// so this only matters for an event arriving before InitInstance finishes or after ExitInstance; but
-// an event arriving after OpenLink failed (no score tab) still reaches CScorePage::Refresh, which then
-// works on a page that was never created (the sprite and picture code mostly stops on NULL pointers).
 // 0x00401780
 BOOL CToolOLE::Communicate(VARIANT* event, VARIANT* argument)
 {
-    return ((CScoreKitApp*)AfxGetApp())->m_sheet->OnCommunicate(event, argument);
+    CScoreKitApp* app = (CScoreKitApp*)AfxGetApp();
+    if (app == NULL || app->m_sheet == NULL)
+        return FALSE;
+    return app->m_sheet->OnCommunicate(event, argument);
 }

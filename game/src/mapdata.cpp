@@ -122,6 +122,10 @@ MapData::MapData(BOOL newWorld)
 // 0x00412890
 MapData::MapData()
 {
+    m_unknown04 = 0;
+    m_roomCount = 0;
+    m_climate = 0;
+    m_background = NULL;
 }
 
 // Destructor: lets go of the background gallery (the bacteria are destroyed automatically).
@@ -132,10 +136,9 @@ MapData::~MapData()
     //   - MapData_vftable (0x00433c78) store at entry (virtual ~MapData)
     //   - FUN_00412998: eh vector destructor iterator over m_bacteria[100]
     //   - FUN_004129ba: implicit CObject::~CObject, plus the SEH FS:[0] restore
-    // REVIEW-BUG R-GD-37: no NULL check. A MapData made by the empty constructor whose loading failed
-    // before m_background was read has an uninitialised pointer here, and Release is then called on
-    // garbage when the failed world is cleaned up.
-    m_background->Release();
+    // FIXED (R-GD-37): guard m_background against NULL (and initialise it in MapData()).
+    if (m_background != NULL)
+        m_background->Release();
 }
 
 // Saves or loads the map. Layout: unknown dword, climate, background gallery (as an object
@@ -158,6 +161,11 @@ void MapData::Serialize(CArchive& ar)
         ar.m_lpBufCur += 4;
 
         ar << m_background;
+
+        if (m_roomCount < 0)
+            m_roomCount = 0;
+        else if (m_roomCount > 40)
+            m_roomCount = 40;
 
         if (ar.m_lpBufCur + 4 > ar.m_lpBufMax)
             ar.Flush();
@@ -218,10 +226,13 @@ void MapData::Serialize(CArchive& ar)
     if (ar.m_lpBufCur + 4 > ar.m_lpBufMax)
         ar.FillBuffer(4 - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
     int i = 0;
-    // REVIEW-BUG R-GD-38: the room count comes from the file and is not checked against the 40 slots
-    // of m_rooms; a damaged world file with a larger count overwrites the rest of the map object.
+    // FIXED (R-GD-38): bounds-check room count read from the archive against the 40 slots of m_rooms.
     m_roomCount = *(int*)ar.m_lpBufCur;
     ar.m_lpBufCur += 4;
+    if (m_roomCount < 0)
+        m_roomCount = 0;
+    else if (m_roomCount > 40)
+        m_roomCount = 40;
 
     if (0 < m_roomCount)
     {
@@ -268,7 +279,10 @@ void MapData::FindRoomUnder(int x, int y, RECT* out)
 {
     int i = 0;
     out->bottom = 9999;
-    if (0 < m_roomCount) {
+    int count = m_roomCount;
+    if (count > 40)
+        count = 40;
+    if (0 < count) {
         Room* room = m_rooms;
         do {
             if (room->m_rect.left <= x && x <= room->m_rect.right) {
@@ -287,7 +301,7 @@ void MapData::FindRoomUnder(int x, int y, RECT* out)
             }
             room++;
             i++;
-        } while (i < m_roomCount);
+        } while (i < count);
     }
 }
 
@@ -296,7 +310,10 @@ void MapData::FindRoomUnder(int x, int y, RECT* out)
 Room* MapData::RoomAt(int x, int y)
 {
     int i = 0;
-    if (0 < m_roomCount) {
+    int count = m_roomCount;
+    if (count > 40)
+        count = 40;
+    if (0 < count) {
         RECT* rect = &m_rooms[0].m_rect;
         do {
             POINT pt;
@@ -309,26 +326,26 @@ Room* MapData::RoomAt(int x, int y)
             // next room's rectangle: an odd way of writing rect = &next_room->m_rect.
             rect = (RECT*)&rect[1].top;
             i++;
-        } while (i < m_roomCount);
+        } while (i < count);
     }
     return NULL;
 }
 
-// Should return which climate band (0..4) the x position is in, using the boundaries in s_bands.
+// Returns which climate band (0..4) the x position is in, using the boundaries in s_bands.
 // 0x00412d30
 int MapData::GetBand(int x)
 {
+    // FIXED (R-GD-39): wrap negative/out-of-range x into [0, 0x20a0) and compare against the
+    // upper band boundaries (1827, 4160, 5000, 6000) so:
+    //   0..1826 -> 0, 1827..4159 -> 1, 4160..4999 -> 2, 5000..5999 -> 3, 6000..8351 -> 4.
+    if (x < 0 || x >= 0x20a0) {
+        x %= 0x20a0;
+        if (x < 0)
+            x += 0x20a0;
+    }
     int band = 0;
-    // REVIEW-BUG R-GD-39: s_bands[0] is 0, so for every real position (x >= 0) the test fails and
-    // band 0 is returned: the climate is the same all across the world and the boundaries 1827 / 4160
-    // / 5000 / 6000 are never used. For a negative x the loop walks past the end of s_bands (its last
-    // entry is 0, still greater than x) into the tables that follow.
-    if (x < s_bands[0]) {
-        const int* limit = s_bands;
-        do {
-            limit++;
-            band++;
-        } while (x < *limit);
+    while (band < 4 && x >= s_bands[band + 1]) {
+        band++;
     }
     return band;
 }
@@ -341,7 +358,10 @@ int MapData::GetAirValue(int x, int y)
     Room* room = RoomAt(x, y);
     if (room == NULL || room->m_type == 1) {
         int band = GetBand(x);
-        return s_airValues[band + m_climate * 5];
+        int climate = m_climate;
+        if (climate < 0) climate = 0;
+        else if (climate > 4) climate = 4;
+        return s_airValues[band + climate * 5];
     }
     return 0;
 }
@@ -350,7 +370,10 @@ int MapData::GetAirValue(int x, int y)
 // 0x00412db0
 int MapData::GetBandValue(int x, int y)
 {
-    return s_bandValues[GetBand(x) + m_climate * 5];
+    int climate = m_climate;
+    if (climate < 0) climate = 0;
+    else if (climate > 4) climate = 4;
+    return s_bandValues[GetBand(x) + climate * 5];
 }
 
 // Called every 128 ticks (SFCDoc::SlowTick): with a 1 in 501 chance (1 in 251 when the computer is
@@ -373,30 +396,28 @@ void MapData::InfectRandomCreature()
     }
 }
 
-// Meant as the index version of FindRoomUnder: returns the number of a room spanning x, or -1.
+// Index version of FindRoomUnder: returns the index of the room spanning x whose floor is nearest
+// to y, or -1 if none.
 // 0x00412e40
 int MapData::FindRoomIndexUnder(int x, int y)
 {
-    int i = 0;
-    if (0 < m_roomCount) {
-        Room* room = m_rooms;
-        do {
-            if (room->m_rect.left <= x && x <= room->m_rect.right) {
-                int d1 = y - room->m_rect.bottom;
-                int s1 = d1 >> 31;
-                // REVIEW-QUIRK R-GD-40: unlike FindRoomUnder, this compares against the fixed 9999, not the
-                // best room so far, so it returns the FIRST room spanning x (almost any room is closer
-                // than 9999), not the nearest one. Only used for the room number in the creature status
-                // text sent to the kits, which can therefore name the wrong room.
-                int d2 = y - 9999;
-                int s2 = d2 >> 31;
-                if ((d1 ^ s1) - s1 < (d2 ^ s2) - s2) {
-                    return i;
-                }
+    // FIXED (R-GD-40): track the best distance so far instead of comparing against a fixed 9999.
+    int count = m_roomCount;
+    if (count > 40)
+        count = 40;
+    int bestIndex = -1;
+    unsigned int bestDist = 0xffffffffu;
+    for (int i = 0; i < count; i++) {
+        Room* room = &m_rooms[i];
+        if (room->m_rect.left <= x && x <= room->m_rect.right) {
+            unsigned int dist = (y >= room->m_rect.bottom)
+                ? (unsigned int)(y - room->m_rect.bottom)
+                : (unsigned int)(room->m_rect.bottom - y);
+            if (dist < bestDist) {
+                bestDist = dist;
+                bestIndex = i;
             }
-            room++;
-            i++;
-        } while (i < m_roomCount);
+        }
     }
-    return -1;
+    return bestIndex;
 }

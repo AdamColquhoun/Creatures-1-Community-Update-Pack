@@ -132,21 +132,35 @@ void CTipDlg::OnNextTip()
 // a space, tab, newline or ';' (those are comment or blank lines). At the end of the
 // file it goes back to the start and keeps looking. Lines over 999 characters are
 // split. The kept line includes its newline.
-// REVIEW-BUG R-GE-15: if tips.txt is empty or has only comment/blank lines, the loop
-// never finds a tip and spins for ever, freezing the game at start-up (the same holds
-// if the rewind keeps failing: the error box appears again and again).
+// FIXED (R-GE-15): guard against empty/comment-only tips.txt or failing rewind so
+// the loop terminates instead of spinning forever.
 // 0x004111e0
 void CTipDlg::GetNextTipString(CString& strNext)
 {
+    if (m_pStream == NULL) {
+        strNext.Empty();
+        return;
+    }
+
     BOOL bStop = FALSE;
+    int wraps = 0;
     LPSTR lpsz = strNext.GetBuffer(1000);
+    lpsz[0] = '\0';
 
     do {
         if (fgets(lpsz, 1000, m_pStream) == NULL) {
-            if (fseek(m_pStream, 0, SEEK_SET) != 0)
+            wraps++;
+            if (wraps >= 2) {
+                lpsz[0] = '\0';
+                break;
+            }
+            if (fseek(m_pStream, 0, SEEK_SET) != 0) {
                 AfxMessageBox(0x6f, 0, (UINT)-1);
+                lpsz[0] = '\0';
+                break;
+            }
         } else {
-            if (*lpsz != ' ' && *lpsz != '\t' && *lpsz != '\n' && *lpsz != ';')
+            if (*lpsz != '\0' && *lpsz != ' ' && *lpsz != '\t' && *lpsz != '\n' && *lpsz != ';')
                 bStop = TRUE;
         }
     } while (!bStop);

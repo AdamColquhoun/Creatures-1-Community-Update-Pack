@@ -9,6 +9,7 @@
 // and its atexit registration (the original defines g_registry in sfcapp.cpp's unit; see src/sfcapp.cpp), the inline
 // strcpy / strcat / strlen (rep movs / scas).
 #include <windows.h>
+#include <stdio.h>
 #include <string.h>
 #include "registry.h"
 
@@ -29,34 +30,71 @@
 // RE_HOOK(SetRect, 0x004151d0)
 // RE_HOOK(SetSize, 0x00415210)
 
+// FIXED (R-GE-05): helper for NT 4.0 / 2000 non-admin compatibility. Guards
+// against NULL handles and falls back to HKCU if an HKLM write is denied.
+static BOOL RegSetWithFallback(HKEY machineKey, HKEY userKey, BOOL machine,
+                               LPCSTR name, DWORD type, const BYTE* data, DWORD size)
+{
+    HKEY key = machine ? machineKey : userKey;
+    if (key != NULL) {
+        LONG rc = RegSetValueExA(key, name, 0, type, data, size);
+        if (rc == ERROR_SUCCESS)
+            return TRUE;
+        if (machine && rc == ERROR_ACCESS_DENIED && userKey != NULL)
+            return RegSetValueExA(userKey, name, 0, type, data, size) == ERROR_SUCCESS;
+        return FALSE;
+    }
+    if (machine && userKey != NULL)
+        return RegSetValueExA(userKey, name, 0, type, data, size) == ERROR_SUCCESS;
+    return FALSE;
+}
+
 // Builds "SOFTWARE\<company>\<product>\<version>", creates (or opens) it under the
-// current user with full access, and opens it read-only under the local machine.
-// Errors are not checked: a failed open leaves that handle unusable and every
-// later call on it just fails.
+// current user with full access, and opens it under the local machine trying
+// KEY_ALL_ACCESS first and falling back to KEY_READ (NT/2000 non-admin).
+// FIXED (R-GE-05): initialize handles to NULL, check open results, and bound path.
 // 0x00414d40
 CRegistry::CRegistry(LPCSTR company, LPCSTR product, LPCSTR version)
 {
     char path[200];
     DWORD disposition;
 
-    strcpy(path, "SOFTWARE\\");
-    strcat(path, company);
-    strcat(path, "\\");
-    strcat(path, product);
-    strcat(path, "\\");
-    strcat(path, version);
+    m_hMachine = NULL;
+    m_hUser = NULL;
 
-    RegCreateKeyExA(HKEY_CURRENT_USER, path, 0, "", REG_OPTION_NON_VOLATILE,
-                    KEY_ALL_ACCESS, NULL, &m_hUser, &disposition);
-    RegOpenKeyExA(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &m_hMachine);
+    int n = _snprintf(path, sizeof(path), "SOFTWARE\\%s\\%s\\%s",
+                      company ? company : "",
+                      product ? product : "",
+                      version ? version : "");
+    if (n < 0 || n >= (int)sizeof(path))
+        path[sizeof(path) - 1] = '\0';
+
+    if (RegCreateKeyExA(HKEY_CURRENT_USER, path, 0, (LPSTR)"", REG_OPTION_NON_VOLATILE,
+                        KEY_ALL_ACCESS, NULL, &m_hUser, &disposition) != ERROR_SUCCESS) {
+        m_hUser = NULL;
+        if (RegOpenKeyExA(HKEY_CURRENT_USER, path, 0, KEY_READ, &m_hUser) != ERROR_SUCCESS)
+            m_hUser = NULL;
+    }
+
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, path, 0, KEY_ALL_ACCESS, &m_hMachine) != ERROR_SUCCESS) {
+        m_hMachine = NULL;
+        if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &m_hMachine) != ERROR_SUCCESS)
+            m_hMachine = NULL;
+    }
 }
 
 // Closes both registry keys (runs when the program exits, g_registry is global).
 // 0x00414ed0
 CRegistry::~CRegistry()
 {
-    RegCloseKey(m_hMachine);
-    RegCloseKey(m_hUser);
+    if (m_hMachine != NULL) {
+        RegCloseKey(m_hMachine);
+        m_hMachine = NULL;
+    }
+    if (m_hUser != NULL) {
+        RegCloseKey(m_hUser);
+        m_hUser = NULL;
+    }
 }
 
 // Reads up to size bytes of a value into data. TRUE on success. The value's type
@@ -65,13 +103,9 @@ CRegistry::~CRegistry()
 BOOL CRegistry::Query(BOOL machine, LPCSTR name, BYTE* data, DWORD size)
 {
     DWORD type;
-    HKEY key;
-
-    if (machine == 0) {
-        key = m_hUser;
-    } else {
-        key = m_hMachine;
-    }
+    HKEY key = (machine == 0) ? m_hUser : m_hMachine;
+    if (key == NULL || data == NULL || size == 0)
+        return FALSE;
     return RegQueryValueExA(key, name, NULL, &type, data, &size) == ERROR_SUCCESS;
 }
 
@@ -96,18 +130,48 @@ BOOL CRegistry::QuerySize(BOOL machine, LPCSTR name, SIZE* value)
     return Query(machine, name, (BYTE*)value, 8);
 }
 
-// Reads a text setting; if it can't be read, writes def to the registry and returns it.
-// REVIEW-BUG R-GE-04: "can't be read" includes "longer than the buffer". A setting
-// longer than size (e.g. a long folder path typed into the registry) is treated as
-// missing and silently overwritten with the default.
+// Reads a text setting; if missing, writes def to the registry and returns it.
+// FIXED (R-GE-04): on ERROR_MORE_DATA, leave the existing registry value intact
+// and safely return a truncated (or empty) NUL-terminated string instead of
+// overwriting the registry with def.
 // 0x00414fa0
 void CRegistry::GetString(BOOL machine, LPCSTR name, char* buffer, DWORD size, LPCSTR def)
 {
-    if (!Query(machine, name, (BYTE*)buffer, size))
-    {
-        SetString(machine, name, def);
-        strcpy(buffer, def);
+    if (buffer == NULL || size == 0)
+        return;
+
+    HKEY key = (machine == 0) ? m_hUser : m_hMachine;
+    if (key != NULL) {
+        DWORD type = 0;
+        DWORD bufSize = size;
+        LONG rc = RegQueryValueExA(key, name, NULL, &type, (BYTE*)buffer, &bufSize);
+        if (rc == ERROR_SUCCESS) {
+            buffer[size - 1] = '\0';
+            return;
+        }
+        if (rc == ERROR_MORE_DATA) {
+            if (bufSize > size && bufSize <= 65536) {
+                char* tmp = new char[bufSize];
+                if (tmp != NULL) {
+                    DWORD tmpSize = bufSize;
+                    if (RegQueryValueExA(key, name, NULL, &type, (BYTE*)tmp, &tmpSize) == ERROR_SUCCESS) {
+                        tmp[bufSize - 1] = '\0';
+                        lstrcpynA(buffer, tmp, (int)size);
+                    } else {
+                        buffer[0] = '\0';
+                    }
+                    delete[] tmp;
+                    return;
+                }
+            }
+            buffer[0] = '\0';
+            return;
+        }
     }
+
+    if (def != NULL)
+        SetString(machine, name, def);
+    lstrcpynA(buffer, (def != NULL) ? def : "", (int)size);
 }
 
 // Reads an integer setting, or stores and returns def if it is missing.
@@ -147,50 +211,43 @@ void CRegistry::GetSize(BOOL machine, LPCSTR name, SIZE* value, int cx, int cy)
 }
 
 // Writes raw bytes as a REG_BINARY value.
-// REVIEW-QUIRK R-GE-05: the machine key was opened with KEY_READ only, so every
-// write with machine != 0 fails silently. This includes the Get* functions'
-// "store the default" step for machine settings: those defaults are never saved.
+// FIXED (R-GE-05): uses RegSetWithFallback (NULL guard + HKCU fallback on access denied).
 // 0x00415100
 BOOL CRegistry::SetBinary(BOOL machine, LPCSTR name, const BYTE* data, DWORD size)
 {
-    HKEY key = machine ? m_hMachine : m_hUser;
-    return RegSetValueExA(key, name, 0, REG_BINARY, data, size) == ERROR_SUCCESS;
+    return RegSetWithFallback(m_hMachine, m_hUser, machine, name, REG_BINARY, data, size);
 }
 
 // Writes a text value (REG_SZ), including its terminating zero.
 // 0x00415140
 BOOL CRegistry::SetString(BOOL machine, LPCSTR name, LPCSTR value)
 {
-    HKEY key;
-    if (machine == 0) {
-        key = m_hUser;
-    } else {
-        key = m_hMachine;
-    }
-    return RegSetValueExA(key, name, 0, REG_SZ, (const BYTE*)value, strlen(value) + 1) == ERROR_SUCCESS;
+    if (value == NULL)
+        return FALSE;
+    return RegSetWithFallback(m_hMachine, m_hUser, machine, name, REG_SZ,
+                              (const BYTE*)value, (DWORD)strlen(value) + 1);
 }
 
 // Writes an integer value (REG_DWORD).
 // 0x00415190
 BOOL CRegistry::SetInt(BOOL machine, LPCSTR name, int value)
 {
-    // this+0 = m_hMachine (HKEY_LOCAL_MACHINE), this+4 = m_hUser (HKEY_CURRENT_USER)
-    HKEY key = machine ? m_hMachine : m_hUser;
-    return RegSetValueExA(key, name, 0, REG_DWORD, (const BYTE*)&value, 4) == ERROR_SUCCESS;
+    return RegSetWithFallback(m_hMachine, m_hUser, machine, name, REG_DWORD,
+                              (const BYTE*)&value, 4);
 }
 
 // Writes a rectangle as 16 binary bytes.
 // 0x004151d0
 BOOL CRegistry::SetRect(BOOL machine, LPCSTR name, RECT value)
 {
-    HKEY key = machine ? m_hMachine : m_hUser;
-    return RegSetValueExA(key, name, 0, REG_BINARY, (const BYTE*)&value, 16) == ERROR_SUCCESS;
+    return RegSetWithFallback(m_hMachine, m_hUser, machine, name, REG_BINARY,
+                              (const BYTE*)&value, 16);
 }
 
 // Writes a size as 8 binary bytes.
 // 0x00415210
 BOOL CRegistry::SetSize(BOOL machine, LPCSTR name, SIZE value)
 {
-    HKEY key = machine ? m_hMachine : m_hUser;
-    return RegSetValueExA(key, name, 0, REG_BINARY, (const BYTE*)&value, 8) == ERROR_SUCCESS;
+    return RegSetWithFallback(m_hMachine, m_hUser, machine, name, REG_BINARY,
+                              (const BYTE*)&value, 8);
 }

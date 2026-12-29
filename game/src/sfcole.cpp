@@ -140,6 +140,51 @@ CSfcOLE::CSfcOLE()
     AfxOleLockApp();
 }
 
+// Small static table of live CMacroHolder* pointers so stale or bogus handles from OLE kits are rejected.
+static const int kMaxTrackedMacros = 256;
+static CMacroHolder* s_liveMacros[kMaxTrackedMacros];
+static int s_liveMacroOverflow = 0;
+
+static void RegisterLiveMacro(CMacroHolder* holder)
+{
+    if (holder == NULL)
+        return;
+    for (int i = 0; i < kMaxTrackedMacros; i++) {
+        if (s_liveMacros[i] == NULL) {
+            s_liveMacros[i] = holder;
+            return;
+        }
+    }
+    s_liveMacroOverflow++;
+}
+
+static void UnregisterLiveMacro(CMacroHolder* holder)
+{
+    if (holder == NULL)
+        return;
+    for (int i = 0; i < kMaxTrackedMacros; i++) {
+        if (s_liveMacros[i] == holder) {
+            s_liveMacros[i] = NULL;
+            return;
+        }
+    }
+    if (s_liveMacroOverflow > 0)
+        s_liveMacroOverflow--;
+}
+
+static BOOL IsLiveMacro(CMacroHolder* holder)
+{
+    if (holder == NULL)
+        return FALSE;
+    if (s_liveMacroOverflow > 0)
+        return TRUE;
+    for (int i = 0; i < kMaxTrackedMacros; i++) {
+        if (s_liveMacros[i] == holder)
+            return TRUE;
+    }
+    return FALSE;
+}
+
 // Destructor (the kit let go of the object): deletes every macro holder the kit left behind and
 // releases the application lock.
 // 0x0042c190
@@ -148,6 +193,7 @@ CSfcOLE::~CSfcOLE()
     POSITION pos = m_macros.GetHeadPosition();
     while (pos != NULL) {
         CMacroHolder* holder = (CMacroHolder*)m_macros.GetNext(pos);
+        UnregisterLiveMacro(holder);
         delete holder;
     }
     m_macros.RemoveAll();
@@ -166,6 +212,7 @@ void CSfcOLE::OnFinalRelease()
 BOOL CSfcOLE::AddMacro(CMacroHolder* holder)
 {
     m_macros.AddHead(holder);
+    RegisterLiveMacro(holder);
     return TRUE;
 }
 
@@ -173,10 +220,13 @@ BOOL CSfcOLE::AddMacro(CMacroHolder* holder)
 // 0x0042c270
 BOOL CSfcOLE::RemoveMacro(CMacroHolder* holder)
 {
+    if (holder == NULL)
+        return FALSE;
     POSITION pos = m_macros.Find(holder);
     if (pos == NULL)
         return FALSE;
     m_macros.RemoveAt(pos);
+    UnregisterLiveMacro(holder);
     delete holder;
     return TRUE;
 }
@@ -187,22 +237,19 @@ BOOL CSfcOLE::RemoveMacro(CMacroHolder* holder)
 // 0x0042c2b0
 BOOL CSfcOLE::CreateMacro(VARIANT* mode, VARIANT* macro)
 {
-    if (mode->vt == VT_I2) {
-        // REVIEW-BUG R-GD-26: the mode is not range-checked. CMacroHolder::Handle uses it as an index
-        // into its 5-entry handler table, so a mode outside 0..4 later calls through a garbage
-        // pointer. Also, if the holder has no macro, it is neither stored nor deleted (a leak).
+    if (mode != NULL && macro != NULL && mode->vt == VT_I2) {
+        // FIXED (R-GD-26): range-check mode to 0..4 and delete the holder if it cannot be kept.
+        if (mode->iVal < 0 || mode->iVal > 4)
+            return FALSE;
         CMacroHolder* holder = new CMacroHolder(mode->iVal);
-        // (This test is what is left of the compiler's check that "new" did not fail; it does nothing.)
-        if (holder == NULL) {
-            holder = NULL;
-        }
-        if (holder != NULL && holder->m_macro != NULL) {
-            if (AddMacro(holder)) {
+        if (holder != NULL) {
+            if (holder->m_macro != NULL && AddMacro(holder)) {
                 // The holder's address is handed out as the handle. Only the 4-byte value is set; the
                 // VARIANT's type field is left as the caller sent it.
                 macro->byref = holder;
                 return TRUE;
             }
+            delete holder;
         }
     }
     return FALSE;
@@ -212,6 +259,8 @@ BOOL CSfcOLE::CreateMacro(VARIANT* mode, VARIANT* macro)
 // 0x0042c360
 BOOL CSfcOLE::DestroyMacro(VARIANT* macro, VARIANT* unused)
 {
+    if (macro == NULL)
+        return FALSE;
     return RemoveMacro((CMacroHolder*)macro->byref);
 }
 
@@ -219,13 +268,16 @@ BOOL CSfcOLE::DestroyMacro(VARIANT* macro, VARIANT* unused)
 // 0x0042c370
 BOOL CSfcOLE::LoadMacro(VARIANT* macro, VARIANT* script)
 {
+    if (macro == NULL || script == NULL)
+        return FALSE;
     if (script->vt == VT_BSTR && script->bstrVal != NULL) {
-        // REVIEW-BUG R-GD-27: the handle is trusted blindly (unlike DestroyMacro, it is not looked up
-        // in m_macros). A stale handle from a destroyed holder, or a wrong number, makes the game use
-        // freed or random memory. The same applies to RequestMacro and ExecuteMacro.
+        // FIXED (R-GD-27): validate handle against live macro table and this object's m_macros list.
+        CMacroHolder* holder = (CMacroHolder*)macro->byref;
+        if (!IsLiveMacro(holder) || m_macros.Find(holder) == NULL || holder->m_macro == NULL)
+            return FALSE;
         // Note also that a BSTR is a wide (UTF-16) string but is read here as plain 8-bit text; this
         // only works because the kits pack 8-bit text into the BSTR.
-        ((CMacroHolder*)macro->byref)->m_macro->SetScript((const char*)script->bstrVal);
+        holder->m_macro->SetScript((const char*)script->bstrVal);
         return TRUE;
     }
     return FALSE;
@@ -237,8 +289,15 @@ BOOL CSfcOLE::LoadMacro(VARIANT* macro, VARIANT* script)
 // 0x0042c3a0
 BOOL CSfcOLE::RequestMacro(VARIANT* macro, VARIANT* request)
 {
-    if (request->vt == VT_BSTR && request->bstrVal != NULL)
-        return ((CMacroHolder*)macro->byref)->Handle((MacroRequest*)request);
+    if (macro == NULL || request == NULL)
+        return FALSE;
+    if (request->vt == VT_BSTR && request->bstrVal != NULL) {
+        // FIXED (R-GD-27): validate handle against live macro table and this object's m_macros list.
+        CMacroHolder* holder = (CMacroHolder*)macro->byref;
+        if (!IsLiveMacro(holder) || m_macros.Find(holder) == NULL || holder->m_macro == NULL)
+            return FALSE;
+        return holder->Handle((MacroRequest*)request);
+    }
     return FALSE;
 }
 
@@ -249,8 +308,11 @@ BOOL CSfcOLE::ExecuteMacro(VARIANT* macro, VARIANT* script)
     if (!LoadMacro(macro, script)) {
         return FALSE;
     }
-    // REVIEW-BUG R-GD-28: the request is NULL here. For a holder in mode 1 (run with output) or 2
-    // (ask the brain), the handler reads request->m_text through the NULL pointer and the game
-    // crashes. ExecuteMacro is only safe with mode 0, 3 or 4 holders.
-    return ((CMacroHolder*)macro->byref)->Handle(NULL);
+    CMacroHolder* holder = (CMacroHolder*)macro->byref;
+    // FIXED (R-GD-27 / R-GD-28): handle is already validated by LoadMacro; reject modes 1 and 2
+    // here because they dereference request->m_text and ExecuteMacro passes NULL.
+    if (holder->m_mode == 1 || holder->m_mode == 2) {
+        return FALSE;
+    }
+    return holder->Handle(NULL);
 }

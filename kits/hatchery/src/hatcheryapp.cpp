@@ -17,6 +17,7 @@
 // (InitInstance: ~CCommandLineInfo, ~CRegistryHandler), 0x00401516 (RegisterTool), 0x0040167b (OnAppAbout: ~CAboutDlg),
 // 0x004017d4 / 0x004017ed (GetMainDirectory: the result CString, ~CRegistryHandler).
 #include <windows.h>
+#include <stdio.h>
 #include "hatcheryapp.h"
 #include "aboutdlg.h"
 #include "registryhandler.h"
@@ -81,9 +82,7 @@ CHatcheryApp::CHatcheryApp()
 // 0x00401250
 BOOL CHatcheryApp::InitInstance()
 {
-    // REVIEW-QUIRK R-HAT-13: this registry object is never used.
-    CRegistryHandler registry;
-
+    // Fixed R-HAT-13: removed unused local CRegistryHandler.
     if (!AfxOleInit()) {
         AfxMessageBox(100, MB_OK, (UINT)-1);
         return FALSE;
@@ -95,6 +94,8 @@ BOOL CHatcheryApp::InitInstance()
         RUNTIME_CLASS(CHatcheryDoc),
         RUNTIME_CLASS(CMainFrame),
         RUNTIME_CLASS(CHatcheryView));
+    if (pDocTemplate == NULL)
+        return FALSE;
     AddDocTemplate(pDocTemplate);
     m_server.ConnectTemplate(clsid, pDocTemplate, TRUE);
 
@@ -122,7 +123,8 @@ BOOL CHatcheryApp::InitInstance()
 
     if (g_soundManager == NULL)
         g_soundManager = new SoundManager;
-    g_soundManager->SetCacheSize(128);
+    if (g_soundManager != NULL)
+        g_soundManager->SetCacheSize(128);
 
     return TRUE;
 }
@@ -139,9 +141,13 @@ BOOL CHatcheryApp::RegisterTool()
         char name[128];
         char value[256];
 
-        wsprintf(name, "Tool%d", 0);
-        wsprintf(value, "%s|%s|%s|%d", "Hatchery.OLE", "The Hatchery", "Hatch a new norn", 0);
-        registry.SetString(FALSE, name, value);
+        int n1 = _snprintf(name, sizeof(name), "Tool%d", 0);
+        int n2 = _snprintf(value, sizeof(value), "%s|%s|%s|%d", "Hatchery.OLE", "The Hatchery", "Hatch a new norn", 0);
+        if (n1 >= 0 && n1 < (int)sizeof(name) && n2 >= 0 && n2 < (int)sizeof(value)) {
+            name[sizeof(name) - 1] = '\0';
+            value[sizeof(value) - 1] = '\0';
+            registry.SetString(FALSE, name, value);
+        }
     }
 
     return opened != 0;

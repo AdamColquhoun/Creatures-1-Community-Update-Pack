@@ -148,6 +148,7 @@ void Blackboard::Serialize(CArchive& ar)
             ar.m_lpBufCur++;
             j++;
         } while (j < 11);
+        m_words[i][10] = '\0';
 
         i++;
     } while (i < 16);
@@ -197,6 +198,8 @@ Blackboard::Blackboard(int fileId, int index, int count, BYTE background, BYTE c
 void Blackboard::Draw(BOOL withText)
 {
     Entity* entity = m_parts[0].entity;
+    if (entity == NULL || entity->m_gallery == NULL)
+        return;
     unsigned int fillLeft = (unsigned int)m_textX;
     unsigned int fillTop = (unsigned int)m_textY;
     unsigned int fillRight = fillLeft + 0x3c;
@@ -206,90 +209,25 @@ void Blackboard::Draw(BOOL withText)
     image->Fill(fillLeft, fillTop, fillRight, fillBottom, m_background);
 
     if (withText) {
-        // 16-byte buffer: a word of up to 10 characters plus the cursor and the terminator fits.
-        unsigned int text[4];
-        unsigned int count;
-        unsigned int len;
-        const char* scan;
-        const char* next;
-        char ch;
+        // FIXED (R-GC-58): range-check OBV0 (0..15) and bound the copy into the 16-byte buffer.
+        int idx = m_objectVars[0];
+        if (idx >= 0 && idx < 16) {
+            // 16-byte buffer: a word of up to 10 characters plus the cursor and the terminator fits.
+            char text[16];
+            lstrcpynA(text, m_words[idx], (int)sizeof(m_words[idx]));
 
-        // inline strcpy(text, m_words[m_objectVars[0]])
-        len = 0xffffffff;
-        // REVIEW-BUG R-GC-58: OBV0 (which word to show) is used as an index without a range check; any value outside
-        // 0-15 set by a script reads (and in Say and SetEditing writes) outside the 16 words. A word longer than
-        // 15 characters (possible through BBD: WORD, see R-GC-06) overflows this 16-byte stack buffer.
-        const char* word = m_words[m_objectVars[0]];
-        next = word;
-        do {
-            scan = next;
-            if (len == 0) break;
-            len = len - 1;
-            next = scan + 1;
-            ch = *scan;
-            scan = next;
-        } while (ch != '\0');
-        len = ~len;
-
-        const unsigned int* srcWords = (const unsigned int*)(scan - len);
-        unsigned int* dstWords = text;
-        for (count = len >> 2; count != 0; count = count - 1) {
-            *dstWords = *srcWords;
-            srcWords = srcWords + 1;
-            dstWords = dstWords + 1;
-        }
-        const char* srcBytes = (const char*)srcWords;
-        char* dstBytes = (char*)dstWords;
-        for (count = len & 3; count != 0; count = count - 1) {
-            *dstBytes = *srcBytes;
-            srcBytes = srcBytes + 1;
-            dstBytes = dstBytes + 1;
-        }
-
-        if (m_editing != 0) {
-            // inline strcat(text, s_cursor)
-            len = 0xffffffff;
-            const char* cursor = (const char*)&s_cursor;
-            const char* cursorEnd;
-            do {
-                cursorEnd = cursor;
-                if (len == 0) break;
-                len = len - 1;
-                cursorEnd = cursor + 1;
-                ch = *cursor;
-                cursor = cursorEnd;
-            } while (ch != '\0');
-            len = ~len;
-
-            int limit = -1;
-            const char* dst = (const char*)text;
-            const char* dstEnd;
-            do {
-                dstEnd = dst;
-                if (limit == 0) break;
-                limit = limit - 1;
-                dstEnd = dst + 1;
-                ch = *dst;
-                dst = dstEnd;
-            } while (ch != '\0');
-
-            const char* cursorSrc = cursorEnd - len;
-            char* cursorDst = (char*)(dstEnd - 1);
-            for (count = len >> 2; count != 0; count = count - 1) {
-                *(unsigned int*)cursorDst = *(const unsigned int*)cursorSrc;
-                cursorSrc = cursorSrc + 4;
-                cursorDst = cursorDst + 4;
+            if (m_editing != 0) {
+                size_t len = strlen(text);
+                if (len + 1 < sizeof(text)) {
+                    text[len] = s_cursor[0];
+                    text[len + 1] = '\0';
+                }
             }
-            for (count = len & 3; count != 0; count = count - 1) {
-                *cursorDst = *cursorSrc;
-                cursorSrc = cursorSrc + 1;
-                cursorDst = cursorDst + 1;
-            }
-        }
 
-        unsigned int drawX = (unsigned int)m_textX;
-        image = &entity->m_gallery->m_images[entity->m_pose];
-        image->DrawString(drawX, (unsigned int)m_textY, (const char*)text, m_background, m_colour1, m_colour2);
+            unsigned int drawX = (unsigned int)m_textX;
+            image = &entity->m_gallery->m_images[entity->m_pose];
+            image->DrawString(drawX, (unsigned int)m_textY, text, m_background, m_colour1, m_colour2);
+        }
     }
 
     Redraw();
@@ -301,10 +239,13 @@ void Blackboard::Draw(BOOL withText)
 // 0x00410a30
 void Blackboard::TellCreatures(BOOL withBubble)
 {
-    if (m_words[m_objectVars[0]][0] != 0) {
+    int idx = m_objectVars[0];
+    if (idx < 0 || idx >= 16)
+        return;
+    if (m_words[idx][0] != 0) {
         if (withBubble) {
             PostMessageToCreatures(this, 7, 0, 0, 0);
-            ShowBubble(m_words[m_objectVars[0]], 20, 0);
+            ShowBubble(m_words[idx], 20, 0);
             return;
         }
         PostMessageToCreaturesInEarshot(this, 7, 0, 0, 0);
@@ -315,7 +256,10 @@ void Blackboard::TellCreatures(BOOL withBubble)
 // 0x00410a90
 int Blackboard::GetWordId()
 {
-    return m_wordIds[m_objectVars[0]];
+    int idx = m_objectVars[0];
+    if (idx < 0 || idx >= 16)
+        return 0;
+    return m_wordIds[idx];
 }
 
 // EDIT on / off: on takes the keyboard (at most 10 characters), clears the shown word and shows the cursor;
@@ -329,9 +273,12 @@ void Blackboard::SetEditing(BOOL editing)
         Draw(TRUE);
         return;
     }
+    int idx = m_objectVars[0];
+    if (idx < 0 || idx >= 16)
+        return;
     SetKeyboardFocus(this, 10, 1);
     m_editing = 1;
-    m_words[m_objectVars[0]][0] = 0;
+    m_words[idx][0] = 0;
     Draw(TRUE);
 }
 
@@ -348,33 +295,11 @@ void Blackboard::SetText(char* text)
 // 0x00410b30
 void Blackboard::Say(char* text)
 {
-    // Inline strcpy; the keyboard limits the text to 10 characters, which fits the 11-byte slot.
-    UINT length = 0xffffffff;
-    char* src;
-    char c;
-    do {
-        src = text;
-        if (length == 0) {
-            break;
-        }
-        length = length - 1;
-        src = text + 1;
-        c = *text;
-        text = src;
-    } while (c != '\0');
-    length = ~length;
-    src = src - length;
-    char* dst = m_words[m_objectVars[0]];
-    for (UINT count = length >> 2; count != 0; count = count - 1) {
-        *(DWORD*)dst = *(DWORD*)src;
-        src = src + 4;
-        dst = dst + 4;
-    }
-    for (UINT count = length & 3; count != 0; count = count - 1) {
-        *dst = *src;
-        src = src + 1;
-        dst = dst + 1;
-    }
+    int idx = m_objectVars[0];
+    if (text == NULL || idx < 0 || idx >= 16)
+        return;
+    // FIXED (R-GC-58): bounded copy into the 11-byte word slot.
+    lstrcpynA(m_words[idx], text, (int)sizeof(m_words[idx]));
     Draw(TRUE);
 }
 

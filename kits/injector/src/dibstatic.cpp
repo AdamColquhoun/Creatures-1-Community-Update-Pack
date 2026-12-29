@@ -176,7 +176,7 @@ void CDIBStatic::OnDestroy()
         m_pPal = NULL;
     }
     if (m_pBMI != NULL) {
-        ::operator delete(m_pBMI);
+        delete[] (BYTE*)m_pBMI;
         m_pBMI = NULL;
     }
     Default();
@@ -186,9 +186,11 @@ void CDIBStatic::OnDestroy()
 // 0x00408750
 void CDIBStatic::OnPaletteChanged(CWnd* pFocusWnd)
 {
-    // Only the main window counts as "us" here; a change made by this very control would trigger another
-    // realisation (harmless: realising an unchanged palette changes nothing).
-    if (pFocusWnd->m_hWnd != AfxGetApp()->m_pMainWnd->GetSafeHwnd()) {
+    CWinApp* pApp = AfxGetApp();
+    if (pFocusWnd == NULL || pApp == NULL || pApp->m_pMainWnd == NULL) {
+        return;
+    }
+    if (pFocusWnd->m_hWnd != pApp->m_pMainWnd->GetSafeHwnd()) {
         OnQueryNewPalette();
     }
 }
@@ -282,10 +284,19 @@ BOOL CDIBStatic::CreateDIB()
 // 0x004089f0
 BOOL CDIBStatic::MakeBitmap()
 {
-    if (m_pDIB == NULL)
+    if (m_pDIB == NULL || m_pDIB->m_pBMI == NULL || m_pDIB->m_pBits == NULL)
         return FALSE;
+
+    BITMAPINFOHEADER* bi = &m_pDIB->m_pBMI->bmiHeader;
+    if (bi->biWidth <= 0 || bi->biHeight <= 0)
+        return FALSE;
+    int stride = (bi->biWidth + 3) & ~3;
+    if ((UINT)bi->biHeight > 0x04000000U / (UINT)stride)
+        return FALSE;
+    UINT imageBytes = (UINT)(stride * bi->biHeight);
+
     if (m_pBMI != NULL) {
-        delete m_pBMI;
+        delete[] (BYTE*)m_pBMI;
         m_pBMI = NULL;
     }
     m_pBMI = (BITMAPINFO*)new BYTE[sizeof(BITMAPINFOHEADER) + 256 * sizeof(WORD)];
@@ -298,8 +309,10 @@ BOOL CDIBStatic::MakeBitmap()
     // section's pixels map 1:1 onto the selected palette.
     for (int i = 0; i < 256; i++)
         *pIndex++ = (WORD)i;
-    if (m_pPal != NULL)
+    if (m_pPal != NULL) {
         delete m_pPal;
+        m_pPal = NULL;
+    }
     m_pPal = new CDIBPal;
     if (m_pPal == NULL)
         return FALSE;
@@ -309,19 +322,28 @@ BOOL CDIBStatic::MakeBitmap()
         m_pPal = NULL;
         return FALSE;
     }
-    if (m_hBitmap != NULL)
+    if (m_hBitmap != NULL) {
         ::DeleteObject(m_hBitmap);
+        m_hBitmap = NULL;
+    }
     CPalette* pOldPal = dc.SelectPalette(m_pPal, FALSE);
     dc.RealizePalette();
     void* pBits = NULL;
-    // REVIEW-BUG R-INJ-26: the result is not checked. If Windows cannot create the section (out of GDI
-    // memory), pBits stays NULL and the memcpy below writes through NULL: the kit crashes.
+    // R-INJ-26: check CreateDIBSection result and pBits before copying pixels.
     m_hBitmap = ::CreateDIBSection(dc.m_hDC, m_pBMI, DIB_PAL_COLORS, &pBits, NULL, 0);
     dc.SelectPalette(pOldPal, FALSE);
-    BITMAPINFOHEADER* bi = &m_pDIB->m_pBMI->bmiHeader;
-    // copies stride x height bytes; a .bmp whose pixel block was shorter than that (see R-INJ-27) is read
-    // past its end here
-    memcpy(pBits, m_pDIB->m_pBits, ((bi->biWidth + 3) & ~3) * bi->biHeight);
+    if (m_hBitmap == NULL || pBits == NULL) {
+        if (m_hBitmap != NULL) {
+            ::DeleteObject(m_hBitmap);
+            m_hBitmap = NULL;
+        }
+        delete m_pPal;
+        m_pPal = NULL;
+        delete[] (BYTE*)m_pBMI;
+        m_pBMI = NULL;
+        return FALSE;
+    }
+    memcpy(pBits, m_pDIB->m_pBits, imageBytes);
     m_pDIB->FreeBits();
     m_pDIB->m_pBits = (BYTE*)pBits;
     m_pDIB->m_bMyBits = FALSE;
@@ -333,7 +355,7 @@ BOOL CDIBStatic::MakeBitmap()
 // 0x00408be0
 void CDIBStatic::Draw(RECT* pRect, int x, int y)
 {
-    if (m_pDIB == NULL) {
+    if (m_pDIB == NULL || m_hBitmap == NULL) {
         return;
     }
     CClientDC dc(this);
@@ -345,16 +367,21 @@ void CDIBStatic::Draw(RECT* pRect, int x, int y)
     }
     m_pDIB->GetRect(&rcDIB);
     ::IntersectRect(&rc, &rcDraw, &rcDIB);
+    if (rc.right <= rc.left || rc.bottom <= rc.top) {
+        return;
+    }
     CPalette* pOldPal = NULL;
     if (m_pPal != NULL) {
         pOldPal = dc.SelectPalette(m_pPal, FALSE);
     }
     HDC hMemDC = ::CreateCompatibleDC(dc.m_hDC);
-    HGDIOBJ hOld = ::SelectObject(hMemDC, m_hBitmap);
-    ::BitBlt(dc.m_hDC, m_x + rc.left, m_y + rc.top, rc.right - rc.left, rc.bottom - rc.top,
-             hMemDC, x + rc.left, y + rc.top, SRCCOPY);
-    ::SelectObject(hMemDC, hOld);
-    ::DeleteDC(hMemDC);
+    if (hMemDC != NULL) {
+        HGDIOBJ hOld = ::SelectObject(hMemDC, m_hBitmap);
+        ::BitBlt(dc.m_hDC, m_x + rc.left, m_y + rc.top, rc.right - rc.left, rc.bottom - rc.top,
+                 hMemDC, x + rc.left, y + rc.top, SRCCOPY);
+        ::SelectObject(hMemDC, hOld);
+        ::DeleteDC(hMemDC);
+    }
     if (pOldPal != NULL) {
         dc.SelectPalette(pOldPal, FALSE);
     }

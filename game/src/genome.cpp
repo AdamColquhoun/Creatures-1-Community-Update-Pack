@@ -168,11 +168,17 @@ void CGenome::Serialize(CArchive& ar)
         ar.m_lpBufCur += 1;
 
         i = 0;
-        // the length comes straight from the file and is trusted as is
-        m_data = new BYTE[m_length];
-        m_cursor = m_data;
-        if (0 < m_length)
+        operator delete(m_data);
+        m_data = NULL;
+        m_cursor = NULL;
+        if (m_length < 0) {
+            m_length = 0;
+        }
+        // the length comes straight from the file and is validated against negative values
+        if (m_length > 0)
         {
+            m_data = new BYTE[m_length];
+            m_cursor = m_data;
             do
             {
                 BYTE* dest = m_data + i;
@@ -187,42 +193,76 @@ void CGenome::Serialize(CArchive& ar)
     return;
 }
 
+// Helper: measures the byte length of the gene starting at src->m_cursor, bounded by src->m_length.
+static int MeasureGeneLength(const CGenome* src)
+{
+    if (src == NULL || src->m_data == NULL || src->m_cursor == NULL || src->m_length < 10)
+        return 0;
+    const BYTE* end = src->m_data + src->m_length;
+    const BYTE* cur = src->m_cursor;
+    if (cur < src->m_data || cur + 10 > end)
+        return 0;
+    const BYTE* p = cur + 10;
+    while (p + 4 <= end) {
+        DWORD marker;
+        memcpy(&marker, p, 4);
+        if (marker == GENOME_GENE || marker == GENOME_GEND) {
+            return (int)(p - cur);
+        }
+        p++;
+    }
+    return (int)(end - cur);
+}
+
 // Writes the "gend" end marker at the cursor and sets the length to everything written so far.
 // 0x00405a00
 void CGenome::WriteEnd()
 {
+    if (m_data == NULL || m_cursor == NULL || m_length < 4)
+        return;
     BYTE* cursor = m_cursor;
-    *(DWORD*)cursor = 0x646e6567;  // 'gend'
+    if (cursor < m_data || cursor + 4 > m_data + m_length)
+        return;
+    DWORD gend = GENOME_GEND;
+    memcpy(cursor, &gend, 4);  // 'gend'
     m_cursor = cursor + 4;
     m_length = (int)((cursor + 4) - m_data);
 }
 
 // Moves the cursor from the current gene to the start of the next one. Returns 0 at the end marker "gend".
 // The marker is searched byte by byte, so the cursor may sit at any offset.
-// REVIEW-BUG R-GA-06: there is no check against m_length here or in SkipToGene: a genome file without "gend"
-// (damaged or hand-made) makes the scan run off the end of the buffer. Also, gene data that happens to contain
-// the bytes "gene" would be taken as the start of a new gene.
+// FIXED (R-GA-06): bounds-check against m_length so a damaged genome without "gend" cannot read past the buffer.
 // 0x00405a20
 int CGenome::NextGene()
 {
-    DWORD marker;
+    if (m_data == NULL || m_cursor == NULL || m_length < 4)
+        return 0;
+    BYTE* end = m_data + m_length - 4;
+    if (m_cursor < m_data || m_cursor > end)
+        return 0;
 
     m_cursor++;
-    do {
-        marker = *(DWORD*)m_cursor;
-        m_cursor++;
+    while (m_cursor <= end) {
+        DWORD marker;
+        memcpy(&marker, m_cursor, 4);
         if (marker == GENOME_GEND) {
+            m_cursor++;
             return 0;
         }
-    } while (marker != GENOME_GENE);
-    m_cursor--;
-    return 1;
+        if (marker == GENOME_GENE) {
+            return 1;
+        }
+        m_cursor++;
+    }
+    return 0;
 }
 
 // Identity of the gene at the cursor: type, subtype and id packed into one number (generation not included).
 // 0x00405a50
 UINT CGenome::GeneKey()
 {
+    if (m_data == NULL || m_cursor == NULL || m_cursor < m_data || m_cursor + 7 > m_data + m_length)
+        return 0;
     return m_cursor[4] << 16 | m_cursor[5] << 8 | m_cursor[6];
 }
 
@@ -230,6 +270,8 @@ UINT CGenome::GeneKey()
 // 0x00405a70
 int CGenome::FindGene(int key)
 {
+    if (m_data == NULL || m_length < 7)
+        return 0;
     Rewind();
     do {
         if (GeneKey() == (UINT)key) {
@@ -245,6 +287,16 @@ int CGenome::FindGene(int key)
 // 0x00405ab0
 void CGenome::CopyGene(CGenome* src)
 {
+    if (src == NULL || src->m_data == NULL || src->m_cursor == NULL ||
+        m_data == NULL || m_cursor == NULL)
+        return;
+    BYTE* srcEnd = src->m_data + src->m_length;
+    BYTE* dstEnd = m_data + m_length;
+    if (src->m_cursor < src->m_data || src->m_cursor + 10 > srcEnd)
+        return;
+    if (m_cursor < m_data || m_cursor + 10 > dstEnd)
+        return;
+
     int count = 8;
     BYTE mutate = src->m_cursor[9] & 1;  // flags byte, bit 0: this gene may mutate
     do {
@@ -257,7 +309,12 @@ void CGenome::CopyGene(CGenome* src)
     *m_cursor = *src->m_cursor;  // the flags byte, never mutated
     src->m_cursor++;
     m_cursor++;
-    while (*(DWORD*)src->m_cursor != GENOME_GENE && *(DWORD*)src->m_cursor != GENOME_GEND) {
+    while (src->m_cursor + 4 <= srcEnd && m_cursor < dstEnd) {
+        DWORD marker;
+        memcpy(&marker, src->m_cursor, 4);
+        if (marker == GENOME_GENE || marker == GENOME_GEND) {
+            break;
+        }
         CopyCodon(src, mutate);
     }
 }
@@ -272,13 +329,12 @@ void CGenome::CopyCodon(CGenome* src, int mutate)
     if (mutate != 0) {
         if (rand() % 1601 == 0) {
             BYTE bit = 1;
-            for (int i = 0; i < 8; i++) {
+            // FIXED (R-GA-07): loop at most 7 doublings so 'bit' stays in 1..128 and never wraps to 0.
+            for (int i = 0; i < 7; i++) {
                 if (rand() % 2 != 0)
                     break;
                 bit *= 2;
             }
-            // REVIEW-QUIRK R-GA-07: if all 8 coin tosses come up 0 (1 in 256), 'bit' has been doubled past 128 and
-            // wrapped to 0 in the BYTE, so the "mutation" changes nothing.
             codon ^= bit;
         }
     }
@@ -286,20 +342,32 @@ void CGenome::CopyCodon(CGenome* src, int mutate)
     m_cursor++;
 }
 
+// Helper: checks whether a "<moniker>.gen" file already exists in the local or main Genetics folder.
+static BOOL GenomeFileExists(DWORD moniker)
+{
+    CFileStatus status;
+    if (CFile::GetStatus(MakeFilePath(moniker, "gen", 5, TRUE), status))
+        return TRUE;
+    if (CFile::GetStatus(MakeFilePath(moniker, "gen", 5, FALSE), status))
+        return TRUE;
+    return FALSE;
+}
+
 // Picks a fresh random moniker (the creature's 4-character id, used as its genome file name) that no creature in the
-// world uses. In memory the bytes are: a digit, then three capital letters (b, c, a below).
-// REVIEW-BUG R-GA-08: only creatures currently in the world (alive or dead) are checked, not genome files already on
-// disk (e.g. exported creatures or genomes kept for the family tree). A clash, about 1 in 175760 per birth, makes
-// SaveToFile overwrite the other creature's genome file.
+// world uses and that does not collide with an existing genome file on disk.
+// FIXED (R-GA-08): check genome files on disk as well as live/dead creatures.
 // 0x00405bb0
 void CGenome::GenerateMoniker()
 {
+    int attempts = 0;
     do {
         if (m_moniker != 0) {
-            int inUse = IsMonikerInUse();
-            if (inUse == 0) {
+            if (!IsMonikerInUse() && !GenomeFileExists(m_moniker)) {
                 return;
             }
+        }
+        if (++attempts > 10000) {
+            return;
         }
         int a = rand();
         int b = rand();
@@ -318,10 +386,15 @@ void CGenome::Rewind()
 
 // Reads the next byte as a value in [min, max]. Out-of-range values are not cut off but wrapped round (min + value
 // modulo the range size), so a mutation still produces a legal, if different, value.
-// Note: if max < min (e.g. a lobe with no neurons gives max = -1) the range size is 0 and this divides by zero.
 // 0x00405cb0
 int CGenome::ReadClamped(int min, int max)
 {
+    if (max < min) {
+        return min;
+    }
+    if (m_data == NULL || m_cursor == NULL || m_cursor < m_data || m_cursor >= m_data + m_length) {
+        return min;
+    }
     int value = *m_cursor;
     m_cursor++;
     if (value < min || max < value) {
@@ -335,32 +408,51 @@ int CGenome::ReadClamped(int min, int max)
 // mov [ecx+8], edx; ret`
 DWORD CGenome::ReadDword()
 {
-    DWORD value = *(DWORD*)m_cursor;
+    if (m_data == NULL || m_cursor == NULL || m_cursor < m_data || m_cursor + 4 > m_data + m_length) {
+        return 0;
+    }
+    DWORD value;
+    memcpy(&value, m_cursor, 4);
     m_cursor += 4;
     return value;
 }
 
 // Scans forward to the next "gene" marker and leaves the cursor just after it (on the type byte). Returns 0 at
 // "gend".
+// FIXED (R-GA-06): bounds-check against m_length so a damaged genome without "gend" cannot read past the buffer.
 // 0x00405d00
 int CGenome::SkipToGene()
 {
-    DWORD marker;
-    do {
-        marker = *(DWORD*)m_cursor;
-        m_cursor++;
-        if (marker == GENOME_GEND)
+    if (m_data == NULL || m_cursor == NULL || m_length < 4)
+        return 0;
+    BYTE* end = m_data + m_length - 4;
+    if (m_cursor < m_data || m_cursor > end)
+        return 0;
+    while (m_cursor <= end) {
+        DWORD marker;
+        memcpy(&marker, m_cursor, 4);
+        if (marker == GENOME_GEND) {
+            m_cursor++;
             return 0;
-    } while (marker != GENOME_GENE);
-    m_cursor += 3;  // the loop moved 1 past the marker start; skip the remaining 3 marker bytes
-    return 1;
+        }
+        if (marker == GENOME_GENE) {
+            m_cursor += 4;
+            return 1;
+        }
+        m_cursor++;
+    }
+    return 0;
 }
 
 // If the cursor is on a "gext" marker, skips it and returns 1.
 // 0x00405d30
 int CGenome::IsGext()
 {
-    if (*(DWORD*)m_cursor == GENOME_GEXT) {
+    if (m_data == NULL || m_cursor == NULL || m_cursor < m_data || m_cursor + 4 > m_data + m_length)
+        return 0;
+    DWORD marker;
+    memcpy(&marker, m_cursor, 4);
+    if (marker == GENOME_GEXT) {
         m_cursor += 4;
         return 1;
     }
@@ -435,6 +527,8 @@ BOOL CGenome::Expresses(BYTE age, int mode)
 // 0x00405ea0
 int CGenome::GeneGeneration()
 {
+    if (m_data == NULL || m_cursor == NULL || m_cursor - 3 < m_data || m_cursor > m_data + m_length)
+        return 0;
     return m_cursor[-3];
 }
 
@@ -475,17 +569,23 @@ DWORD CGenome::Crossover(DWORD mother, DWORD father)
         length = dad.m_length;
     // room for the longer parent plus 50000 bytes of slack for duplicated genes
     child.m_data = new BYTE[length + 50000];
-    child.m_length = 0;
+    child.m_length = (int)(length + 50000);
     if (father == 0) {
-        memcpy(child.m_data, mum.m_data, mum.m_length);
-        child.m_length = mum.m_length;
+        if (mum.m_data != NULL && mum.m_length > 0) {
+            memcpy(child.m_data, mum.m_data, mum.m_length);
+            child.m_length = mum.m_length;
+        } else {
+            child.m_length = 0;
+        }
     } else {
         child.Cross(&mum, &dad);
     }
     child.Rewind();
     // the first gene is the header gene: +10 is its first data byte, +11 and +15 hold mother and father monikers
-    *(DWORD*)(child.m_cursor + 11) = mother;
-    *(DWORD*)(child.m_cursor + 15) = father;
+    if (child.m_data != NULL && child.m_length >= 19) {
+        *(DWORD*)(child.m_cursor + 11) = mother;
+        *(DWORD*)(child.m_cursor + 15) = father;
+    }
     child.SaveToFile();
     return child.m_moniker;
 }
@@ -503,9 +603,8 @@ void CGenome::SaveToFile()
 // other parent and carries on. At each switch there is a 1 in 81 chance of an error: half the time the gene at the
 // switch point is duplicated (if its flag 2 allows; the extra copy gets its generation byte bumped), half the time
 // it is skipped, i.e. deleted (if its flag 4 allows).
-// REVIEW-BUG R-GA-09: nothing checks that the child still fits in its buffer (longer parent + 50000 bytes). Many
-// duplications, or a switch that lands earlier in the other parent (FindGene finds the FIRST gene with the key, and
-// duplicates share their key), could write past the end of the buffer.
+// FIXED (R-GA-09): bounds-check every gene copy/duplication against child buffer capacity (m_length) and
+// parent buffer ends before writing.
 // 0x004058a0
 void CGenome::Cross(CGenome* mum, CGenome* dad)
 {
@@ -513,6 +612,10 @@ void CGenome::Cross(CGenome* mum, CGenome* dad)
     CGenome* source;
     CGenome* other;
 
+    if (mum == NULL || dad == NULL || m_data == NULL || m_length < 4)
+        return;
+
+    BYTE* dstEnd = m_data + m_length;
     mum->Rewind();
     dad->Rewind();
     Rewind();
@@ -526,7 +629,19 @@ void CGenome::Cross(CGenome* mum, CGenome* dad)
     for (;;) {
         int count = rand() % 91 + 10;
         for (int i = 0; i < count; i++) {
-            if (*(DWORD*)source->m_cursor == GENOME_GEND) {
+            if (source->m_data == NULL || source->m_cursor == NULL ||
+                source->m_cursor + 4 > source->m_data + source->m_length) {
+                WriteEnd();
+                return;
+            }
+            DWORD marker;
+            memcpy(&marker, source->m_cursor, 4);
+            if (marker == GENOME_GEND) {
+                WriteEnd();
+                return;
+            }
+            int geneLen = MeasureGeneLength(source);
+            if (geneLen < 10 || m_cursor + geneLen + 4 > dstEnd) {
                 WriteEnd();
                 return;
             }
@@ -545,12 +660,17 @@ void CGenome::Cross(CGenome* mum, CGenome* dad)
         int error = 0;
         if (rand() % 81 == 0)
             error = rand() % 2 + 1;
-        if (error == 1 && (other->m_cursor[9] & 2)) {
+        if (error == 1 && other->m_cursor + 10 <= other->m_data + other->m_length && (other->m_cursor[9] & 2)) {
             // duplication: copy the switch-point gene from the parent we are leaving too (the new source copies it
             // again next). The generation byte is bumped in the parent's in-memory copy, which is never saved.
+            int geneLen = MeasureGeneLength(other);
+            if (geneLen < 10 || m_cursor + geneLen + 4 > dstEnd) {
+                WriteEnd();
+                return;
+            }
             other->m_cursor[7]++;
             CopyGene(other);
-        } else if (error == 2 && (source->m_cursor[9] & 4)) {
+        } else if (error == 2 && source->m_cursor + 10 <= source->m_data + source->m_length && (source->m_cursor[9] & 4)) {
             // deletion: skip the switch-point gene in the new source
             if (!source->NextGene()) {
                 WriteEnd();

@@ -44,6 +44,8 @@ CWeightFont::~CWeightFont()
 // 0x00407500
 BOOL CWeightFont::Create(int height, BYTE weight, BYTE style, BYTE pitch, BYTE family, LPCSTR face)
 {
+    if (weight >= 5)
+        weight = 4;
     return Attach(::CreateFont(height, height >> 1, 0, 0, m_weights[weight],
                                (BYTE)(style & 2), (BYTE)(style & 4), (BYTE)(style & 8),
                                ANSI_CHARSET, OUT_TT_PRECIS, CLIP_TT_ALWAYS, PROOF_QUALITY,

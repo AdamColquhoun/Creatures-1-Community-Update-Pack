@@ -17,6 +17,7 @@
 // LoadSpriteFile reports "Can not create data file." for a file it reads; ReadGender updates the controls also when the script fails.
 // IMPLEMENT_DYNCREATE(CChromosonePage, CPropertyPage) and the message map are written out below (not hooked).
 #include <windows.h>
+#include <stdio.h>
 #include <string.h>
 #include "chromosonepage.h"
 #include "sciencesheet.h"
@@ -123,6 +124,15 @@ CChromosonePage::CChromosonePage() : CPropertyPage(CChromosonePage::IDD)
     m_unused188 = 0;
     m_unused184 = 0x80;
     m_timerId = 1;
+    m_timer = 0;
+    m_timerRunning = FALSE;
+    m_scriptLoaded = FALSE;
+    m_spriteSize = 0;
+    m_spriteData = NULL;
+    m_spriteFrame = 0;
+    m_geneIndex = 1;
+    m_lobeIndex = 0;
+    memset(m_genes, 0, sizeof(m_genes));
     m_moniker = "";
     m_nucleotides = 0;
     m_fingerprint = 0;
@@ -207,7 +217,7 @@ void CChromosonePage::OnDestroy()
 {
     m_title.Empty();
     if (m_spriteData != NULL) {
-        delete m_spriteData;
+        delete[] m_spriteData;
         m_spriteData = NULL;
     }
     if (m_timer != 0)
@@ -274,19 +284,14 @@ void CChromosonePage::LoadGeneNames()
 void CChromosonePage::UpdateBrain()
 {
     m_lobes = m_genes[0];
-    // REVIEW-QUIRK R-SCI-18: "Total genes" only adds receptors, emitters,
-    // reactions (1-3) and appearance..pigment (8-12). Lobe, half-life,
-    // initial-concentration, stimulus and genus genes are left out, so the total
-    // shown is lower than the creature's real number of genes.
-    for (int i = 1; i < 4; i++)
-        m_totalGenes += m_genes[i];
-    for (int i = 8; i < 13; i++)
+    m_totalGenes = 0;
+    for (int i = 0; i < 13; i++)
         m_totalGenes += m_genes[i];
     m_neurons = m_genes[0] * 106;
-    char text[0x1000] = "";
-    char range[0x1000] = "";
-    wsprintf(text, "%d - %d", m_neurons * 5, m_neurons * 7);
-    strcat(range, text);
+    char range[64] = "";
+    int n = _snprintf(range, sizeof(range), "%d - %d", m_neurons * 5, m_neurons * 7);
+    if (n < 0 || n >= (int)sizeof(range))
+        range[sizeof(range) - 1] = '\0';
     m_dendrites = CString(range);
     m_fingerprint = m_genes[13];
 }
@@ -296,6 +301,8 @@ void CChromosonePage::UpdateBrain()
 // 0x0040fa50
 void CChromosonePage::ShowGene(int nGene)
 {
+    if (nGene < 0 || nGene >= 14 || nGene >= m_geneNames.GetSize())
+        return;
     m_geneType = m_geneNames[nGene];
     m_geneCount = m_genes[nGene];
     m_nucleotides = m_genes[nGene] * 8;
@@ -307,13 +314,15 @@ void CChromosonePage::ShowGene(int nGene)
 // 0x0040faa0
 void CChromosonePage::ShowLobe(int nLobe)
 {
+    if (nLobe < 0 || nLobe >= m_geneNames.GetSize())
+        return;
     m_lobeName = m_geneNames[nLobe];
     m_lobeNeurons = m_lobes * 106;
 
-    char text[0x1000] = "";
-    char range[0x1000] = "";
-    wsprintf(text, "%d - %d", m_lobes * 530, m_lobes * 742);
-    strcat(range, text);
+    char range[64] = "";
+    int n = _snprintf(range, sizeof(range), "%d - %d", m_lobes * 530, m_lobes * 742);
+    if (n < 0 || n >= (int)sizeof(range))
+        range[sizeof(range) - 1] = '\0';
     m_lobeDendrites = CString(range);
     UpdateData(FALSE);
 }
@@ -337,8 +346,10 @@ BOOL CChromosonePage::OnInitDialog()
     for (int n = 0; n < 14; n++)
         m_genes[n] = 0;
     InitControls();
+    // Load sprites before LoadPicture so frame 0 draws immediately.
+    LoadSpriteFile();
     if (!LoadPicture())
-        return TRUE;
+        return FALSE;
     m_smallFont.Create(14, 4, 0, VARIABLE_PITCH, FF_SWISS, NULL);
     // Gives the heading (0) and the two group boxes (10, 11) the bigger font.
     for (int i = 0; i < 19; i++)
@@ -349,10 +360,9 @@ BOOL CChromosonePage::OnInitDialog()
                 m_controls[i]->SetFont(&m_font);
         }
     }
-    LoadSpriteFile();
     LoadGeneNames();
     m_timer = SetTimer(m_timerId, 85, NULL);
-    m_timerRunning = TRUE;
+    m_timerRunning = (m_timer != 0);
     Reload();
     return TRUE;
 }
@@ -478,26 +488,21 @@ BOOL CChromosonePage::RunScript(LPCSTR script)
 void CChromosonePage::ReadGenes()
 {
     if (RunScript("dde: gene,endm")) {
-        if (m_pSheet->RequestReply(m_geneMacro)) {
-            int remaining = 14;
+        if (m_pSheet->RequestReply(m_geneMacro) && m_pSheet->m_reply != NULL) {
             const char* psz = (const char*)m_pSheet->m_reply;
-            int* pGene = m_genes;
-            do {
-                int length;
-                *pGene = ParseNumber(psz, &length);
+            for (int i = 0; i < 14; i++) {
+                int length = 0;
+                m_genes[i] = ParseNumber(psz, &length);
+                if (psz[length] == '\0')
+                    break;
                 psz = psz + length + 1;
-                remaining = remaining - 1;
-                pGene = pGene + 1;
-            } while (remaining != 0);
+            }
         }
     }
 }
 
 // Makes the picture: loads the game palette, creates a blank picture of the
 // frame's size in those colours and draws the first animation frame.
-// REVIEW-QUIRK R-SCI-19: OnInitDialog calls this before LoadSpriteFile, so
-// the animation has no frames yet and the Draw below draws nothing; the first
-// frame only appears when the timer fires 85 ms later.
 // 0x0040fff0
 BOOL CChromosonePage::LoadPicture()
 {
@@ -511,14 +516,16 @@ BOOL CChromosonePage::LoadPicture()
     if (pColors == NULL)
         return FALSE;
     if (!LoadPalette(pColors)) {
-        delete pColors;
+        delete[] (BYTE*)pColors;
         return FALSE;
     }
-    if (!m_picture.Create(&m_frame, rect, NULL, 0x474, 1, pColors))
+    if (!m_picture.Create(&m_frame, rect, NULL, 0x474, 1, pColors)) {
+        delete[] (BYTE*)pColors;
         return FALSE;
+    }
     m_sprite.Draw(m_picture.m_pDIB, TRUE, &pt, NULL, 0);
     m_picture.Draw(NULL, 0, 0);
-    delete pColors;
+    delete[] (BYTE*)pColors;
     return TRUE;
 }
 
@@ -530,39 +537,28 @@ BOOL CChromosonePage::ReadGender()
 {
     if (m_pSheet->LoadScript(m_macro, "dde: putv gend") != 0)
     {
-        if (m_pSheet->RequestReply(m_macro) != 0)
+        if (m_pSheet->RequestReply(m_macro) != 0 && m_pSheet->m_reply != NULL)
         {
-            UINT nID;
-            if (*(char*)m_pSheet->m_reply == '1')
-            {
-                nID = 0x181;
-            }
-            else
-            {
-                nID = 0x182;
-            }
+            UINT nID = (*(const char*)m_pSheet->m_reply == '1') ? 0x181 : 0x182;
             m_gender.LoadString(nID);
+            UpdateData(FALSE);
+            return TRUE;
         }
     }
-    UpdateData(FALSE);
-    return TRUE;
+    return FALSE;
 }
 
 // Asks the game for the creature's moniker: "dde: getb monk" replies with the
 // moniker as a hexadecimal number (wsprintf "%lx"), which DecodeMoniker turns
-// back into its 4 letters.
+// back into its 4 letters. Reuses m_macro so no macro holder is leaked.
 // 0x00410130
 BOOL CChromosonePage::ReadMoniker()
 {
-    // (A brand-new macro every time, never destroyed: the existing ORIGINAL QUIRK.
-    // Each creature change leaves one more unused script runner in the game until
-    // the kit closes and the game frees them all.)
-    LONG macro = m_pSheet->InitMacro(1, 0);
-    if (macro == 0)
+    if (m_macro == 0)
         return FALSE;
-    if (!m_pSheet->LoadScript(macro, "dde: getb monk"))
+    if (!m_pSheet->LoadScript(m_macro, "dde: getb monk"))
         return FALSE;
-    if (!m_pSheet->RequestReply(macro))
+    if (!m_pSheet->RequestReply(m_macro) || m_pSheet->m_reply == NULL)
         return FALSE;
 
     CString reply;
@@ -571,15 +567,6 @@ BOOL CChromosonePage::ReadMoniker()
     char moniker[0x20];
     m_pSheet->DecodeMoniker(reply, moniker);
     m_moniker = moniker;
-
-    // The rest is dead work: the "Genetics Directory" setting is read (from the
-    // machine-wide key) into a buffer that is never used.
-    CRegistryHandler registry;
-    if (!registry.Open("Gameware Development", "Creatures 1", "1.0"))
-        return -1;
-
-    char directory[0x60];
-    registry.GetString(TRUE, "Genetics Directory", directory, sizeof(directory), "");
     return TRUE;
 }
 
@@ -589,17 +576,26 @@ BOOL CChromosonePage::ReadMoniker()
 // 0x00410280
 BOOL CChromosonePage::LoadPalette(RGBQUAD* pColors)
 {
+    if (pColors == NULL)
+        return FALSE;
+
     CRegistryHandler registry;
     if (!registry.Open("Gameware Development", "Creatures 1", "1.0"))
-        return -1;
+        return FALSE;
 
-    char path[0x60];
-    registry.GetString(TRUE, "Palette Directory", path, sizeof(path), "");
+    char dir[MAX_PATH] = "";
+    registry.GetString(TRUE, "Palette Directory", dir, sizeof(dir), "");
 
-    char name[12];
-    // 12 bytes = "palette.dta" plus its terminating zero.
-    memcpy(name, "palette.dta", sizeof(name));
-    strcat(path, name);
+    char path[MAX_PATH] = "";
+    size_t dlen = strlen(dir);
+    int n;
+    if (dlen > 0 && dir[dlen - 1] != '\\' && dir[dlen - 1] != '/')
+        n = _snprintf(path, sizeof(path), "%s\\palette.dta", dir);
+    else
+        n = _snprintf(path, sizeof(path), "%spalette.dta", dir);
+    if (n < 0 || n >= (int)sizeof(path))
+        return FALSE;
+    path[sizeof(path) - 1] = '\0';
 
     CFile file;
     CFileException e;
@@ -613,7 +609,7 @@ BOOL CChromosonePage::LoadPalette(RGBQUAD* pColors)
     CArchive ar(&file, CArchive::load, 0x1000, NULL);
     for (int i = 0; i < 256; i++)
     {
-        BYTE c;
+        BYTE c = 0;
         ar >> c;
         pColors[i].rgbRed = c << 2;
         ar >> c;
@@ -622,6 +618,8 @@ BOOL CChromosonePage::LoadPalette(RGBQUAD* pColors)
         pColors[i].rgbBlue = c << 2;
         pColors[i].rgbReserved = 0;
     }
+    ar.Close();
+    file.Close();
     return TRUE;
 }
 
@@ -648,13 +646,13 @@ void CChromosonePage::OnTimer(UINT nIDEvent)
         StopTimer();
         return;
     }
-    if (m_timer == nIDEvent) {
+    if (m_timer == nIDEvent && m_picture.m_pDIB != NULL) {
         POINT pt;
         pt.x = 0;
         pt.y = 0;
         m_sprite.Draw(m_picture.m_pDIB, TRUE, &pt, NULL, m_spriteFrame);
         m_picture.Draw(NULL, 0, 0);
-        if (++m_spriteFrame == 6)
+        if (++m_spriteFrame >= 6)
             m_spriteFrame = 0;
     }
     Default();
@@ -670,18 +668,30 @@ BOOL CChromosonePage::LoadSpriteFile()
     char name[64] = "Gene.spr";
     if (!file.Open(name, CFile::modeRead, &e)) {
         if (!e.ReportError(MB_OK, 0))
-            AfxMessageBox("Can not create data file.", MB_OK, 0);
+            AfxMessageBox("Can not open data file.", MB_OK, 0);
         return FALSE;
     }
     CArchive ar(&file, CArchive::load, 0x1000, NULL);
-    WORD count;
+    WORD count = 0;
     ar >> count;
     ar >> m_spriteSize;
-    m_spriteData = new BYTE[m_spriteSize];
-    if (m_spriteData == NULL)
+    if (m_spriteData != NULL) {
+        delete[] m_spriteData;
+        m_spriteData = NULL;
+    }
+    if (m_spriteSize == 0) {
+        ar.Close();
+        file.Close();
         return FALSE;
+    }
+    m_spriteData = new BYTE[m_spriteSize];
+    if (m_spriteData == NULL) {
+        ar.Close();
+        file.Close();
+        return FALSE;
+    }
     m_sprite.SerializeFrames(ar, m_spriteData);
-    ar.Flush();
+    ar.Close();
     file.Close();
     return TRUE;
 }

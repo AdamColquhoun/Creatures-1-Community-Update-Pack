@@ -14,6 +14,7 @@
 // ReadActivity / UpdateDisplay / PlotCell have no range checks (m_colours indexed by an unchecked cell value).
 // IMPLEMENT_DYNCREATE(CScannerPage, CPropertyPage) and the message map are written out below (not hooked).
 #include <windows.h>
+#include <stdio.h>
 #include <string.h>
 #include "scannerpage.h"
 #include "sciencesheet.h"
@@ -84,8 +85,6 @@ static const AFX_MSGMAP_ENTRY CScannerPage_messageEntries[] = {
     {WM_PAINT, 0, 0, 0, AfxSig_vv, (AFX_PMSG)(void (CCmdTarget::*)())&CScannerPage::OnPaint},
     {WM_PALETTECHANGED, 0, 0, 0, AfxSig_vW, (AFX_PMSG)(void (CCmdTarget::*)(CWnd*))&CScannerPage::OnPaletteChanged},
     {WM_QUERYNEWPALETTE, 0, 0, 0, AfxSig_bv, (AFX_PMSG)(BOOL (CCmdTarget::*)())&CScannerPage::OnQueryNewPalette},
-    {WM_PALETTECHANGED, 0, 0, 0, AfxSig_vW, (AFX_PMSG)(void (CCmdTarget::*)(CWnd*))&CScannerPage::OnPaletteChanged},
-    {WM_QUERYNEWPALETTE, 0, 0, 0, AfxSig_bv, (AFX_PMSG)(BOOL (CCmdTarget::*)())&CScannerPage::OnQueryNewPalette},
     {WM_COMMAND, 0, 0x488, 0x488, AfxSig_vv, (AFX_PMSG)(void (CCmdTarget::*)())&CScannerPage::OnCmdClose},
     {0, 0, 0, 0, AfxSig_end, (AFX_PMSG)0}};
 const AFX_MSGMAP CScannerPage::messageMap = {&CScannerPage_GetBaseMessageMap, CScannerPage_messageEntries};
@@ -120,6 +119,15 @@ CScannerPage::CScannerPage() : CPropertyPage(CScannerPage::IDD)
     m_scriptLoaded = FALSE;
     m_pFont = NULL;
     m_savedBits = NULL;
+    m_savedSize = 0;
+    m_timer = 0;
+    m_timerRunning = FALSE;
+    m_nextTimerId = 0;
+    m_interval = 1000;
+    m_paused = FALSE;
+    m_running = FALSE;
+    memset(m_activity, 0, sizeof(m_activity));
+    memset(m_colours, 0, sizeof(m_colours));
 }
 
 // Destructor: nothing to do (members clean up themselves).
@@ -168,7 +176,7 @@ void CScannerPage::OnDestroy()
         KillTimer(m_timer);
     }
     if (m_savedBits != NULL) {
-        delete m_savedBits;
+        delete[] m_savedBits;
         m_savedBits = NULL;
     }
     SaveSettings();
@@ -195,7 +203,7 @@ BOOL CScannerPage::OnInitDialog()
     RECT rect;
     ::GetClientRect(m_frame.m_hWnd, &rect);
     if (!m_picture.Create(&m_frame, rect, "Scanner.bmp", 0x474, 1, NULL))
-        return TRUE;
+        return FALSE;
     InitColours();
     SaveBackground();
     InitPositions();
@@ -203,7 +211,7 @@ BOOL CScannerPage::OnInitDialog()
     ClearDisplay();
     InitInterval();
     m_timer = SetTimer(++m_nextTimerId, m_interval, NULL);
-    m_timerRunning = TRUE;
+    m_timerRunning = (m_timer != 0);
     LoadLobeScript();
     return TRUE;
 }
@@ -262,7 +270,7 @@ BOOL CScannerPage::Setup(CScienceSheet* sheet, LPCSTR title, CFont* font)
 // 0x00401550
 BOOL CScannerPage::InitInterval()
 {
-    if (&m_pSheet->m_registry == NULL)
+    if (m_pSheet == NULL)
         return FALSE;
     m_interval = 1000;
     LoadSettings();
@@ -273,7 +281,7 @@ BOOL CScannerPage::InitInterval()
 // 0x00401580
 BOOL CScannerPage::SaveSettings()
 {
-    return &m_pSheet->m_registry != NULL;
+    return m_pSheet != NULL;
 }
 
 // Works out the pixel position of each of the 64 x 48 grid cells: brain x
@@ -331,23 +339,19 @@ BOOL CScannerPage::InitColours()
 BOOL CScannerPage::SaveBackground()
 {
     CDIB* pDIB = m_picture.m_pDIB;
+    if (pDIB == NULL || pDIB->m_pBMI == NULL || pDIB->m_pBits == NULL)
+        return FALSE;
     m_savedSize = pDIB->m_pBMI->bmiHeader.biSizeImage;
+    if (m_savedBits != NULL) {
+        delete[] m_savedBits;
+        m_savedBits = NULL;
+    }
+    if (m_savedSize == 0)
+        return FALSE;
     m_savedBits = new BYTE[m_savedSize];
     if (m_savedBits == NULL)
         return FALSE;
-
-    DWORD size = m_savedSize;
-    DWORD* dst = (DWORD*)m_savedBits;
-    const DWORD* src = (const DWORD*)pDIB->m_pBits;
-    // Inlined memcpy: 4 bytes at a time, then the 0-3 remaining bytes.
-    for (DWORD n = size >> 2; n != 0; n--)
-        *dst++ = *src++;
-
-    BYTE* dstBytes = (BYTE*)dst;
-    const BYTE* srcBytes = (const BYTE*)src;
-    for (DWORD n = size & 3; n != 0; n--)
-        *dstBytes++ = *srcBytes++;
-
+    memcpy(m_savedBits, pDIB->m_pBits, m_savedSize);
     return TRUE;
 }
 
@@ -355,21 +359,13 @@ BOOL CScannerPage::SaveBackground()
 // 0x004016c0
 BOOL CScannerPage::RestoreBackground()
 {
-    if (m_savedBits == NULL)
+    if (m_savedBits == NULL || m_picture.m_pDIB == NULL ||
+        m_picture.m_pDIB->m_pBMI == NULL || m_picture.m_pDIB->m_pBits == NULL)
         return FALSE;
 
-    DWORD size = m_savedSize;
-    const DWORD* src = (const DWORD*)m_savedBits;
-    DWORD* dst = (DWORD*)m_picture.m_pDIB->m_pBits;
-
-    for (DWORD n = size >> 2; n != 0; n--)
-        *dst++ = *src++;
-
-    const BYTE* srcByte = (const BYTE*)src;
-    BYTE* dstByte = (BYTE*)dst;
-    for (size &= 3; size != 0; size--)
-        *dstByte++ = *srcByte++;
-
+    DWORD imgSize = m_picture.m_pDIB->m_pBMI->bmiHeader.biSizeImage;
+    DWORD size = (m_savedSize < imgSize) ? m_savedSize : imgSize;
+    memcpy(m_picture.m_pDIB->m_pBits, m_savedBits, size);
     return TRUE;
 }
 
@@ -378,14 +374,19 @@ BOOL CScannerPage::RestoreBackground()
 // 0x00401700
 void CScannerPage::PlotCell(int row, int col, BYTE colour)
 {
+    if (row < 0 || row >= 64 || col < 0 || col >= 48)
+        return;
     CDIB* pDIB = m_picture.m_pDIB;
-    BYTE* p = pDIB->GetPixelAddress(m_cellPos[row * 48 + col].x, m_cellPos[row * 48 + col].y);
-    int stride = (pDIB->m_pBMI->bmiHeader.biWidth + 3) & ~3;
-    p[0] = colour;
-    p[-1] = colour;
-    p[1] = colour;
-    p[-stride] = colour;
-    p[stride] = colour;
+    if (pDIB == NULL || pDIB->m_pBMI == NULL || pDIB->m_pBits == NULL)
+        return;
+    int x = m_cellPos[row * 48 + col].x;
+    int y = m_cellPos[row * 48 + col].y;
+    BYTE* p;
+    if ((p = pDIB->GetPixelAddress(x, y)) != NULL) *p = colour;
+    if ((p = pDIB->GetPixelAddress(x - 1, y)) != NULL) *p = colour;
+    if ((p = pDIB->GetPixelAddress(x + 1, y)) != NULL) *p = colour;
+    if ((p = pDIB->GetPixelAddress(x, y - 1)) != NULL) *p = colour;
+    if ((p = pDIB->GetPixelAddress(x, y + 1)) != NULL) *p = colour;
 }
 
 // Wipes the marks from the picture.
@@ -440,8 +441,15 @@ BOOL CScannerPage::LoadSettings()
 // 0x004017e0
 BOOL CScannerPage::Reload()
 {
-    if (this == NULL || m_hWnd == NULL) {
+    if (m_hWnd == NULL) {
         return TRUE;
+    }
+    // Recreate the mode-2 macro holder so its cached TARG rebinds to the
+    // newly selected creature (prevents R-HLT-21-style stale brain reads).
+    if (m_pSheet != NULL) {
+        LONG newMacro = m_pSheet->InitMacro(2, m_macro);
+        if (newMacro != 0)
+            m_macro = newMacro;
     }
     ClearActivity();
     ClearDisplay();
@@ -461,8 +469,11 @@ void CScannerPage::UpdateDisplay()
         do {
             int col = 0;
             do {
-                if (((BYTE*)m_activity)[offset + col] != 0) {
-                    PlotCell(row, col, m_colours[((BYTE*)m_activity)[offset + col]]);  // ORIGINAL BUG: value not range-checked (> 15 reads m_cellPos)
+                BYTE v = ((BYTE*)m_activity)[offset + col];
+                if (v != 0) {
+                    if (v > 15)
+                        v = 15;
+                    PlotCell(row, col, m_colours[v]);
                 }
                 col = col + 1;
             } while (col < 0x30);
@@ -482,16 +493,20 @@ BOOL CScannerPage::ReadActivity()
     if (m_scriptLoaded == 0)
         return FALSE;
     // Runs the brain query in the game; the reply text lands in the sheet's buffer.
-    if (!m_pSheet->RequestReply(m_macro))
+    if (!m_pSheet->RequestReply(m_macro) || m_pSheet->m_reply == NULL)
         return FALSE;
     ClearActivity();
     ClearPicture();
     const char* p = (const char*)m_pSheet->m_reply;
-    while (*p != '\0') {
+    while (p[0] != '\0' && p[1] != '\0' && p[2] != '\0') {
         BYTE x = (BYTE)(p[0] - '0');
         BYTE y = (BYTE)(p[1] - '0');
         BYTE v = (BYTE)(p[2] - '0');
-        ((BYTE*)m_activity)[x * 64 + y] = v;
+        if (x < 64 && y < 64) {
+            if (v > 15)
+                v = 15;
+            ((BYTE*)m_activity)[x * 64 + y] = v;
+        }
         p += 3;
     }
     return TRUE;
@@ -505,123 +520,24 @@ void CScannerPage::RedrawPicture()
 
 // Gives the macro its script: "inst,setv var0 1,endm", i.e. run instantly,
 // set variable 0 to 1, end.
-// REVIEW-QUIRK R-SCI-13: this script never runs. The macro is in mode 2,
-// where the game does not execute the script at all: it directly calls the
-// brain's Query with the macro's VAR0 and VAR1 (CMacroHolder::AskBrain), and
-// those are still 0. So the game is always asked for "what = 0", the neurons'
-// OUTPUT levels; "what = 1" (their internal STATE), which setting VAR0 to 1
-// seems meant to choose, is never used. The display works, but shows outputs.
+// REVIEW-QUIRK R-SCI-13: kept as-is for wire compatibility; the game's mode-2
+// handler (CMacroHolder::AskBrain) does not execute this script text and always
+// queries with m_vars[0] == 0 (neuron outputs).
 // 0x00401920
 BOOL CScannerPage::LoadLobeScript()
 {
-    char line[0x60];
-    char script[0x1000];
-    DWORD* pd;
-    int n;
-    UINT len;
-    UINT cnt;
-    char c;
-    const char* s;
-    const char* sEnd;
-    char* d;
-    char* dEnd;
-
     if (m_macro == 0) {
         m_scriptLoaded = FALSE;
         return FALSE;
     }
 
-    // Inlined memset: clear line (96 bytes) and script (4096 bytes) to zeros.
-    line[0] = '\0';
-    pd = (DWORD*)(line + 1);
-    for (n = 0x17; n != 0; n--) {
-        *pd = 0;
-        pd++;
+    char script[0x1000] = "";
+    int n = _snprintf(script, sizeof(script), "inst,setv var0 %d,endm", 1);
+    if (n < 0 || n >= (int)sizeof(script)) {
+        m_scriptLoaded = FALSE;
+        return FALSE;
     }
-    *(WORD*)pd = 0;
-    *((BYTE*)pd + 2) = 0;
-
-    script[0] = '\0';
-    pd = (DWORD*)(script + 1);
-    for (n = 0x3ff; n != 0; n--) {
-        *pd = 0;
-        pd++;
-    }
-    *(WORD*)pd = 0;
-    *((BYTE*)pd + 2) = 0;
-
-    wsprintf(script, "inst,");
-    wsprintf(line, "setv var0 %d,", 1);
-
-    // strcat(script, line)
-    len = 0xffffffff;
-    s = line;
-    do {
-        sEnd = s;
-        if (len == 0) break;
-        len--;
-        sEnd = s + 1;
-        c = *s;
-        s = sEnd;
-    } while (c != '\0');
-    len = ~len;
-    n = -1;
-    d = script;
-    do {
-        dEnd = d;
-        if (n == 0) break;
-        n--;
-        dEnd = d + 1;
-        c = *d;
-        d = dEnd;
-    } while (c != '\0');
-    s = sEnd - len;
-    d = dEnd - 1;
-    for (cnt = len >> 2; cnt != 0; cnt--) {
-        *(DWORD*)d = *(const DWORD*)s;
-        s += 4;
-        d += 4;
-    }
-    for (cnt = len & 3; cnt != 0; cnt--) {
-        *d = *s;
-        s++;
-        d++;
-    }
-
-    // strcat(script, "endm")
-    len = 0xffffffff;
-    s = "endm";
-    do {
-        sEnd = s;
-        if (len == 0) break;
-        len--;
-        sEnd = s + 1;
-        c = *s;
-        s = sEnd;
-    } while (c != '\0');
-    len = ~len;
-    n = -1;
-    d = script;
-    do {
-        dEnd = d;
-        if (n == 0) break;
-        n--;
-        dEnd = d + 1;
-        c = *d;
-        d = dEnd;
-    } while (c != '\0');
-    s = sEnd - len;
-    d = dEnd - 1;
-    for (cnt = len >> 2; cnt != 0; cnt--) {
-        *(DWORD*)d = *(const DWORD*)s;
-        s += 4;
-        d += 4;
-    }
-    for (cnt = len & 3; cnt != 0; cnt--) {
-        *d = *s;
-        s++;
-        d++;
-    }
+    script[sizeof(script) - 1] = '\0';
 
     m_scriptLoaded = m_pSheet->LoadScript(m_macro, script);
     return m_scriptLoaded;
@@ -646,7 +562,7 @@ BOOL CScannerPage::OnSetActive()
 // 0x00401a50
 void CScannerPage::OnTimer(UINT nIDEvent)
 {
-    if (this == NULL || m_hWnd == NULL) {
+    if (m_hWnd == NULL) {
         StopTimer();
         return;
     }

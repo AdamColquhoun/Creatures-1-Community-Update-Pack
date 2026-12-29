@@ -60,10 +60,12 @@ CScore::CScore()
 }
 
 // Adds amount to counter index. A death (index 2) also takes one off "alive" (3).
-// No range check: index must be 0..4. Always returns TRUE.
+// Always returns TRUE (FALSE if index is out of range).
 // 0x00406d30
 BOOL CScore::Add(int index, int amount)
 {
+    if (index < 0 || index >= 5)
+        return FALSE;
     m_values[index] += amount;
     if (index == 2) {
         m_values[3]--;
@@ -71,15 +73,13 @@ BOOL CScore::Add(int index, int amount)
     return TRUE;
 }
 
-// Returns counter index.
-// REVIEW-QUIRK R-GE-06: the index == 4 test is pointless, both branches return
-// m_values[index]. Dead code, harmless.
+// Returns counter index (0 if out of range).
+// FIXED (R-GE-06): removed dead index == 4 branch and added bounds check.
 // 0x00406d60
 int CScore::Get(int index)
 {
-    if (index == 4) {
-        return m_values[4];
-    }
+    if (index < 0 || index >= 5)
+        return 0;
     return m_values[index];
 }
 

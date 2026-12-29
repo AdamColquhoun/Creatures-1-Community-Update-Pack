@@ -245,17 +245,20 @@ int SimpleObject::GetHeight()
 
 // Called after the object's creation script: in normal play (no special privileges) the object is put
 // back into free movement and dropped onto the floor of the room it is in; then the initialise message is
-// posted. Like Object::Initialise it clears the edit object (see R-GC-39).
+// posted.
 // 0x0040d340
 void SimpleObject::Initialise()
 {
-    g_freeObject = NULL;
+    // FIXED (R-GC-39): only clear g_freeObject if it refers to this object.
+    if (g_freeObject == this) {
+        g_freeObject = NULL;
+    }
     if (g_app->m_privileges == 0) {
         m_movementStatus = 0;
     }
     RecalcLimits();
     PostObjectMessage(this, this, 8, 0, 0, 0);
-    if (g_app->m_privileges == 0) {
+    if (g_app->m_privileges == 0 && m_entity != NULL && m_entity->m_gallery != NULL) {
         MoveToAndRedraw(m_entity->m_x,
                         m_limits.bottom - m_entity->m_gallery->m_images[m_entity->m_pose].m_height);
     }
@@ -325,7 +328,10 @@ void SimpleObject::Update()
 // 0x0040d710
 void SimpleObject::HandleActivate1(Message* message)
 {
-    if ((message->m_from->m_classifier & 0xff000000) == 0x04000000 &&
+    if (message == NULL)
+        return;
+    if (message->m_from != NULL &&
+        (message->m_from->m_classifier & 0xff000000) == 0x04000000 &&
         (m_value22 == 1 || !(m_creatureFlags & 1))) {
         StimulateCreature(this, message->m_from, 0);
         return;
@@ -338,7 +344,10 @@ void SimpleObject::HandleActivate1(Message* message)
 // 0x0040d760
 void SimpleObject::HandleActivate2(Message* message)
 {
-    if ((message->m_from->m_classifier & 0xff000000) == 0x04000000 &&
+    if (message == NULL)
+        return;
+    if (message->m_from != NULL &&
+        (message->m_from->m_classifier & 0xff000000) == 0x04000000 &&
         (m_value22 == 2 || !(m_creatureFlags & 2))) {
         StimulateCreature(this, message->m_from, 0);
         return;
@@ -351,7 +360,10 @@ void SimpleObject::HandleActivate2(Message* message)
 // 0x0040d7b0
 void SimpleObject::HandleDeactivate(Message* message)
 {
-    if ((message->m_from->m_classifier & 0xff000000) == 0x04000000 &&
+    if (message == NULL)
+        return;
+    if (message->m_from != NULL &&
+        (message->m_from->m_classifier & 0xff000000) == 0x04000000 &&
         (m_value22 == 0 || (m_creatureFlags & 4) == 0)) {
         StimulateCreature(this, message->m_from, 0);
         return;
@@ -364,7 +376,8 @@ void SimpleObject::HandleDeactivate(Message* message)
 // 0x0040d800
 void SimpleObject::HandleHit(Message* message)
 {
-    if ((message->m_from->m_classifier & 0xff000000) == 0x04000000) {
+    if (message != NULL && message->m_from != NULL &&
+        (message->m_from->m_classifier & 0xff000000) == 0x04000000) {
         StimulateCreature(this, message->m_from, 0);
     }
 }
@@ -374,8 +387,9 @@ void SimpleObject::HandleHit(Message* message)
 // 0x0040d9e0
 int SimpleObject::GetActivePose(int part, int unused)
 {
-    // REVIEW-BUG R-GC-41: m_value22 can be set to any byte by CAOS (ACTV), but only states 0-2 exist: a larger
-    // value reads past the three entries (into m_creatureFlags and the next object in memory).
+    // FIXED (R-GC-41): range-check m_value22 (only states 0-2 exist in m_statePoses).
+    if (m_value22 >= 3)
+        return -1;
     return (char)m_statePoses[m_value22];
 }
 
@@ -457,8 +471,9 @@ void SimpleObject::SetBasePose(BYTE pose, int part)
 // 0x0040e1b0
 void SimpleObject::SetStatePoses(int set, BYTE creatureFlags)
 {
-    // REVIEW-BUG R-GC-42: set is not range-checked; there are only 5 sets, so a larger value from a script copies
-    // whatever bytes follow the table.
+    // FIXED (R-GC-42): range-check set against the 5 entries in g_statePoseSets.
+    if (set < 0 || set >= 5)
+        return;
     for (int i = 0; i < 3; i++) {
         m_statePoses[i] = g_statePoseSets[set][i];
     }
@@ -493,6 +508,8 @@ void SimpleObject::UpdateSound()
 // 0x0040d830
 void SimpleObject::HandlePickup(Message* message)
 {
+    if (message == NULL || message->m_from == NULL)
+        return;
     if (g_pointerTool != message->m_from || (m_attributes & 2) == 0) {
         if ((message->m_from->m_classifier & 0xff000000) == 0x04000000) {
             if ((m_attributes & 1) != 0) {
@@ -697,6 +714,11 @@ void SimpleObject::Drop(Object* from)
 // 0x0040df50
 void SimpleObject::FollowCarrier()
 {
+    if (m_carrier == NULL || (m_carrier->m_classifier & 0xff000000) != 0x04000000) {
+        m_movementStatus = 0;
+        m_carrier = NULL;
+        return;
+    }
     RECT before, after, both;
     int x, y, plane;
 

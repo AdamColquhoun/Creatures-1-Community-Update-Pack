@@ -26,6 +26,9 @@
 #include "soundmanager.h"
 #include "sfcdoc.h"
 
+void PurgeMessages(Object* object);
+void ResetKeyboardFocus();
+
 // RE_CLASS(Object)
 // RE_HOOK(CreateObject, 0x0040a780)
 // RE_HOOK(GetRuntimeClass, 0x0040a820)
@@ -300,15 +303,24 @@ Object::Object(int fileId, int index, int count, BOOL locked)
     m_gallery = CGallery::Get(fileId, index, count, locked);
 }
 
-// Stops the object's sound, releases its sprite gallery and removes it from the object list.
+// Stops the object's sound, releases its sprite gallery, purges queued messages and removes it from the object list.
 // 0x0040c210
 Object::~Object()
 {
-    // REVIEW-QUIRK R-GC-38: the sound handle is passed as StopSound's "fade" flag, so the sound fades out if its
-    // handle is not 0 and stops abruptly if it is 0. Harmless, but clearly not what was meant.
+    // FIXED (R-GC-38): pass FALSE as StopSound's fade flag instead of m_soundHandle.
     if (m_soundHandle >= 0) {
-        StopSound(m_soundHandle);
+        StopSound(FALSE);
     }
+    if (g_keyboardFocus == this) {
+        g_keyboardFocus = NULL;
+    }
+    if (g_freeObject == this) {
+        g_freeObject = NULL;
+    }
+    if (g_pointer == this) {
+        g_pointer = NULL;
+    }
+    PurgeMessages(this);
     if (m_gallery != NULL) {
         m_gallery->Release();
     }
@@ -327,9 +339,11 @@ void Object::AddToList()
 // 0x0040c2b0
 void Object::Initialise()
 {
-    // REVIEW-QUIRK R-GC-39: initialising ANY object clears the object held for editing (g_freeObject), even
-    // when the two are unrelated.
-    g_freeObject = NULL;
+    // FIXED (R-GC-39): only clear g_freeObject when it is this object (so initialising another object does not
+    // drop the player's current edit object).
+    if (g_freeObject == this) {
+        g_freeObject = NULL;
+    }
     RecalcLimits();
     PostObjectMessage(this, this, 8, 0, 0, 0);
 }
@@ -350,6 +364,8 @@ void Object::RemoveFromList()
 // 0x0040c360
 void Object::HandleMessage(Message* message)
 {
+    if (message == NULL)
+        return;
     switch (message->m_type) {
     case 0:
         HandleActivate1(message);
@@ -506,15 +522,30 @@ void Object::RecalcLimits()
         m_limits.bottom = 0x7fff;
         break;
     case 3:
-        // REVIEW-BUG R-GC-40: statuses 3 and 4 use m_carrier without checking it; an object left in status 3 / 4
-        // with no carrier (e.g. after its carrier was deleted and ForgetReferences cleared it) crashes here.
-        ((Vehicle*)m_carrier)->GetCabinRect(&m_limits);
+        // FIXED (R-GC-40): guard m_carrier != NULL before calling GetCabinRect or reading m_limits.
+        if (m_carrier != NULL) {
+            ((Vehicle*)m_carrier)->GetCabinRect(&m_limits);
+        } else {
+            m_movementStatus = 0;
+            m_limits.left = 0;
+            m_limits.top = 0;
+            m_limits.right = 0x20a0;
+            m_limits.bottom = 0x4b0;
+        }
         break;
     case 4:
-        m_limits.left = m_carrier->m_limits.left;
-        m_limits.top = m_carrier->m_limits.top;
-        m_limits.right = m_carrier->m_limits.right;
-        m_limits.bottom = m_carrier->m_limits.bottom;
+        if (m_carrier != NULL) {
+            m_limits.left = m_carrier->m_limits.left;
+            m_limits.top = m_carrier->m_limits.top;
+            m_limits.right = m_carrier->m_limits.right;
+            m_limits.bottom = m_carrier->m_limits.bottom;
+        } else {
+            m_movementStatus = 0;
+            m_limits.left = 0;
+            m_limits.top = 0;
+            m_limits.right = 0x20a0;
+            m_limits.bottom = 0x4b0;
+        }
         break;
     }
     if (g_freeObject == this) {
@@ -537,12 +568,16 @@ BOOL Object::FireScript(DWORD event, Object* from, BOOL force)
 // 0x0040cc70
 char* Object::SetAnimation(char* text, int part)
 {
-    char* p;
-    do {
-        p = text;
-        text = p + 1;
-    } while (*p != ']');
-    return p + 2;
+    if (text == NULL)
+        return NULL;
+    while (*text != ']' && *text != '\0')
+        text++;
+    if (*text == ']') {
+        text++;
+        if (*text != '\0')
+            text++;
+    }
+    return text;
 }
 
 // Default: there is never an animation in progress.
@@ -701,8 +736,12 @@ void Object::Kill()
     if (this == g_freeObject) {
         g_freeObject = NULL;
     }
+    if (this == g_keyboardFocus) {
+        ResetKeyboardFocus();
+    }
     g_eventBar->RemoveObject(this, TRUE);
     Macro::KillOwnedBy(this);
+    PurgeMessages(this);
     // Temporary limits big enough (16704 x 2400) to allow the move below the world.
     RECT limits = {0, 0, 0x4140, 0x960};
     m_limits = limits;
@@ -810,6 +849,12 @@ void Object::GetSoundLevels(int* volume, int* pan)
 
     int dy = y - (bottom + top) / 2;
     int width = right - left;
+    int height = bottom - top;
+    if (width <= 0 || height <= 0) {
+        *pan = 0;
+        *volume = 0;
+        return;
+    }
 
     // Pan grows with the distance: a whole view width away from the middle gives half pan (5000); clamped.
     int p = (dx * 5000) / width;
@@ -835,13 +880,13 @@ void Object::GetSoundLevels(int* volume, int* pan)
         dx = dx + (left - right) / 2;
     }
 
-    if (dy < (bottom - top) / 2) {
+    if (dy < height / 2) {
         dy = 0;
     } else {
         dy = dy + (top - bottom) / 2;
     }
 
-    int v = (dy * -10000) / (bottom - top) - (dx * 10000) / width;
+    int v = (dy * -10000) / height - (dx * 10000) / width;
     *volume = v;
     if (v < -10000) {
         *volume = -10000;
@@ -920,6 +965,8 @@ void Object::UpdateSound()
 // 0x0040cb80
 Bubble* Object::ShowBubble(char* text, int arg2, int style)
 {
+    if (g_view == NULL || g_view->m_worldWnd == NULL)
+        return NULL;
     int left = g_view->m_worldWnd->m_viewRect.left;
     int right = g_view->m_worldWnd->m_viewRect.right;
     return new Bubble(this, arg2, text, style, GetX() <= left + (right - left) / 2);

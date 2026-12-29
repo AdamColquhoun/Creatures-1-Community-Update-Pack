@@ -17,6 +17,7 @@
 // and ~CString funclets (MFC40 ordinal 706 on the by-value name: 0x0040d4da, 0x0040d5bb, 0x0040d76f, 0x0040d8f0; on the copies made for
 // the inner calls: 0x0040d5a9, 0x0040d755, 0x0040d75d) and the copy itself (CString(const CString&), ordinal 481, thunk 0x00410c56).
 #include <windows.h>
+#include <stdio.h>
 #include <string.h>
 #include "registryhandler.h"
 
@@ -66,358 +67,118 @@ CRegistryHandler::CRegistryHandler()
     m_company = NULL;
     m_product = NULL;
     m_version = NULL;
+    m_hMachine = NULL;
+    m_hUser = NULL;
 }
 
-// Destructor: closes both key handles (even if they were never opened) and
-// frees the name copies.
+// Destructor: closes any open key handles and frees the name copies.
 // 0x0040ce40
 CRegistryHandler::~CRegistryHandler()
 {
-    RegCloseKey(m_hMachine);
-    RegCloseKey(m_hUser);
-    if (m_company != NULL)
+    if (m_hMachine != NULL) {
+        RegCloseKey(m_hMachine);
+        m_hMachine = NULL;
+    }
+    if (m_hUser != NULL) {
+        RegCloseKey(m_hUser);
+        m_hUser = NULL;
+    }
+    if (m_company != NULL) {
         delete[] m_company;
-    if (m_product != NULL)
+        m_company = NULL;
+    }
+    if (m_product != NULL) {
         delete[] m_product;
-    if (m_version != NULL)
+        m_product = NULL;
+    }
+    if (m_version != NULL) {
         delete[] m_version;
+        m_version = NULL;
+    }
+}
+
+// Helper: copy a C string into a newly allocated buffer (NULL-safe).
+static char* RegDupString(LPCSTR src)
+{
+    if (src == NULL)
+        return NULL;
+    size_t len = strlen(src) + 1;
+    char* copy = new char[len];
+    if (copy != NULL)
+        memcpy(copy, src, len);
+    return copy;
 }
 
 // Opens the key under both roots: creates it under HKEY_CURRENT_USER (full
-// access) and opens the existing one under HKEY_LOCAL_MACHINE (read only).
-// Returns TRUE only if both worked; then the accessors become usable.
+// access) and opens the existing one under HKEY_LOCAL_MACHINE (KEY_ALL_ACCESS,
+// falling back to KEY_READ). Returns TRUE only if both worked.
 // 0x0040cef0
 BOOL CRegistryHandler::Open(LPCSTR company, LPCSTR product, LPCSTR version)
 {
-    char c;
-    const char* s;
-    const char* t;
-    char* d;
-    char* e;
-    unsigned int n;
-    unsigned int w;
-    int k;
+    if (m_hMachine != NULL) {
+        RegCloseKey(m_hMachine);
+        m_hMachine = NULL;
+    }
+    if (m_hUser != NULL) {
+        RegCloseKey(m_hUser);
+        m_hUser = NULL;
+    }
+    if (m_company != NULL) {
+        delete[] m_company;
+        m_company = NULL;
+    }
+    if (m_product != NULL) {
+        delete[] m_product;
+        m_product = NULL;
+    }
+    if (m_version != NULL) {
+        delete[] m_version;
+        m_version = NULL;
+    }
+    m_valid = FALSE;
+
+    if (company == NULL || product == NULL || version == NULL)
+        return FALSE;
+
+    m_company = RegDupString(company);
+    m_product = RegDupString(product);
+    m_version = RegDupString(version);
+
+    if (m_company == NULL || m_product == NULL || m_version == NULL)
+        return FALSE;
+
     char key[128];
-    DWORD disposition;
+    int n = _snprintf(key, sizeof(key), "SOFTWARE\\%s\\%s\\%s", m_company, m_product, m_version);
+    if (n < 0 || n >= (int)sizeof(key))
+        return FALSE;
+    key[sizeof(key) - 1] = '\0';
 
-    // Each of the three blocks below is an inlined "m_x = new char[strlen(x)+1];
-    // strcpy(m_x, x)". The strlen loop counts n down from 0xffffffff, so ~n is
-    // the length including the terminating zero; the copy then moves 4 bytes at a
-    // time and finally the 0-3 remaining bytes.
-    // ---- m_company ----
-    n = 0xffffffff;
-    s = company;
-    do {
-        if (n == 0) break;
-        n = n - 1;
-        c = *s;
-        s = s + 1;
-    } while (c != '\0');
-    m_company = new char[~n];
-    d = m_company;
-    if (d != NULL) {
-        n = 0xffffffff;
-        do {
-            t = company;
-            if (n == 0) break;
-            n = n - 1;
-            t = company + 1;
-            c = *company;
-            company = t;
-        } while (c != '\0');
-        n = ~n;
-        t = t - n;
-        for (w = n >> 2; w != 0; w = w - 1) {
-            *(unsigned int*)d = *(const unsigned int*)t;
-            t = t + 4;
-            d = d + 4;
-        }
-        for (n = n & 3; n != 0; n = n - 1) {
-            *d = *t;
-            t = t + 1;
-            d = d + 1;
-        }
+    DWORD disposition = 0;
+    LONG userStatus = RegCreateKeyExA(HKEY_CURRENT_USER, key, 0, (LPSTR)"", REG_OPTION_NON_VOLATILE,
+                                      KEY_ALL_ACCESS, NULL, &m_hUser, &disposition);
+    if (userStatus != ERROR_SUCCESS)
+        m_hUser = NULL;
+
+    LONG machStatus = RegOpenKeyExA(HKEY_LOCAL_MACHINE, key, 0, KEY_ALL_ACCESS, &m_hMachine);
+    if (machStatus != ERROR_SUCCESS) {
+        m_hMachine = NULL;
+        machStatus = RegOpenKeyExA(HKEY_LOCAL_MACHINE, key, 0, KEY_READ, &m_hMachine);
+        if (machStatus != ERROR_SUCCESS)
+            m_hMachine = NULL;
     }
 
-    // ---- m_product ----
-    n = 0xffffffff;
-    s = product;
-    do {
-        if (n == 0) break;
-        n = n - 1;
-        c = *s;
-        s = s + 1;
-    } while (c != '\0');
-    m_product = new char[~n];
-    d = m_product;
-    if (d != NULL) {
-        n = 0xffffffff;
-        do {
-            t = product;
-            if (n == 0) break;
-            n = n - 1;
-            t = product + 1;
-            c = *product;
-            product = t;
-        } while (c != '\0');
-        n = ~n;
-        t = t - n;
-        for (w = n >> 2; w != 0; w = w - 1) {
-            *(unsigned int*)d = *(const unsigned int*)t;
-            t = t + 4;
-            d = d + 4;
-        }
-        for (n = n & 3; n != 0; n = n - 1) {
-            *d = *t;
-            t = t + 1;
-            d = d + 1;
-        }
+    if (userStatus == ERROR_SUCCESS && machStatus == ERROR_SUCCESS) {
+        m_valid = TRUE;
+        return TRUE;
     }
 
-    // ---- m_version ----
-    n = 0xffffffff;
-    s = version;
-    do {
-        if (n == 0) break;
-        n = n - 1;
-        c = *s;
-        s = s + 1;
-    } while (c != '\0');
-    m_version = new char[~n];
-    d = m_version;
-    if (d != NULL) {
-        n = 0xffffffff;
-        do {
-            t = version;
-            if (n == 0) break;
-            n = n - 1;
-            t = version + 1;
-            c = *version;
-            version = t;
-        } while (c != '\0');
-        n = ~n;
-        t = t - n;
-        for (w = n >> 2; w != 0; w = w - 1) {
-            *(unsigned int*)d = *(const unsigned int*)t;
-            t = t + 4;
-            d = d + 4;
-        }
-        for (n = n & 3; n != 0; n = n - 1) {
-            *d = *t;
-            t = t + 1;
-            d = d + 1;
-        }
+    if (m_hUser != NULL) {
+        RegCloseKey(m_hUser);
+        m_hUser = NULL;
     }
-
-    // Build "SOFTWARE\company\product\version" in key[128] (no length check:
-    // see the ORIGINAL QUIRK in the header).
-    if (m_company != NULL && m_product != NULL && m_version != NULL) {
-        // strcpy(key, "SOFTWARE\\")
-        n = 0xffffffff;
-        s = "SOFTWARE\\";
-        do {
-            t = s;
-            if (n == 0) break;
-            n = n - 1;
-            t = s + 1;
-            c = *s;
-            s = t;
-        } while (c != '\0');
-        n = ~n;
-        s = t - n;
-        d = key;
-        for (w = n >> 2; w != 0; w = w - 1) {
-            *(unsigned int*)d = *(const unsigned int*)s;
-            s = s + 4;
-            d = d + 4;
-        }
-        for (n = n & 3; n != 0; n = n - 1) {
-            *d = *s;
-            s = s + 1;
-            d = d + 1;
-        }
-
-        // strcat(key, m_company)
-        n = 0xffffffff;
-        s = m_company;
-        do {
-            t = s;
-            if (n == 0) break;
-            n = n - 1;
-            t = s + 1;
-            c = *s;
-            s = t;
-        } while (c != '\0');
-        n = ~n;
-        k = -1;
-        s = key;
-        do {
-            e = (char*)s;
-            if (k == 0) break;
-            k = k - 1;
-            e = (char*)s + 1;
-            c = *s;
-            s = e;
-        } while (c != '\0');
-        s = t - n;
-        d = e - 1;
-        for (w = n >> 2; w != 0; w = w - 1) {
-            *(unsigned int*)d = *(const unsigned int*)s;
-            s = s + 4;
-            d = d + 4;
-        }
-        for (n = n & 3; n != 0; n = n - 1) {
-            *d = *s;
-            s = s + 1;
-            d = d + 1;
-        }
-
-        // strcat(key, "\\")
-        n = 0xffffffff;
-        s = "\\";
-        do {
-            t = s;
-            if (n == 0) break;
-            n = n - 1;
-            t = s + 1;
-            c = *s;
-            s = t;
-        } while (c != '\0');
-        n = ~n;
-        k = -1;
-        s = key;
-        do {
-            e = (char*)s;
-            if (k == 0) break;
-            k = k - 1;
-            e = (char*)s + 1;
-            c = *s;
-            s = e;
-        } while (c != '\0');
-        s = t - n;
-        d = e - 1;
-        for (w = n >> 2; w != 0; w = w - 1) {
-            *(unsigned int*)d = *(const unsigned int*)s;
-            s = s + 4;
-            d = d + 4;
-        }
-        for (n = n & 3; n != 0; n = n - 1) {
-            *d = *s;
-            s = s + 1;
-            d = d + 1;
-        }
-
-        // strcat(key, m_product)
-        n = 0xffffffff;
-        s = m_product;
-        do {
-            t = s;
-            if (n == 0) break;
-            n = n - 1;
-            t = s + 1;
-            c = *s;
-            s = t;
-        } while (c != '\0');
-        n = ~n;
-        k = -1;
-        s = key;
-        do {
-            e = (char*)s;
-            if (k == 0) break;
-            k = k - 1;
-            e = (char*)s + 1;
-            c = *s;
-            s = e;
-        } while (c != '\0');
-        s = t - n;
-        d = e - 1;
-        for (w = n >> 2; w != 0; w = w - 1) {
-            *(unsigned int*)d = *(const unsigned int*)s;
-            s = s + 4;
-            d = d + 4;
-        }
-        for (n = n & 3; n != 0; n = n - 1) {
-            *d = *s;
-            s = s + 1;
-            d = d + 1;
-        }
-
-        // strcat(key, "\\")
-        n = 0xffffffff;
-        s = "\\";
-        do {
-            t = s;
-            if (n == 0) break;
-            n = n - 1;
-            t = s + 1;
-            c = *s;
-            s = t;
-        } while (c != '\0');
-        n = ~n;
-        k = -1;
-        s = key;
-        do {
-            e = (char*)s;
-            if (k == 0) break;
-            k = k - 1;
-            e = (char*)s + 1;
-            c = *s;
-            s = e;
-        } while (c != '\0');
-        s = t - n;
-        d = e - 1;
-        for (w = n >> 2; w != 0; w = w - 1) {
-            *(unsigned int*)d = *(const unsigned int*)s;
-            s = s + 4;
-            d = d + 4;
-        }
-        for (n = n & 3; n != 0; n = n - 1) {
-            *d = *s;
-            s = s + 1;
-            d = d + 1;
-        }
-
-        // strcat(key, m_version)
-        n = 0xffffffff;
-        s = m_version;
-        do {
-            t = s;
-            if (n == 0) break;
-            n = n - 1;
-            t = s + 1;
-            c = *s;
-            s = t;
-        } while (c != '\0');
-        n = ~n;
-        k = -1;
-        s = key;
-        do {
-            e = (char*)s;
-            if (k == 0) break;
-            k = k - 1;
-            e = (char*)s + 1;
-            c = *s;
-            s = e;
-        } while (c != '\0');
-        s = t - n;
-        d = e - 1;
-        for (w = n >> 2; w != 0; w = w - 1) {
-            *(unsigned int*)d = *(const unsigned int*)s;
-            s = s + 4;
-            d = d + 4;
-        }
-        for (n = n & 3; n != 0; n = n - 1) {
-            *d = *s;
-            s = s + 1;
-            d = d + 1;
-        }
-
-        if (RegCreateKeyExA(HKEY_CURRENT_USER, key, 0, (LPSTR)"", REG_OPTION_NON_VOLATILE,
-                            KEY_ALL_ACCESS, NULL, &m_hUser, &disposition) == ERROR_SUCCESS &&
-            RegOpenKeyExA(HKEY_LOCAL_MACHINE, key, 0, KEY_READ, &m_hMachine) == ERROR_SUCCESS) {
-            m_valid = TRUE;
-            return TRUE;
-        }
+    if (m_hMachine != NULL) {
+        RegCloseKey(m_hMachine);
+        m_hMachine = NULL;
     }
     return FALSE;
 }
@@ -427,328 +188,51 @@ BOOL CRegistryHandler::Open(LPCSTR company, LPCSTR product, LPCSTR version)
 // 0x0040d170
 BOOL CRegistryHandler::OpenUser(LPCSTR company, LPCSTR product, LPCSTR version)
 {
+    if (m_hMachine != NULL) {
+        RegCloseKey(m_hMachine);
+        m_hMachine = NULL;
+    }
+    if (m_hUser != NULL) {
+        RegCloseKey(m_hUser);
+        m_hUser = NULL;
+    }
+    if (m_company != NULL) {
+        delete[] m_company;
+        m_company = NULL;
+    }
+    if (m_product != NULL) {
+        delete[] m_product;
+        m_product = NULL;
+    }
+    if (m_version != NULL) {
+        delete[] m_version;
+        m_version = NULL;
+    }
+    m_valid = FALSE;
+
+    if (company == NULL || product == NULL || version == NULL)
+        return FALSE;
+
+    m_company = RegDupString(company);
+    m_product = RegDupString(product);
+    m_version = RegDupString(version);
+
+    if (m_company == NULL || m_product == NULL || m_version == NULL)
+        return FALSE;
+
     char key[128];
-    DWORD disposition;
-    char c;
-    unsigned int n;
-    unsigned int len;
-    int m;
-    const char* s;
-    const char* src;
-    char* dst;
-    char* e;
+    int n = _snprintf(key, sizeof(key), "SOFTWARE\\%s\\%s\\%s", m_company, m_product, m_version);
+    if (n < 0 || n >= (int)sizeof(key))
+        return FALSE;
+    key[sizeof(key) - 1] = '\0';
 
-    // Same inlined strlen + new + strcpy pattern as in Open, three times.
-    // m_company = copy of company
-    n = 0xffffffff;
-    s = company;
-    do {
-        if (n == 0) break;
-        n--;
-        c = *s++;
-    } while (c != '\0');
-    dst = (char*)operator new(~n);
-    m_company = dst;
-    if (dst != NULL) {
-        n = 0xffffffff;
-        do {
-            src = company;
-            if (n == 0) break;
-            n--;
-            src = company + 1;
-            c = *company;
-            company = src;
-        } while (c != '\0');
-        len = ~n;
-        src = src - len;
-        for (n = len >> 2; n != 0; n--) {
-            *(DWORD*)dst = *(const DWORD*)src;
-            src += 4;
-            dst += 4;
-        }
-        for (n = len & 3; n != 0; n--) {
-            *dst = *src;
-            src++;
-            dst++;
-        }
+    DWORD disposition = 0;
+    if (RegCreateKeyExA(HKEY_CURRENT_USER, key, 0, (LPSTR)"", REG_OPTION_NON_VOLATILE,
+                        KEY_ALL_ACCESS, NULL, &m_hUser, &disposition) == ERROR_SUCCESS) {
+        m_valid = TRUE;
+        return TRUE;
     }
-
-    // m_product = copy of product
-    n = 0xffffffff;
-    s = product;
-    do {
-        if (n == 0) break;
-        n--;
-        c = *s++;
-    } while (c != '\0');
-    dst = (char*)operator new(~n);
-    m_product = dst;
-    if (dst != NULL) {
-        n = 0xffffffff;
-        do {
-            src = product;
-            if (n == 0) break;
-            n--;
-            src = product + 1;
-            c = *product;
-            product = src;
-        } while (c != '\0');
-        len = ~n;
-        src = src - len;
-        for (n = len >> 2; n != 0; n--) {
-            *(DWORD*)dst = *(const DWORD*)src;
-            src += 4;
-            dst += 4;
-        }
-        for (n = len & 3; n != 0; n--) {
-            *dst = *src;
-            src++;
-            dst++;
-        }
-    }
-
-    // m_version = copy of version
-    n = 0xffffffff;
-    s = version;
-    do {
-        if (n == 0) break;
-        n--;
-        c = *s++;
-    } while (c != '\0');
-    dst = (char*)operator new(~n);
-    m_version = dst;
-    if (dst != NULL) {
-        n = 0xffffffff;
-        do {
-            src = version;
-            if (n == 0) break;
-            n--;
-            src = version + 1;
-            c = *version;
-            version = src;
-        } while (c != '\0');
-        len = ~n;
-        src = src - len;
-        for (n = len >> 2; n != 0; n--) {
-            *(DWORD*)dst = *(const DWORD*)src;
-            src += 4;
-            dst += 4;
-        }
-        for (n = len & 3; n != 0; n--) {
-            *dst = *src;
-            src++;
-            dst++;
-        }
-    }
-
-    // Same "SOFTWARE\company\product\version" key building as in Open.
-    if (m_company != NULL && m_product != NULL && m_version != NULL) {
-        // strcpy(key, "SOFTWARE\\")
-        n = 0xffffffff;
-        s = "SOFTWARE\\";
-        do {
-            src = s;
-            if (n == 0) break;
-            n--;
-            src = s + 1;
-            c = *s;
-            s = src;
-        } while (c != '\0');
-        len = ~n;
-        src = src - len;
-        dst = key;
-        for (n = len >> 2; n != 0; n--) {
-            *(DWORD*)dst = *(const DWORD*)src;
-            src += 4;
-            dst += 4;
-        }
-        for (n = len & 3; n != 0; n--) {
-            *dst = *src;
-            src++;
-            dst++;
-        }
-
-        // strcat(key, m_company)
-        n = 0xffffffff;
-        s = m_company;
-        do {
-            src = s;
-            if (n == 0) break;
-            n--;
-            src = s + 1;
-            c = *s;
-            s = src;
-        } while (c != '\0');
-        len = ~n;
-        m = -1;
-        s = key;
-        do {
-            e = (char*)s;
-            if (m == 0) break;
-            m--;
-            e = (char*)s + 1;
-            c = *s;
-            s = e;
-        } while (c != '\0');
-        src = src - len;
-        dst = e - 1;
-        for (n = len >> 2; n != 0; n--) {
-            *(DWORD*)dst = *(const DWORD*)src;
-            src += 4;
-            dst += 4;
-        }
-        for (n = len & 3; n != 0; n--) {
-            *dst = *src;
-            src++;
-            dst++;
-        }
-
-        // strcat(key, "\\")
-        n = 0xffffffff;
-        s = "\\";
-        do {
-            src = s;
-            if (n == 0) break;
-            n--;
-            src = s + 1;
-            c = *s;
-            s = src;
-        } while (c != '\0');
-        len = ~n;
-        m = -1;
-        s = key;
-        do {
-            e = (char*)s;
-            if (m == 0) break;
-            m--;
-            e = (char*)s + 1;
-            c = *s;
-            s = e;
-        } while (c != '\0');
-        src = src - len;
-        dst = e - 1;
-        for (n = len >> 2; n != 0; n--) {
-            *(DWORD*)dst = *(const DWORD*)src;
-            src += 4;
-            dst += 4;
-        }
-        for (n = len & 3; n != 0; n--) {
-            *dst = *src;
-            src++;
-            dst++;
-        }
-
-        // strcat(key, m_product)
-        n = 0xffffffff;
-        s = m_product;
-        do {
-            src = s;
-            if (n == 0) break;
-            n--;
-            src = s + 1;
-            c = *s;
-            s = src;
-        } while (c != '\0');
-        len = ~n;
-        m = -1;
-        s = key;
-        do {
-            e = (char*)s;
-            if (m == 0) break;
-            m--;
-            e = (char*)s + 1;
-            c = *s;
-            s = e;
-        } while (c != '\0');
-        src = src - len;
-        dst = e - 1;
-        for (n = len >> 2; n != 0; n--) {
-            *(DWORD*)dst = *(const DWORD*)src;
-            src += 4;
-            dst += 4;
-        }
-        for (n = len & 3; n != 0; n--) {
-            *dst = *src;
-            src++;
-            dst++;
-        }
-
-        // strcat(key, "\\")
-        n = 0xffffffff;
-        s = "\\";
-        do {
-            src = s;
-            if (n == 0) break;
-            n--;
-            src = s + 1;
-            c = *s;
-            s = src;
-        } while (c != '\0');
-        len = ~n;
-        m = -1;
-        s = key;
-        do {
-            e = (char*)s;
-            if (m == 0) break;
-            m--;
-            e = (char*)s + 1;
-            c = *s;
-            s = e;
-        } while (c != '\0');
-        src = src - len;
-        dst = e - 1;
-        for (n = len >> 2; n != 0; n--) {
-            *(DWORD*)dst = *(const DWORD*)src;
-            src += 4;
-            dst += 4;
-        }
-        for (n = len & 3; n != 0; n--) {
-            *dst = *src;
-            src++;
-            dst++;
-        }
-
-        // strcat(key, m_version)
-        n = 0xffffffff;
-        s = m_version;
-        do {
-            src = s;
-            if (n == 0) break;
-            n--;
-            src = s + 1;
-            c = *s;
-            s = src;
-        } while (c != '\0');
-        len = ~n;
-        m = -1;
-        s = key;
-        do {
-            e = (char*)s;
-            if (m == 0) break;
-            m--;
-            e = (char*)s + 1;
-            c = *s;
-            s = e;
-        } while (c != '\0');
-        src = src - len;
-        dst = e - 1;
-        for (n = len >> 2; n != 0; n--) {
-            *(DWORD*)dst = *(const DWORD*)src;
-            src += 4;
-            dst += 4;
-        }
-        for (n = len & 3; n != 0; n--) {
-            *dst = *src;
-            src++;
-            dst++;
-        }
-
-        if (RegCreateKeyExA(HKEY_CURRENT_USER, key, 0, (LPSTR)"", REG_OPTION_NON_VOLATILE,
-                            KEY_ALL_ACCESS, NULL, &m_hUser, &disposition) == ERROR_SUCCESS) {
-            m_valid = TRUE;
-            return TRUE;
-        }
-    }
+    m_hUser = NULL;
     return FALSE;
 }
 
@@ -757,12 +241,13 @@ BOOL CRegistryHandler::OpenUser(LPCSTR company, LPCSTR product, LPCSTR version)
 // 0x0040d3e0
 BOOL CRegistryHandler::Query(BOOL machine, LPCSTR name, BYTE* data, DWORD size)
 {
-    if (!m_valid) {
+    if (!m_valid || data == NULL)
         return FALSE;
-    }
-    DWORD cb = size;
     HKEY key = machine ? m_hMachine : m_hUser;
-    DWORD type;
+    if (key == NULL)
+        return FALSE;
+    DWORD cb = size;
+    DWORD type = 0;
     return RegQueryValueExA(key, name, NULL, &type, data, &cb) == ERROR_SUCCESS;
 }
 
@@ -770,12 +255,13 @@ BOOL CRegistryHandler::Query(BOOL machine, LPCSTR name, BYTE* data, DWORD size)
 // 0x0040d440
 BOOL CRegistryHandler::QueryByName(BOOL machine, CString name, BYTE* data, DWORD size)
 {
-    if (!m_valid)
+    if (!m_valid || data == NULL)
         return FALSE;
-
-    DWORD cb = size;
     HKEY key = machine ? m_hMachine : m_hUser;
-    DWORD type;
+    if (key == NULL)
+        return FALSE;
+    DWORD cb = size;
+    DWORD type = 0;
     return RegQueryValueExA(key, (LPCSTR)name, NULL, &type, data, &cb) == ERROR_SUCCESS;
 }
 
@@ -808,46 +294,39 @@ BOOL CRegistryHandler::QueryPoint(BOOL machine, LPCSTR name, POINT* value)
     return Query(machine, name, (BYTE*)value, 8);
 }
 
-// Reads a string value into buffer. If it is missing (or too long for the
-// buffer) the default is written to the registry and copied into buffer.
-// REVIEW-QUIRK R-SCI-10: with machine = TRUE the "write the default back"
-// step goes to the HKEY_LOCAL_MACHINE key, which Open opened read-only, so it
-// always fails silently (only the copy into the buffer happens). This is the
-// case for "Main Directory" in CPropSheet::GetMainDirectory.
+// Reads a string value into buffer. If it is missing, the default is written
+// to the registry (when writable) and copied boundedly into buffer. Does not
+// overwrite the stored value on ERROR_MORE_DATA.
 // 0x0040d600
 void CRegistryHandler::GetString(BOOL machine, LPCSTR name, char* buffer, DWORD size, LPCSTR def)
 {
-    if (m_valid != 0) {
-        if (Query(machine, name, (BYTE*)buffer, size) == 0) {
-            SetString(machine, name, def);
-
-            // Inlined strcpy(buffer, def): no check against "size".
-            DWORD count = 0xffffffff;
-            const char* src = def;
-            const char* p;
-            char c;
-            do {
-                p = src;
-                if (count == 0) break;
-                count = count - 1;
-                p = src + 1;
-                c = *src;
-                src = p;
-            } while (c != '\0');
-
-            count = ~count;
-            p = p - count;
-            for (DWORD n = count >> 2; n != 0; n = n - 1) {
-                *(DWORD*)buffer = *(const DWORD*)p;
-                p = p + 4;
-                buffer = buffer + 4;
-            }
-            for (count = count & 3; count != 0; count = count - 1) {
-                *buffer = *p;
-                p = p + 1;
-                buffer = buffer + 1;
-            }
-        }
+    if (buffer == NULL || size == 0)
+        return;
+    if (!m_valid) {
+        lstrcpynA(buffer, def != NULL ? def : "", size);
+        return;
+    }
+    HKEY key = machine ? m_hMachine : m_hUser;
+    if (key == NULL) {
+        lstrcpynA(buffer, def != NULL ? def : "", size);
+        return;
+    }
+    DWORD cb = size;
+    DWORD type = 0;
+    LONG status = RegQueryValueExA(key, name, NULL, &type, (BYTE*)buffer, &cb);
+    if (status == ERROR_SUCCESS) {
+        buffer[size - 1] = '\0';
+        return;
+    }
+    if (status == ERROR_MORE_DATA) {
+        buffer[size - 1] = '\0';
+        return;
+    }
+    if (def != NULL) {
+        SetString(machine, name, def);
+        lstrcpynA(buffer, def, size);
+    } else {
+        buffer[0] = '\0';
     }
 }
 
@@ -855,64 +334,96 @@ void CRegistryHandler::GetString(BOOL machine, LPCSTR name, char* buffer, DWORD 
 // 0x0040d670
 void CRegistryHandler::GetInt(BOOL machine, LPCSTR name, int* value, int def)
 {
-    if (m_valid) {
-        if (!QueryInt(machine, name, value)) {
-            SetInt(machine, name, def);
-            *value = def;
-        }
+    if (value == NULL)
+        return;
+    if (!m_valid) {
+        *value = def;
+        return;
     }
+    HKEY key = machine ? m_hMachine : m_hUser;
+    if (key == NULL) {
+        *value = def;
+        return;
+    }
+    DWORD cb = 4;
+    DWORD type = 0;
+    LONG status = RegQueryValueExA(key, name, NULL, &type, (BYTE*)value, &cb);
+    if (status == ERROR_SUCCESS)
+        return;
+    if (status == ERROR_MORE_DATA) {
+        *value = def;
+        return;
+    }
+    SetInt(machine, name, def);
+    *value = def;
 }
 
 // Reads an integer by CString name; if missing, stores and returns the default.
 // 0x0040d6b0
 void CRegistryHandler::GetIntByName(BOOL machine, CString name, int* value, int def)
 {
-    if (m_valid) {
-        if (!QueryIntByName(machine, CString(name), value)) {
-            SetIntByName(machine, CString(name), def);
-            *value = def;
-        }
+    if (value == NULL)
+        return;
+    if (!m_valid) {
+        *value = def;
+        return;
     }
+    HKEY key = machine ? m_hMachine : m_hUser;
+    if (key == NULL) {
+        *value = def;
+        return;
+    }
+    DWORD cb = 4;
+    DWORD type = 0;
+    LONG status = RegQueryValueExA(key, (LPCSTR)name, NULL, &type, (BYTE*)value, &cb);
+    if (status == ERROR_SUCCESS)
+        return;
+    if (status == ERROR_MORE_DATA) {
+        *value = def;
+        return;
+    }
+    SetIntByName(machine, CString(name), def);
+    *value = def;
 }
 
 // Reads a POINT; if missing, stores and returns the default.
 // 0x0040d780
 void CRegistryHandler::GetPoint(BOOL machine, LPCSTR name, POINT* value, const POINT* def)
 {
-    if (m_valid) {
-        if (!QueryPoint(machine, name, value)) {
-            SetPoint(machine, name, def);
-            *value = *def;
-        }
+    if (value == NULL || def == NULL)
+        return;
+    if (!m_valid) {
+        *value = *def;
+        return;
     }
+    HKEY key = machine ? m_hMachine : m_hUser;
+    if (key == NULL) {
+        *value = *def;
+        return;
+    }
+    DWORD cb = 8;
+    DWORD type = 0;
+    LONG status = RegQueryValueExA(key, name, NULL, &type, (BYTE*)value, &cb);
+    if (status == ERROR_SUCCESS)
+        return;
+    if (status == ERROR_MORE_DATA) {
+        *value = *def;
+        return;
+    }
+    SetPoint(machine, name, def);
+    *value = *def;
 }
 
 // Writes a string value (REG_SZ), including its terminating zero.
 // 0x0040d7d0
 BOOL CRegistryHandler::SetString(BOOL machine, LPCSTR name, LPCSTR value)
 {
-    if (!m_valid) {
+    if (!m_valid || value == NULL)
         return FALSE;
-    }
-    HKEY key;
-    if (machine == 0) {
-        key = m_hUser;
-    } else {
-        key = m_hMachine;
-    }
-    // Inlined strlen: ~remaining is the length including the zero.
-    DWORD remaining = 0xffffffff;
-    const char* p = value;
-    char c;
-    do {
-        if (remaining == 0) {
-            break;
-        }
-        remaining = remaining - 1;
-        c = *p;
-        p = p + 1;
-    } while (c != '\0');
-    LONG status = RegSetValueExA(key, name, 0, REG_SZ, (const BYTE*)value, ~remaining);
+    HKEY key = machine ? m_hMachine : m_hUser;
+    if (key == NULL)
+        return FALSE;
+    LONG status = RegSetValueExA(key, name, 0, REG_SZ, (const BYTE*)value, (DWORD)strlen(value) + 1);
     return status == ERROR_SUCCESS;
 }
 
@@ -920,10 +431,11 @@ BOOL CRegistryHandler::SetString(BOOL machine, LPCSTR name, LPCSTR value)
 // 0x0040d820
 BOOL CRegistryHandler::SetInt(BOOL machine, LPCSTR name, int value)
 {
-    if (!m_valid) {
+    if (!m_valid)
         return FALSE;
-    }
     HKEY key = machine ? m_hMachine : m_hUser;
+    if (key == NULL)
+        return FALSE;
     return RegSetValueExA(key, name, 0, REG_DWORD, (const BYTE*)&value, 4) == ERROR_SUCCESS;
 }
 
@@ -931,13 +443,11 @@ BOOL CRegistryHandler::SetInt(BOOL machine, LPCSTR name, int value)
 // 0x0040d860
 BOOL CRegistryHandler::SetIntByName(BOOL machine, CString name, int value)
 {
-    // `name` is a by-value CString: the compiler-generated unwind funclet
-    // 0x0040d8f0 (_dtor_SetIntByName_name) destroys it on both return paths,
-    // so no explicit destructor call is written here.
-    if (!m_valid) {
+    if (!m_valid)
         return FALSE;
-    }
     HKEY key = machine ? m_hMachine : m_hUser;
+    if (key == NULL)
+        return FALSE;
     return RegSetValueExA(key, (LPCSTR)name, 0, REG_DWORD, (const BYTE*)&value, 4) == ERROR_SUCCESS;
 }
 
@@ -945,10 +455,11 @@ BOOL CRegistryHandler::SetIntByName(BOOL machine, CString name, int value)
 // 0x0040d900
 BOOL CRegistryHandler::SetPoint(BOOL machine, LPCSTR name, const POINT* value)
 {
-    if (!m_valid) {
+    if (!m_valid || value == NULL)
         return FALSE;
-    }
     HKEY key = machine ? m_hMachine : m_hUser;
+    if (key == NULL)
+        return FALSE;
     return RegSetValueExA(key, name, 0, REG_BINARY, (const BYTE*)value, 8) == ERROR_SUCCESS;
 }
 

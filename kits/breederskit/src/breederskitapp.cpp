@@ -30,6 +30,7 @@
 // g_soundManager; RegisterTool returns TRUE whatever SetString returns; ExitInstance leaves m_sheet pointing at the deleted sheet. No
 // uninitialised reads.
 #include <windows.h>
+#include <stdio.h>
 #include "breederskitapp.h"
 #include "sexsheet.h"
 #include "registryhandler.h"
@@ -130,17 +131,23 @@ BOOL CBreedersKitApp::InitInstance()
     if (sheet == NULL)
         return FALSE;
 
-    if (!sheet->CreateSexSheet())
+    if (!sheet->CreateSexSheet()) {
+        delete sheet;
+        m_sheet = NULL;
+        m_pMainWnd = NULL;
         return FALSE;
+    }
 
     if (g_soundManager == NULL)
         g_soundManager = new SoundManager;
 
-    // Keep up to 64 sounds loaded in memory.
-    g_soundManager->SetCacheSize(64);
-    // 0x6274696b is the four letters "kitb" stored little-endian: the sound file name of the kit's tune.
-    // -1000 is the DirectSound volume (-10 dB, quieter than full), 0 the pan (centre), TRUE = loop forever.
-    g_soundManager->Play(0x6274696b, &m_music, -1000, 0, TRUE);
+    if (g_soundManager != NULL) {
+        // Keep up to 64 sounds loaded in memory.
+        g_soundManager->SetCacheSize(64);
+        // 0x6274696b is the four letters "kitb" stored little-endian: the sound file name of the kit's tune.
+        // -1000 is the DirectSound volume (-10 dB, quieter than full), 0 the pan (centre), TRUE = loop forever.
+        g_soundManager->Play(0x6274696b, &m_music, -1000, 0, TRUE);
+    }
     return TRUE;
 }
 
@@ -148,7 +155,7 @@ BOOL CBreedersKitApp::InitInstance()
 // 0x004057d0
 void CBreedersKitApp::StopMusic()
 {
-    if (m_music != -1) {
+    if (g_soundManager != NULL && m_music != -1) {
         g_soundManager->Stop(m_music, FALSE);
         m_music = -1;
     }
@@ -158,9 +165,8 @@ void CBreedersKitApp::StopMusic()
 // 0x00405800
 void CBreedersKitApp::PlayMusic()
 {
-    // REVIEW-QUIRK R-BRK-01: no "already playing" test, unlike StopMusic. If two resume events arrived
-    // without a pause between them, a second copy of the tune would start and the first one's handle would
-    // be overwritten in m_music, so StopMusic could never stop it.
+    if (g_soundManager == NULL || m_music != -1)
+        return;
     g_soundManager->Play(0x6274696b, &m_music, -1000, 0, TRUE);
 }
 
@@ -180,12 +186,15 @@ BOOL CBreedersKitApp::RegisterTool()
     description.LoadString(0x75);
 
     char name[96];
-    char value[192];
+    char value[512];
     // Breeder's Kit is tool number 5 among the kits.
-    wsprintf(name, "Tool%d", 5);
-    wsprintf(value, "%s|%s|%s|%d", "Sex.OLE", (LPCSTR)title, (LPCSTR)description, 5);
-    registry.SetString(FALSE, name, value);
-    return TRUE;
+    int n = _snprintf(name, sizeof(name), "Tool%d", 5);
+    if (n < 0 || n >= (int)sizeof(name))
+        name[sizeof(name) - 1] = '\0';
+    n = _snprintf(value, sizeof(value), "%s|%s|%s|%d", "Sex.OLE", (LPCSTR)title, (LPCSTR)description, 5);
+    if (n < 0 || n >= (int)sizeof(value))
+        value[sizeof(value) - 1] = '\0';
+    return registry.SetString(FALSE, name, value);
 }
 
 // Creates the 12-pixel-high, 6-pixel-wide "MS Sans Serif" font the pages use.
@@ -200,24 +209,24 @@ BOOL CBreedersKitApp::CreateAppFont()
 // 0x004059a0
 int CBreedersKitApp::ExitInstance()
 {
-    // (The second NULL test is redundant: it is what "delete" compiles to.)
     if (g_soundManager != NULL) {
         if (m_music != -1) {
             g_soundManager->Stop(m_music, FALSE);
+            m_music = -1;
         }
-        if (g_soundManager != NULL) {
-            delete g_soundManager;
-        }
+        delete g_soundManager;
         g_soundManager = NULL;
     }
     if (m_font.GetSafeHandle() != NULL) {
         m_font.DeleteObject();
     }
     if (m_sheet != NULL) {
-        m_sheet->DestroyWindow();
-        if (m_sheet != NULL) {
-            delete m_sheet;
+        if (m_pMainWnd == m_sheet) {
+            m_pMainWnd = NULL;
         }
+        m_sheet->DestroyWindow();
+        delete m_sheet;
+        m_sheet = NULL;
     }
     return CWinApp::ExitInstance();
 }

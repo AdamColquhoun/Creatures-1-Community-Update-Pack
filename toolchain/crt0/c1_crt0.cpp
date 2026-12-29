@@ -125,8 +125,8 @@ extern "C" void WinMainCRTStartup(void)
         while (*cmd > ' ') cmd++;
     }
     while (*cmd != 0 && *cmd <= ' ') cmd++;
-    STARTUPINFOA si;
-    si.dwFlags = 0;
+    STARTUPINFOA si = {0};
+    si.cb = sizeof(si);
     GetStartupInfoA(&si);
     int result = WinMain(GetModuleHandleA(NULL), NULL, (LPSTR)cmd,
                          (si.dwFlags & STARTF_USESHOWWINDOW) ? si.wShowWindow : SW_SHOWDEFAULT);
@@ -137,10 +137,16 @@ extern "C" void __std_terminate(void) { terminate(); }
 
 extern "C" void __cdecl c1_DowngradeFuncInfo(DWORD* funcInfo)
 {
+    if (funcInfo == NULL) return;
+    DWORD magic = funcInfo[0];
+    if (magic == 0x19930520) return;
+    DWORD base = magic & 0x1fffffff;
+    if (base != 0x19930521 && base != 0x19930522) return;
     DWORD old;
-    VirtualProtect(funcInfo, 4, PAGE_READWRITE, &old);
-    funcInfo[0] = 0x19930520;
-    VirtualProtect(funcInfo, 4, old, &old);
+    if (VirtualProtect(funcInfo, 4, PAGE_READWRITE, &old)) {
+        funcInfo[0] = 0x19930520;
+        VirtualProtect(funcInfo, 4, old, &old);
+    }
 }
 
 __asm__(

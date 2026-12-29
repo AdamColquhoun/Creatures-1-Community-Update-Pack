@@ -39,17 +39,18 @@ CWeightFont::CWeightFont()
 // 0x00401c10
 CWeightFont::~CWeightFont()
 {
-    // "this != NULL" is a compiler artefact (always true here).
-    if (this != NULL && m_hObject != NULL)
+    if (m_hObject != NULL)
         DeleteObject();
 }
 
 // Creates the font: height in pixels, width = half of it, boldness from the
-// table (weight must be 0-4, not checked), style bits 2 / 4 / 8 = italic /
-// underline / strike-out, and the given pitch, family and face name. The
-// extra 4 in the pitch-and-family byte asks for a TrueType font.
+// table (weight 0-4), style bits 2 / 4 / 8 = italic / underline / strike-out,
+// and the given pitch, family and face name. The extra 4 in the
+// pitch-and-family byte asks for a TrueType font.
 // 0x00401c80
 BOOL CWeightFont::Create(int height, BYTE weight, BYTE style, BYTE pitch, BYTE family, LPCSTR face)
 {
+    if (weight >= 5)
+        return FALSE;
     return Attach(::CreateFont(height, height >> 1, 0, 0, m_weights[weight], (BYTE)(style & 2), (BYTE)(style & 4), (BYTE)(style & 8), ANSI_CHARSET, OUT_TT_PRECIS, CLIP_TT_ALWAYS, PROOF_QUALITY, (BYTE)(pitch | family | 4), face));
 }

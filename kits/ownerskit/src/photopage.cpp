@@ -41,6 +41,9 @@
 #ifndef OFN_EXPLORER
 #define OFN_EXPLORER 0x80000  // commdlg.h (not in behavior-test/fake_win/windows.h)
 #endif
+#ifndef OFN_NOCHANGEDIR
+#define OFN_NOCHANGEDIR 0x00000008
+#endif
 extern "C" char* __cdecl _getcwd(char* buffer, int maxlen);  // MSVCRT40 (direct.h)
 extern "C" int __cdecl _chdir(const char* dirname);          // MSVCRT40 (direct.h)
 
@@ -146,11 +149,15 @@ const AFX_MSGMAP* CPhotoPage::GetMessageMap() const
 CPhotoPage::CPhotoPage() : CPropertyPage(CPhotoPage::IDD), m_initialized(FALSE)
 {
     m_pSheet = NULL;
+    m_unknownAc = 0;
     m_macro = 0;
     m_scriptOk = FALSE;
     m_changed = FALSE;
+    memset(m_cwd, 0, sizeof(m_cwd));
     m_pFont = NULL;
     m_pPhoto = NULL;
+    m_paused = FALSE;
+    m_active = FALSE;
     m_index = 0;
     m_photos.SetSize(0, 4);
     m_description = "";
@@ -218,8 +225,9 @@ BOOL CPhotoPage::OnInitDialog()
     InitPage();
     m_initialized = TRUE;
     LoadSettings();
-    // Remembered so OnSavePhoto can come back here after the file dialog moved elsewhere.
-    _getcwd(m_cwd, 0x60);
+    // Remembered so OnSavePhoto can come back here (m_cwd stays 0x60 for ABI; OnSavePhoto also saves MAX_PATH).
+    memset(m_cwd, 0, sizeof(m_cwd));
+    _getcwd(m_cwd, sizeof(m_cwd));
     m_deleteButton.AutoLoad(0x42b, this);
     m_saveButton.AutoLoad(0x42a, this);
     m_takeButton.AutoLoad(0x42c, this);
@@ -246,11 +254,12 @@ void CPhotoPage::OnPaint()
     m_prevButton.Invalidate(FALSE);
     m_dateFrame.Invalidate(FALSE);
     m_edit.Invalidate(FALSE);
-    GetDlgItem(0x45e)->Invalidate(FALSE);
-    GetDlgItem(0x45f)->Invalidate(FALSE);
-    GetDlgItem(0x460)->Invalidate(FALSE);
-    GetDlgItem(0x461)->Invalidate(FALSE);
-    GetDlgItem(0x462)->Invalidate(FALSE);
+    // Only the English dialog template has button label controls 0x45e..0x462; check for NULL.
+    for (int id = 0x45e; id <= 0x462; id++) {
+        CWnd* pItem = GetDlgItem(id);
+        if (pItem != NULL)
+            pItem->Invalidate(FALSE);
+    }
     Default();
 }
 
@@ -346,16 +355,26 @@ int CPhotoPage::LoadAlbum()
     if (!m_pSheet->LoadScript(m_macro, "dde: getb monk"))
         return 0;
 
-    if (!m_pSheet->RequestReply(m_macro))
+    if (!m_pSheet->RequestReply(m_macro) || m_pSheet->m_reply == NULL)
         return 0;
 
     {
         CRegistryHandler registry;
         char directory[MAX_PATH];
-        registry.Open("Gameware Development", "Creatures 1", "1.0");
-        // (Main Directory read from HKCU, not HKLM: see R-OWN-03 in ownersheet.cpp.)
-        registry.GetString(FALSE, "Main Directory", directory, sizeof(directory), "");
+        memset(directory, 0, sizeof(directory));
+        // Fix R-OWN-03: read "Main Directory" from HKLM first (with HKCU fallback) into a zeroed MAX_PATH buffer.
+        if (registry.Open("Gameware Development", "Creatures 1", "1.0")) {
+            if (!registry.Query(TRUE, "Main Directory", (BYTE*)directory, sizeof(directory) - 1) || directory[0] == '\0') {
+                registry.Query(FALSE, "Main Directory", (BYTE*)directory, sizeof(directory) - 1);
+            }
+            directory[sizeof(directory) - 1] = '\0';
+        }
         m_albumPath = directory;
+        if (!m_albumPath.IsEmpty()) {
+            char last = m_albumPath[m_albumPath.GetLength() - 1];
+            if (last != '\\' && last != '/')
+                m_albumPath += "\\";
+        }
         m_albumPath += (LPCSTR)m_pSheet->m_reply;
     }
     m_albumPath += ".Photo Album";
@@ -363,26 +382,30 @@ int CPhotoPage::LoadAlbum()
     CFile file;
     if (!file.Open(m_albumPath, CFile::modeRead, NULL))
     {
+        m_index = 0;
         ShowPhoto();
         return 0;
     }
 
     CArchive ar(&file, CArchive::load, 0x1000, NULL);
-    WORD count;
+    WORD count = 0;
     ar >> count;
-    for (int i = 0; i < count; i++)
+    for (int i = 0; i < (int)count; i++)
     {
         CPhotoItem* item = new CPhotoItem;
-        if (item == NULL)
+        if (item == NULL) {
+            ar.Close();
+            file.Close();
             return 0;
+        }
         item->Serialize(ar);
         AddPhoto(item);
     }
     ar.Close();
     file.Close();
-    // REVIEW-QUIRK R-OWN-05: m_index is not reset for the new album. It is kept from the previous
-    // norn (and from the last session, via the registry), so if this album has fewer photos the
-    // blank page is shown even though photos exist, until the player presses NEXT / PREV.
+    // Fix R-OWN-05: clamp m_index when loading another creature's shorter album (or stale registry value).
+    if (m_index < 0 || m_index >= m_photos.GetSize())
+        m_index = 0;
     ShowPhoto();
     return 1;
 }
@@ -392,11 +415,12 @@ int CPhotoPage::LoadAlbum()
 // 0x00403430
 BOOL CPhotoPage::SaveAlbum()
 {
+    if (m_albumPath.IsEmpty())
+        return TRUE;
+
     CFile file;
     CFileException e;
 
-    // (When LoadAlbum never got as far as setting m_albumPath, the empty name fails here and the
-    // player sees a file error box, e.g. when the page closes.)
     if (!file.Open(m_albumPath, CFile::modeCreate | CFile::modeWrite, &e)) {
         e.ReportError(0, 0);
         return FALSE;
@@ -449,26 +473,30 @@ void CPhotoPage::SaveDescription()
     }
 }
 
-// Shows photo number m_index, or the blank-page sprite if m_index is past the last photo.
-// REVIEW-BUG R-OWN-07: the photo's own description and date are never copied into the page's
-// m_description / m_date before UpdateData(FALSE) (Funeral Kit's version of this function does
-// copy them). So the date box is always empty, a description typed for one photo is saved into
-// that photo but never shown again, and while browsing the description box keeps showing the
-// last text typed, whichever photo is on screen; editing it then stores that text into the
-// photo now shown.
+// Shows photo number m_index, or the blank-page sprite if m_index is out of range.
+// Fix R-OWN-07: copy the photo's saved description and date into m_description / m_date
+// (matching Funeral Kit) so saved descriptions and dates are displayed instead of overwritten.
 // 0x00403680
 void CPhotoPage::ShowPhoto()
 {
-    if (m_index > m_photos.GetSize() - 1) {
+    if (m_index < 0 || m_index >= m_photos.GetSize()) {
+        m_pPhoto = NULL;
+        m_description.Empty();
+        m_date.Empty();
+        m_changed = FALSE;
         // The photo area inside "photograph.bmp": top-left (62, 32), bottom-right (182, 172).
         POINT pos = {0x3e, 0x20};
         RECT rect = {0x3e, 0x20, 0xb6, 0xac};
         m_blank.Draw(m_picture.m_pDIB, FALSE, &pos, &rect);
         m_picture.Draw(NULL, 0, 0);
+        UpdateData(FALSE);
         return;
     }
     m_pPhoto = (CPhotoItem*)m_photos[m_index];
     if (m_pPhoto != NULL) {
+        m_description = (LPCSTR)m_pPhoto->m_description;
+        m_date = (LPCSTR)m_pPhoto->m_date;
+        m_changed = FALSE;
         DrawPhoto();
         UpdateData(FALSE);
     }
@@ -535,29 +563,23 @@ void CPhotoPage::OnTakePhoto()
 
     SaveDescription();
 
-    // 3 x 4 KB of local buffers: the compiler emits a stack probe (_chkstk) for this function.
-    char script[0x1000] = "";
-    char pict[0x1000] = "";
-    char unused[0x1000];
-
-    wsprintf(script, "inst,");
-    strcat(script, "dde: panc,");
-    wsprintf(pict, "dde: pict", unused);
-    strcat(script, pict);
     // " x|" + byte 0x8c: width 120 ('x'), a separator, height 140 (0x8c). The ',' of ",endm"
     // that follows is the separator after the height.
-    strcat(script, " x|\x8c");
-    strcat(script, ",endm");
+    static const char kTakePhotoScript[] = "inst,dde: panc,dde: pict x|\x8c,endm";
 
-    if (RunScript(script) && !m_pSheet->RequestReply(m_macro))
-        return;
-
-    LPCSTR reply = (LPCSTR)m_pSheet->m_reply;
-    if (*reply == '\0')
+    LPCSTR reply = NULL;
+    for (int attempt = 0; attempt < 3; attempt++)
     {
-        RetakePhoto();
-        return;
+        if (!RunScript(kTakePhotoScript) || !m_pSheet->RequestReply(m_macro))
+            return;
+
+        reply = (LPCSTR)m_pSheet->m_reply;
+        if (reply != NULL && *reply != '\0')
+            break;
     }
+
+    if (reply == NULL || *reply == '\0')
+        return;
 
     CPhotoItem* item = new CPhotoItem;
     if (item == NULL)
@@ -568,10 +590,14 @@ void CPhotoPage::OnTakePhoto()
         m_index = m_photos.GetSize() - 1;
         ShowPhoto();
     }
+    else
+    {
+        delete item;
+    }
     CFile::Remove(reply);
 }
 
-// Tries the photo again; only called by OnTakePhoto when the game's reply was empty.
+// Tries the photo again; kept for ABI/symbol compatibility.
 // 0x00403a90
 void CPhotoPage::RetakePhoto()
 {
@@ -585,6 +611,8 @@ void CPhotoPage::OnDeletePhoto()
 {
     if (m_paused || m_pPhoto == NULL)
         return;
+    if (m_index < 0 || m_index >= m_photos.GetSize())
+        return;
 
     CString text;
     text.LoadString(0x78);
@@ -594,7 +622,7 @@ void CPhotoPage::OnDeletePhoto()
     delete m_pPhoto;
     m_photos.RemoveAt(m_index);
     m_pPhoto = NULL;
-    if (m_index > m_photos.GetSize() - 1)
+    if (m_index >= m_photos.GetSize())
         m_index = 0;
 
     if (m_photos.GetSize() != 0) {
@@ -637,29 +665,36 @@ void CPhotoPage::OnSavePhoto()
 {
     if (m_paused == FALSE && m_pPhoto != NULL)
     {
-        // REVIEW-BUG R-OWN-06: the file dialog may change the program's current folder (no
-        // OFN_NOCHANGEDIR), but the saved folder m_cwd is only restored after a successful save. If
-        // the player browses elsewhere and then cancels, the kit stays in that folder, and later
-        // file names that are relative to the Creatures folder ("birth.bmp", "Blank.bmp",
-        // "photograph.bmp" when a page is rebuilt) are no longer found. (Also, m_cwd holds only
-        // 96 characters: if the Creatures folder path is longer, _getcwd fails and leaves it unset.)
-        CFileDialog dialog(FALSE, "bmp", "*.bmp", OFN_EXPLORER | OFN_HIDEREADONLY | OFN_OVERWRITEPROMPT, "Bitmaps (*.bmp)|*.bmp|All files (*.*)|*.*||", this);
+        // Fix R-OWN-06: add OFN_NOCHANGEDIR, use a MAX_PATH buffer for saving/restoring CWD
+        // (preserving CPhotoPage::m_cwd at 0x60 for ABI), and ALWAYS restore CWD even on Cancel.
+        char cwd[MAX_PATH];
+        memset(cwd, 0, sizeof(cwd));
+        BOOL hasCwd = (_getcwd(cwd, sizeof(cwd)) != NULL);
+        if (!hasCwd && m_cwd[0] != '\0') {
+            lstrcpynA(cwd, m_cwd, sizeof(cwd));
+            hasCwd = TRUE;
+        }
+
+        CFileDialog dialog(FALSE, "bmp", "*.bmp",
+                           OFN_EXPLORER | OFN_HIDEREADONLY | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR,
+                           "Bitmaps (*.bmp)|*.bmp|All files (*.*)|*.*||", this);
         int result = dialog.DoModal();
         while (result == IDOK)
         {
             RECT rect = {0x3e, 0x20, 0xb6, 0xac};
             CString path = dialog.GetPathName();
-            if (path.GetLength() < 0x100)
+            if (path.GetLength() < MAX_PATH)
             {
                 CString name = TrimFileName(path);
                 m_pPhoto->Save(name, &rect);
                 name.Empty();
-                _chdir(m_cwd);
                 break;
             }
             AfxMessageBox(0x67, MB_OK, (UINT)-1);
             result = dialog.DoModal();
         }
+        if (hasCwd)
+            _chdir(cwd);
     }
 }
 
@@ -714,7 +749,9 @@ void CPhotoPage::OnNext()
         return;
     CWaitCursor wait;
     SaveDescription();
-    if (++m_index > m_photos.GetSize() - 1)
+    if (m_photos.GetSize() <= 0)
+        m_index = 0;
+    else if (++m_index >= m_photos.GetSize() || m_index < 0)
         m_index = 0;
     ShowPhoto();
     m_deleteButton.Invalidate(FALSE);
@@ -734,12 +771,10 @@ void CPhotoPage::OnPrev()
     CWaitCursor wait;
 
     SaveDescription();
-    if (--m_index < 0)
-    {
+    if (m_photos.GetSize() <= 0)
         m_index = 0;
-        if (m_photos.GetSize() - 1 >= 0)
-            m_index = m_photos.GetSize() - 1;
-    }
+    else if (--m_index < 0 || m_index >= m_photos.GetSize())
+        m_index = m_photos.GetSize() - 1;
     ShowPhoto();
     m_deleteButton.Invalidate(FALSE);
     m_saveButton.Invalidate(FALSE);

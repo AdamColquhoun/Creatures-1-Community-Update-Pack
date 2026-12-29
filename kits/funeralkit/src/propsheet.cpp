@@ -27,6 +27,7 @@
 // 0x00403660 / 0x00403670 (DoDataExchange, BeginModalState / EndModalState; all in the CPhotoPage file) and the inline ~CException
 // 0x004016a0 (scalar deleting 0x004016f0; the CDIB file) that Connect's funclet / ~COleException call.
 #include <windows.h>
+#include <stdio.h>
 #include <string.h>
 #include "propsheet.h"
 #include "soundmanager.h"
@@ -196,6 +197,8 @@ void CPropSheet::Init(CFont* font)
     m_buffer = NULL;                                // +0x22c (dword)
     m_quitCode = 0;                                 // +0x200 (BYTE)
     m_unlinked = 1;                                 // +0x218 (dword)
+    m_timerId = 0;                                  // +0x21c (R-FUN-09)
+    m_timer = 0;                                    // +0x224
     m_font = font;                                  // +0x214
     m_name.Empty();                                 // +0x20c
 }
@@ -260,12 +263,16 @@ void CPropSheet::OnDestroy()
     m_registry.SetInt(FALSE, "Page", GetActiveIndex());
 
     m_name.Empty();
-    SysFreeString((BSTR)m_buffer);
+    if (m_buffer != NULL) {
+        SysFreeString((BSTR)m_buffer);
+        m_buffer = NULL;
+    }
 
-    // See R-FUN-09 in OnInitDialog: this is the sound timer's id + 1, so the wrong timer id is killed
-    // (harmless: Windows removes a window's timers when the window is destroyed).
-    if (m_timerId != 0)
+    // R-FUN-09: kill the sound timer using the actual timer id returned by SetTimer.
+    if (m_timerId != 0) {
         KillTimer(m_timerId);
+        m_timerId = 0;
+    }
 
     CPropertySheet::OnDestroy();
 }
@@ -282,7 +289,11 @@ void CPropSheet::OnClose()
         // CAOS: INST = run the rest of the script within one game tick; APP: QUIT n = the game closes its applet
         // slot n (CloseApplet: releases its connection to this kit, which then shuts down); ENDM = end of script.
         // m_quitCode is the slot number the game sent at connection time (event class 1, code 3).
-        wsprintf(macro, "inst,app: quit %d,endm", m_quitCode);
+        int n = _snprintf(macro, sizeof(macro) - 1, "inst,app: quit %d,endm", (int)m_quitCode);
+        if (n < 0)
+            macro[sizeof(macro) - 1] = '\0';
+        else
+            macro[n] = '\0';
         SendMacro(macro);
     } else {
         WinHelp(0, HELP_QUIT);
@@ -325,13 +336,10 @@ BOOL CPropSheet::OnInitDialog()
 
     SetWindowPos(after, pos.x, pos.y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
 
-    // REVIEW-BUG R-FUN-09: m_timerId is never initialised (the object comes from new, so it is whatever the heap
-    // held, normally 0), and the post-increment means the timer is created with the OLD value while m_timerId
-    // keeps value + 1. OnTimer compares nIDEvent with m_timerId, so the test never matches and
-    // SoundManager::Update is never called from here (finished one-shot sounds are never freed; harmless for the
-    // Funeral Kit, which only plays its looping music). With m_timerId starting at 0 the timer gets id 0 and
-    // m_timerId becomes 1, which is also the id CFuneralSheet uses for its start timer.
-    m_timer = SetTimer(m_timerId++, 90, NULL);
+    // R-FUN-09: use a distinct non-zero timer id (2) so it never collides with CFuneralSheet's start timer (1),
+    // and store the actual id returned by SetTimer so OnTimer and KillTimer match.
+    m_timer = SetTimer(2, 90, NULL);
+    m_timerId = m_timer;
     return FALSE;
 }
 
@@ -353,7 +361,7 @@ void CPropSheet::OnPaint()
 // 0x00404410
 void CPropSheet::OnTimer(UINT nIDEvent)
 {
-    if (m_timerId == nIDEvent)
+    if (m_timerId != 0 && m_timerId == nIDEvent && g_soundManager != NULL)
         g_soundManager->Update();
     Default();
 }
@@ -387,6 +395,8 @@ BOOL CPropSheet::OpenLink()
 BOOL CPropSheet::QuerySubject()
 {
     char* reply = m_buffer;
+    if (reply == NULL)
+        return FALSE;
     BOOL retry;
 
     do {
@@ -432,14 +442,25 @@ void CPropSheet::QueryName()
 CString CPropSheet::GetMainDirectory()
 {
     CRegistryHandler registry;
-    if (!registry.Open("Gameware Development", "Creatures 1", "1.0"))
-        return CString("");
+    char path[MAX_PATH] = "";
 
-    // Only 96 bytes (other readers use MAX_PATH): a longer directory makes the query fail and the default is
-    // used (see R-FUN-19 in registryhandler.cpp).
-    char path[96] = "";
-    registry.GetString(TRUE, "Main Directory", path, sizeof(path), "C:\\");
-    return CString(path);
+    // R-FUN-19 / R-FUN-20: use MAX_PATH and read HKLM first with HKCU fallback without clobbering.
+    if (registry.Open("Gameware Development", "Creatures 1", "1.0")) {
+        if (!registry.Query(TRUE, "Main Directory", (BYTE*)path, sizeof(path) - 1) || path[0] == '\0') {
+            path[0] = '\0';
+            if (!registry.Query(FALSE, "Main Directory", (BYTE*)path, sizeof(path) - 1))
+                return CString("C:\\");
+        }
+        path[sizeof(path) - 1] = '\0';
+        return CString(path);
+    }
+    if (registry.OpenUser("Gameware Development", "Creatures 1", "1.0")) {
+        if (registry.Query(FALSE, "Main Directory", (BYTE*)path, sizeof(path) - 1) && path[0] != '\0') {
+            path[sizeof(path) - 1] = '\0';
+            return CString(path);
+        }
+    }
+    return CString("");
 }
 
 // Starts or attaches to the game's OLE automation object (normally "SFC.OLE"). Shows an error if it fails.
@@ -509,32 +530,12 @@ void CPropSheet::EnableAutoPause(BOOL enable)
 // 0x004048a0
 BOOL CPropSheet::LoadScript(LONG macro, LPCSTR text)
 {
-    const char* scan = text;
-    // The two loops below are an inlined strcpy(m_buffer, text): count the length including the NUL (the
-    // classic "repne scasb" idiom), then copy 4 bytes at a time and the remainder byte by byte.
-    unsigned int count = 0xffffffff;
-    char c;
-    do {
-        if (count == 0)
-            break;
-        count = count - 1;
-        c = *scan;
-        scan = scan + 1;
-    } while (c != '\0');
-    count = ~count;
-
-    const char* src = text;
-    char* dst = m_buffer;
-    for (unsigned int n = count >> 2; n != 0; n = n - 1) {
-        *(DWORD*)dst = *(const DWORD*)src;
-        src = src + 4;
-        dst = dst + 4;
-    }
-    for (unsigned int n = count & 3; n != 0; n = n - 1) {
-        *dst = *src;
-        src = src + 1;
-        dst = dst + 1;
-    }
+    if (m_buffer == NULL || text == NULL)
+        return FALSE;
+    size_t len = strlen(text);
+    if (len >= 0x1000)
+        return FALSE;
+    memcpy(m_buffer, text, len + 1);
 
     VARIANT macroVar;
     VARIANT scriptVar;
@@ -556,12 +557,17 @@ BOOL CPropSheet::LoadScript(LONG macro, LPCSTR text)
 // 0x00404930
 BOOL CPropSheet::SendMacro(LPCSTR script)
 {
+    if (m_buffer == NULL || script == NULL)
+        return FALSE;
+    size_t len = strlen(script);
+    if (len >= 0x1000)
+        return FALSE;
+
     LONG macro = InitMacro(0, 0);
     if (macro == 0)
         return FALSE;
 
-    // m_buffer is 4 KB; the only caller sends a short fixed script.
-    strcpy(m_buffer, script);
+    memcpy(m_buffer, script, len + 1);
 
     VARIANT macroVar;
     VARIANT scriptVar;
@@ -606,6 +612,8 @@ BOOL CPropSheet::RequestReply(LONG macro)
 // 0x00404a50
 BOOL CPropSheet::OnCommunicate(VARIANT* event, VARIANT* argument)
 {
+    if (event == NULL)
+        return FALSE;
     LONG code = event->lVal;
     BYTE* data = (BYTE*)&code;
 
@@ -623,6 +631,8 @@ BOOL CPropSheet::OnCommunicate(VARIANT* event, VARIANT* argument)
 // 0x00404ab0
 BOOL CPropSheet::OnEvent1(BYTE* data, VARIANT* argument)
 {
+    if (data == NULL)
+        return FALSE;
     switch (data[0]) {
     case 3:
         m_quitCode = data[1];
@@ -639,6 +649,8 @@ BOOL CPropSheet::OnEvent1(BYTE* data, VARIANT* argument)
 // 0x00404b00
 BOOL CPropSheet::OnEvent2(BYTE* data, VARIANT* argument)
 {
+    if (data == NULL)
+        return FALSE;
     switch (data[0]) {
     case 6:
         if (m_unlinked != 0)
@@ -698,9 +710,9 @@ LRESULT CPropSheet::WindowProc(UINT message, WPARAM wParam, LPARAM lParam)
                 m_ignoreActivate = FALSE;
             }
         }
-        // REVIEW-QUIRK R-FUN-11: WM_CONTEXTMENU is tested twice in this condition (harmless duplicate).
+        // R-FUN-11: removed duplicate WM_CONTEXTMENU check.
         if ((message == WM_LBUTTONDOWN || message == WM_CONTEXTMENU || message == WM_SYSCOMMAND ||
-             message == WM_MOUSEACTIVATE || message == WM_CONTEXTMENU ||
+             message == WM_MOUSEACTIVATE ||
              (message == WM_ACTIVATE && wParam == WA_CLICKACTIVE) ||
              message == WM_MOUSEMOVE) && m_activatePaused) {
             OnPauseChange();

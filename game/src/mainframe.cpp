@@ -83,11 +83,9 @@ static const AFX_MSGMAP_ENTRY CMainFrame_messageEntries[] = {
     {WM_COMMAND, CN_COMMAND, 0xe146, 0xe146, AfxSig_vv, (AFX_PMSG)&CWnd::OnHelpFinder},
     {WM_COMMAND, CN_COMMAND, 0xe145, 0xe145, AfxSig_vv, (AFX_PMSG)&CWnd::OnHelpFinder},
     {WM_COMMAND, CN_COMMAND, 0xe147, 0xe147, AfxSig_vv, (AFX_PMSG)&CWnd::OnHelpFinder},
-    // REVIEW-QUIRK R-GD-29: the applet commands cover only 0x8086..0x808f (10 slots), although the
-    // applet table has 20 slots and GetMessageString handles 20 ids. Applets in slots 10..19 would
-    // have no working menu command.
-    {WM_COMMAND, CN_COMMAND, 0x8086, 0x808f, AfxSig_vw, (AFX_PMSG)(void (CCmdTarget::*)(UINT))&CMainFrame::OnApplet},
-    {WM_COMMAND, (UINT)CN_UPDATE_COMMAND_UI, 0x8086, 0x808f, AfxSig_cmdui, (AFX_PMSG)(void (CCmdTarget::*)(CCmdUI*))&CMainFrame::OnUpdateApplet},
+    // FIXED (R-GD-29): cover all 20 applet command slots (0x8086..0x8099).
+    {WM_COMMAND, CN_COMMAND, 0x8086, 0x8099, AfxSig_vw, (AFX_PMSG)(void (CCmdTarget::*)(UINT))&CMainFrame::OnApplet},
+    {WM_COMMAND, (UINT)CN_UPDATE_COMMAND_UI, 0x8086, 0x8099, AfxSig_cmdui, (AFX_PMSG)(void (CCmdTarget::*)(CCmdUI*))&CMainFrame::OnUpdateApplet},
     {WM_TIMER, 0, 0, 0, AfxSig_vw, (AFX_PMSG)(void (CCmdTarget::*)(UINT))&CMainFrame::OnTimer},
     {0, 0, 0, 0, AfxSig_end, (AFX_PMSG)0}};
 const AFX_MSGMAP CMainFrame::messageMap = {&CMainFrame_GetBaseMessageMap, CMainFrame_messageEntries};
@@ -196,6 +194,8 @@ void CMainFrame::SetAppletState(const char* name, BYTE state)
 void CMainFrame::OnApplet(UINT nID)
 {
     int slot = nID - 0x8086;
+    if (slot < 0 || slot >= 20)
+        return;
     if (m_applets[slot].m_dispatch.m_lpDispatch != NULL) {
         CloseApplet(slot);
     } else {
@@ -215,7 +215,12 @@ void CMainFrame::OnApplet(UINT nID)
 void CMainFrame::OnUpdateApplet(CCmdUI* pCmdUI)
 {
     int nID = pCmdUI->m_nID;
-    BOOL open = m_applets[nID - 0x8086].m_dispatch.m_lpDispatch != NULL;
+    int slot = nID - 0x8086;
+    if (slot < 0 || slot >= 20) {
+        pCmdUI->Enable(FALSE);
+        return;
+    }
+    BOOL open = m_applets[slot].m_dispatch.m_lpDispatch != NULL;
     pCmdUI->SetCheck(open);
     if (m_openApplets > 3 && !open) {
         pCmdUI->Enable(FALSE);
@@ -321,9 +326,9 @@ void CMainFrame::OnTimer(UINT nIDEvent)
 // 0x0041e310
 void CMainFrame::OnLearnAllWords()
 {
-    // REVIEW-BUG R-GD-30: g_pointer is not checked and the command has no update handler, so it is
-    // always enabled; with no creature selected this calls through a NULL pointer.
-    ((Creature*)g_pointer)->LearnAllWords();
+    // FIXED (R-GD-30): guard g_pointer against NULL when no creature is selected.
+    if (g_pointer != NULL)
+        ((Creature*)g_pointer)->LearnAllWords();
 }
 
 // MFC shows the window: after that, build the Creatures menu and the Favourite Places menu.
@@ -409,11 +414,9 @@ BOOL CMainFrame::UpdateCreatureMenu()
         for (int i = 0; i < g_population.GetSize(); i++)
         {
             Creature* creature = (Creature*)g_population[i];
-            // QUIRK-3 (ORIGINAL BUG, kept): m_menuId is stored for every live norn, also past the 13 ids (0x8014..0x8020) that get a
-            // menu item below, so norn 14 on carries an id (0x8021 on; 0x8023 is also the "none" item's id) without an item.
-            creature->m_menuId = 0x8014 + i;   // +0x82f, stored unconditionally
             if ((UINT)(0x8014 + i) < 0x8021)
             {
+                creature->m_menuId = 0x8014 + i;   // +0x82f
                 // m_register.m_strings[1] at +0x807 (CString), passed as LPCSTR to CString(LPCSTR) (MFC40 ordinal 483)
                 CString text((LPCSTR)creature->m_register.m_strings[1]);  // xpvalidate F08: the original pushes m_pchData and calls CString(LPCSTR) (MFC40 #483)
                 CString label;
@@ -428,6 +431,11 @@ BOOL CMainFrame::UpdateCreatureMenu()
                     ok = ::AppendMenuA(sub->m_hMenu, MF_STRING, creature->m_menuId, text);
                 if (!ok)
                     return FALSE;
+            }
+            else
+            {
+                // FIXED (QUIRK-3): only assign menu ids for the first 13 norns (0x8014..0x8020).
+                creature->m_menuId = 0;
             }
         }
     }
@@ -459,9 +467,9 @@ void CMainFrame::LocaliseMenu()
     CMenu* menu = CMenu::FromHandle(::GetMenu(m_hWnd));
     if (!menu) {
         AfxMessageBox("Creatures could not find root menu.\n", MB_ICONEXCLAMATION, 0);
-        // As in SFCDoc::BuildFavouriteMenu (see R-GD-07), this build's exit stub returns, and the
-        // NULL menu would then be used below.
+        // FIXED (R-GD-07): return if Exit_004ead0c returns so the NULL menu is not dereferenced.
         Exit_004ead0c(1);
+        return;
     }
 
     CString text;

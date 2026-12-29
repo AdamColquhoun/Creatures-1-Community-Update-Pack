@@ -24,11 +24,12 @@ Sample::Sample()
 }
 
 // Destructor.
-// REVIEW-QUIRK R-HAT-30: the DirectSound buffer is a COM object and should be freed with Release, not
-// C++ delete. DeleteSample always releases it and clears the pointer first, so this delete never runs.
+// Fixed R-HAT-30: release the COM DirectSound buffer instead of calling C++ delete.
 // 0x00406050
 Sample::~Sample()
 {
-    if (m_buffer != NULL)
-        delete m_buffer;
+    if (m_buffer != NULL) {
+        m_buffer->Release();
+        m_buffer = NULL;
+    }
 }

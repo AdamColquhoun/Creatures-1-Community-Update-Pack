@@ -181,6 +181,8 @@ void Vehicle::GetCabinRect(RECT* rect)
     rect->right = m_cabin.right;
     rect->bottom = m_cabin.bottom;
     Entity* entity = m_parts[0].entity;
+    if (entity == NULL)
+        return;
     int x = entity->m_x;
     int y = entity->m_y;
     rect->left = rect->left + x;
@@ -194,10 +196,11 @@ void Vehicle::GetCabinRect(RECT* rect)
 // 0x0040fb50
 int Vehicle::GetDropPlane()
 {
-    // REVIEW-BUG R-GC-47: assumes the vehicle has a part 1; for a vehicle built with only one part,
-    // m_parts[1].entity is NULL and dropping an object into it crashes.
+    // FIXED (R-GC-47): check that part 0 and part 1 exist before reading their planes.
+    if (m_parts[0].entity == NULL)
+        return 0;
     int plane = m_parts[0].entity->m_plane;
-    if (plane < m_parts[1].entity->m_plane) {
+    if (m_parts[1].entity != NULL && plane < m_parts[1].entity->m_plane) {
         return plane + 5;
     }
     return plane - 5;
@@ -252,6 +255,8 @@ void Vehicle::UpdateSound()
     int y;
     int oldX;
     int oldY;
+    int colLeft;
+    int colRight;
     int groundLeft;
     int groundRight;
     int right;
@@ -321,12 +326,18 @@ void Vehicle::UpdateSound()
     attributes = m_attributes;
     if ((attributes & 0x40) == 0) {
         if ((attributes & 0x80) != 0) {
-            groundLeft = g_mapData->m_ground[x / 32];
+            colLeft = x / 32;
+            if (colLeft < 0) colLeft = 0;
+            if (colLeft >= 0x105) colLeft = 0x104;
+            groundLeft = g_mapData->m_ground[colLeft];
             right = GetWidth() + x;
             if (0x209f < right) {
                 right = right - 0x20a0;
             }
-            groundRight = g_mapData->m_ground[right / 32];
+            colRight = right / 32;
+            if (colRight < 0) colRight = 0;
+            if (colRight >= 0x105) colRight = 0x104;
+            groundRight = g_mapData->m_ground[colRight];
             bottom = GetHeight() + y;
             // The gotos are the compiler's layout of this logic: both bottom corners below the ground = landed (8);
             // only the left corner = bumped into ground rising on the left (1); only the right one = rising on the
@@ -370,16 +381,22 @@ set_top:
         }
     }
 after_bumps:
-    // Only a NEW bump stops the vehicle: it gets velocity 0 and its bump script (event 6) runs.
-    // REVIEW-QUIRK R-GC-48: because the test is "the bump flags changed", a vehicle that is restarted into the
-    // same wall or ground it is already touching has the same flags as before, so it is not stopped again and
-    // drives straight through.
-    if (m_bumps != 0 && oldBumps != m_bumps) {
-        m_velocityY = 0;
-        m_velocityX = 0;
-        SyncPosition();
-        FireScript(6, this, FALSE);
-        return;
+    // Stop when a bump flag is newly triggered OR when moving further into an active bump wall/ground.
+    // FIXED (R-GC-48): check direction of travel against active bump flags so restarting a vehicle into the
+    // same wall or ground stops it instead of letting it drive through.
+    {
+        BOOL movingIntoBump =
+            ((m_bumps & 1) && m_velocityX < 0) ||
+            ((m_bumps & 2) && m_velocityX > 0) ||
+            ((m_bumps & 4) && m_velocityY < 0) ||
+            ((m_bumps & 8) && m_velocityY > 0);
+        if (m_bumps != 0 && (oldBumps != m_bumps || movingIntoBump)) {
+            m_velocityY = 0;
+            m_velocityX = 0;
+            SyncPosition();
+            FireScript(6, this, FALSE);
+            return;
+        }
     }
 
 done_move:
@@ -410,11 +427,14 @@ done_move:
 // 0x0040ff20
 void Vehicle::HandleActivate1(Message* message)
 {
+    if (message == NULL)
+        return;
     if (m_value22 == 1) {
         StimulateCreature(this, message->m_from, 0);
         return;
     }
-    if ((message->m_from->m_classifier & 0xff000000) == 0x04000000 && m_hotspotFunctions[0] == -1) {
+    if (message->m_from != NULL &&
+        (message->m_from->m_classifier & 0xff000000) == 0x04000000 && m_hotspotFunctions[0] == -1) {
         StimulateCreature(this, message->m_from, 0);
         return;
     }
@@ -427,11 +447,14 @@ void Vehicle::HandleActivate1(Message* message)
 // 0x0040ffa0
 void Vehicle::HandleActivate2(Message* message)
 {
+    if (message == NULL)
+        return;
     if (m_value22 == 2) {
         StimulateCreature(this, message->m_from, 0);
         return;
     }
-    if ((message->m_from->m_classifier & 0xff000000) == 0x04000000 && m_hotspotFunctions[1] == -1) {
+    if (message->m_from != NULL &&
+        (message->m_from->m_classifier & 0xff000000) == 0x04000000 && m_hotspotFunctions[1] == -1) {
         StimulateCreature(this, message->m_from, 0);
         return;
     }
@@ -444,11 +467,14 @@ void Vehicle::HandleActivate2(Message* message)
 // 0x00410020
 void Vehicle::HandleDeactivate(Message* message)
 {
+    if (message == NULL)
+        return;
     if (m_value22 == 0) {
         StimulateCreature(this, message->m_from, 0);
         return;
     }
-    if ((message->m_from->m_classifier & 0xff000000) == 0x04000000 && m_hotspotFunctions[2] == -1) {
+    if (message->m_from != NULL &&
+        (message->m_from->m_classifier & 0xff000000) == 0x04000000 && m_hotspotFunctions[2] == -1) {
         StimulateCreature(this, message->m_from, 0);
         return;
     }

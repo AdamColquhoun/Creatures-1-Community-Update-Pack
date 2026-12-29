@@ -33,6 +33,7 @@
 // uninitialised reads. (Resources, not code: the German string table holds the French "Kit sant\xe9" / "Monitorage initial" for 0x72 /
 // 0x73.)
 #include <windows.h>
+#include <stdio.h>
 #include "healthkitapp.h"
 #include "healthsheet.h"
 #include "registryhandler.h"
@@ -113,20 +114,24 @@ BOOL CHealthKitApp::InitInstance()
             caption.LoadString(0x6d);
 
             CHealthSheet* sheet = new CHealthSheet(caption, &m_font, NULL, 0);
-            m_sheet = sheet;
-            m_pMainWnd = sheet;
-
             if (sheet != NULL) {
+                m_sheet = sheet;
+                m_pMainWnd = sheet;
                 if (sheet->CreateHealthSheet()) {
                     if (g_soundManager == NULL)
                         g_soundManager = new SoundManager;
 
-                    // 64 KB sample cache; then loop "kith" (the Health Kit tune) at volume -1000
-                    // (DirectSound hundredths of a decibel, i.e. 10 dB quieter), centred, looping.
-                    g_soundManager->SetCacheSize(64);
-                    g_soundManager->Play(0x6874696b, &m_music, -1000, 0, TRUE);
+                    if (g_soundManager != NULL) {
+                        // 64 KB sample cache; then loop "kith" (the Health Kit tune) at volume -1000
+                        // (DirectSound hundredths of a decibel, i.e. 10 dB quieter), centred, looping.
+                        g_soundManager->SetCacheSize(64);
+                        g_soundManager->Play(0x6874696b, &m_music, -1000, 0, TRUE);
+                    }
                     return TRUE;
                 }
+                delete sheet;
+                m_sheet = NULL;
+                m_pMainWnd = NULL;
             }
         }
     } else {
@@ -142,20 +147,19 @@ BOOL CHealthKitApp::InitInstance()
 // 0x00406a60
 void CHealthKitApp::StopMusic()
 {
-    if (m_music != -1) {
+    if (g_soundManager != NULL && m_music != -1) {
         g_soundManager->Stop(m_music, FALSE);
         m_music = -1;
     }
 }
 
-// Starts the looping background music again (called when the game is resumed).
-// Note: it does not check whether the tune is already playing; see R-HLT-02 in propsheet.cpp for a
-// sequence where it is started twice and the first copy can no longer be stopped.
-// 0x00406a90
 void CHealthKitApp::PlayMusic()
 {
-    // 0x6874696b: bytes 6b 69 74 68 = "kith" (Owner's Kit uses "kito", 0x6f74696b)
-    g_soundManager->Play(0x6874696b, &m_music, -1000, 0, TRUE);
+    // FIXED (R-HLT-02): guard against NULL sound manager and starting a duplicate looping copy.
+    if (g_soundManager != NULL && m_music == -1) {
+        // 0x6874696b: bytes 6b 69 74 68 = "kith" (Owner's Kit uses "kito", 0x6f74696b)
+        g_soundManager->Play(0x6874696b, &m_music, -1000, 0, TRUE);
+    }
 }
 
 // Writes the kit's entry into the game's registry key HKCU\SOFTWARE\Gameware Development\Creatures 1\1.0
@@ -174,11 +178,13 @@ BOOL CHealthKitApp::RegisterTool()
     description.LoadString(0x73);
 
     char name[96];
-    char value[192];
-    wsprintf(name, "Tool%d", 3);
-    wsprintf(value, "%s|%s|%s|%d", "Health.OLE", (LPCSTR)title, (LPCSTR)description, 3);
-    registry.SetString(FALSE, name, value);
-    return TRUE;
+    char value[256];
+    _snprintf(name, sizeof(name), "Tool%d", 3);
+    name[sizeof(name) - 1] = '\0';
+    int n = _snprintf(value, sizeof(value), "%s|%s|%s|%d", "Health.OLE", (LPCSTR)title, (LPCSTR)description, 3);
+    if (n < 0 || n >= (int)sizeof(value))
+        value[sizeof(value) - 1] = '\0';
+    return registry.SetString(FALSE, name, value);
 }
 
 // Creates the 12-pixel "MS Sans Serif" font that the sheet and its pages use.
@@ -203,8 +209,9 @@ int CHealthKitApp::ExitInstance()
         m_font.DeleteObject();
     if (m_sheet != NULL) {
         m_sheet->DestroyWindow();
-        if (m_sheet != NULL)
-            delete m_sheet;
+        delete m_sheet;
+        m_sheet = NULL;
+        m_pMainWnd = NULL;
     }
     return CWinApp::ExitInstance();
 }

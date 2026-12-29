@@ -26,6 +26,7 @@
 // Seek +0x30), CWnd::OnSize = Default(), CWnd::SetTimer / KillTimer / IsIconic (USER32 on m_hWnd), AfxGetApp() =
 // AfxGetModuleState()->m_pCurrentWinApp.
 #include <windows.h>
+#include <stdio.h>
 #include <string.h>
 #include "funeralsheet.h"
 #include "funeralkitapp.h"
@@ -33,6 +34,43 @@
 #include "unmarkedpage.h"
 #include "photoitem.h"
 #include "registryhandler.h"
+
+// Reads "Main Directory" from HKLM first (with HKCU fallback) and safely appends fileName.
+static BOOL BuildMainDirPath(char* out, size_t outSize, LPCSTR fileName)
+{
+    if (out == NULL || outSize == 0)
+        return FALSE;
+    out[0] = '\0';
+
+    CRegistryHandler registry;
+    if (registry.Open("Gameware Development", "Creatures 1", "1.0")) {
+        if (!registry.Query(TRUE, "Main Directory", (BYTE*)out, (DWORD)(outSize - 1)) || out[0] == '\0') {
+            out[0] = '\0';
+            if (!registry.Query(FALSE, "Main Directory", (BYTE*)out, (DWORD)(outSize - 1)))
+                out[0] = '\0';
+        }
+    } else if (registry.OpenUser("Gameware Development", "Creatures 1", "1.0")) {
+        if (!registry.Query(FALSE, "Main Directory", (BYTE*)out, (DWORD)(outSize - 1)))
+            out[0] = '\0';
+    }
+    out[outSize - 1] = '\0';
+
+    if (fileName == NULL || fileName[0] == '\0')
+        return TRUE;
+
+    size_t dirLen = strlen(out);
+    if (dirLen > 0 && out[dirLen - 1] != '\\' && out[dirLen - 1] != '/') {
+        if (dirLen + 1 >= outSize)
+            return FALSE;
+        out[dirLen++] = '\\';
+        out[dirLen] = '\0';
+    }
+    size_t nameLen = strlen(fileName);
+    if (dirLen + nameLen >= outSize)
+        return FALSE;
+    memcpy(out + dirLen, fileName, nameLen + 1);
+    return TRUE;
+}
 
 // RE_CLASS(CFuneralSheet)
 // RE_HOOK(GetRuntimeClass, 0x00407130)
@@ -152,27 +190,32 @@ int CFuneralSheet::OnCreate(LPCREATESTRUCT lpCreateStruct)
 // 0x00407490
 void CFuneralSheet::OnDestroy()
 {
+    // Sync any pending epitaph edit on the photo-album tab before saving the graveyard.
+    if (m_photoPageAdded && m_photoPage.m_hWnd != NULL && ::IsWindow(m_photoPage.m_hWnd) && m_photoPage.m_changed) {
+        m_photoPage.SaveDescription();
+    }
     // Order matters: SaveGraveyard calls each grave page's SaveGrave, which appends to the album lists, so the
     // album must be saved after it; and the pages (owning the photos) must still exist while saving.
     SaveGraveyard();
     SaveAlbum();
     for (int i = 0; i < m_unmarkedPages.GetSize(); i++) {
         CPropertyPage* page = (CPropertyPage*)m_unmarkedPages[i];
-        page->DestroyWindow();
-        if (page != NULL)
+        if (page != NULL) {
+            page->DestroyWindow();
             delete page;
+        }
     }
     for (int i = 0; i < m_gravePages.GetSize(); i++) {
         CPropertyPage* page = (CPropertyPage*)m_gravePages[i];
-        page->DestroyWindow();
-        if (page != NULL)
+        if (page != NULL) {
+            page->DestroyWindow();
             delete page;
+        }
     }
     if (m_gravePages.GetSize() != 0)
         m_gravePages.RemoveAll();
     if (m_unmarkedPages.GetSize() != 0)
         m_unmarkedPages.RemoveAll();
-    // Only forgets the pointers: SaveGraveyard normally deleted the items already (see R-FUN-27 for when not).
     m_graveItems.RemoveAll();
     CPropSheet::OnDestroy();
 }
@@ -225,42 +268,32 @@ void CFuneralSheet::StartLink()
 // 0x00407670
 BOOL CFuneralSheet::LoadAlbum()
 {
-    char album[] = "Album";
     CFile file;
-    CRegistryHandler registry;
-    char path[MAX_PATH];
+    char path[MAX_PATH] = "";
 
-    // REVIEW-BUG R-FUN-18: the result of Open is ignored. If it fails (for example the HKEY_LOCAL_MACHINE key
-    // is missing: Open needs both keys), GetString does nothing at all and path[] stays uninitialised stack
-    // memory; strcat then appends "Album" to garbage, which can run past the buffer. The same unchecked
-    // Open + GetString + strcat pattern is used by SaveAlbum, LoadGraveyard, SaveGraveyard, CPhotoPage::LoadAlbum
-    // / LoadPhotos and CGravePage::Setup / LoadRegister.
-    // REVIEW-QUIRK R-FUN-20: the data files are located with "Main Directory" from HKEY_CURRENT_USER (FALSE),
-    // while CPropSheet::GetMainDirectory (the working directory) reads it from HKEY_LOCAL_MACHINE (TRUE). If the
-    // per-user value is missing, "" is written there and the paths become relative, which still works only
-    // because the working directory was set to the machine-wide main directory.
-    registry.Open("Gameware Development", "Creatures 1", "1.0");
-    registry.GetString(FALSE, "Main Directory", path, sizeof(path), "");
-    // No separator added: the stored main directory is expected to end with a backslash.
-    strcat(path, album);
+    // R-FUN-18 / R-FUN-20: read "Main Directory" from HKLM (with HKCU fallback), bounded append.
+    if (!BuildMainDirPath(path, sizeof(path), "Album"))
+        return FALSE;
 
     // The game ships an empty (0-byte) "Album": nothing to load the first time.
-    if (!file.Open(path, CFile::modeRead) || !file.GetLength())
+    DWORD fileLen = 0;
+    if (!file.Open(path, CFile::modeRead) || (fileLen = file.GetLength()) < sizeof(DWORD))
         return FALSE;
 
     CArchive ar(&file, CArchive::load);
-    DWORD count;
+    DWORD count = 0;
     ar >> count;
 
-    CString name;
-    if ((int)count > 0)
+    // Validate count against file length (at least 4 bytes mark + 1 byte string length per entry).
+    if ((int)count > 0 && count <= (fileLen - sizeof(DWORD)) / 5)
     {
         for (int i = 0; i < (int)count; i++)
         {
-            DWORD mark;
+            DWORD mark = 0;
             ar >> mark;
             m_albumMarks.Add(mark);
         }
+        CString name;
         for (int i = 0; i < (int)count; i++)
         {
             ar >> name;
@@ -287,18 +320,20 @@ BOOL CFuneralSheet::AddToAlbum(UINT marked, CString name)
 // 0x00407950
 BOOL CFuneralSheet::SaveAlbum()
 {
-    if (m_albumMarks.GetSize() == 0)
+    int count = m_albumMarks.GetSize();
+    if (count == 0)
+        return FALSE;
+    if (m_albumNames.GetSize() < count)
+        count = m_albumNames.GetSize();
+    if (count == 0)
         return FALSE;
 
-    char album[] = "Album";
     CFile file;
     CFileException e;
-    CRegistryHandler registry;
-    char path[MAX_PATH];
+    char path[MAX_PATH] = "";
 
-    registry.Open("Gameware Development", "Creatures 1", "1.0");
-    registry.GetString(FALSE, "Main Directory", path, sizeof(path), "");
-    strcat(path, album);
+    if (!BuildMainDirPath(path, sizeof(path), "Album"))
+        return FALSE;
 
     // 0x1001 = CFile::modeCreate | CFile::modeWrite (create or truncate)
     if (!file.Open(path, 0x1001, &e)) {
@@ -308,10 +343,9 @@ BOOL CFuneralSheet::SaveAlbum()
     }
 
     CArchive ar(&file, CArchive::store, 0x1000, NULL);
-    ar << (DWORD)m_albumMarks.GetSize();
+    ar << (DWORD)count;
 
     CString name;
-    int count = m_albumMarks.GetSize();
     int i;
     for (i = 0; i < count; i++)
         ar << (DWORD)m_albumMarks[i];
@@ -351,19 +385,17 @@ BOOL CFuneralSheet::LoadGraveyard()
 {
     CFile file;
     CFileException e;
-    CRegistryHandler registry;
-    char path[264];
+    char path[MAX_PATH] = "";
 
-    registry.Open("Gameware Development", "Creatures 1", "1.0");
-    registry.GetString(FALSE, "Main Directory", path, 0x104, "");
-    strcat(path, "The Graveyard");
+    if (!BuildMainDirPath(path, sizeof(path), "The Graveyard"))
+        return FALSE;
 
     if (!file.Open(path, CFile::modeRead, &e) || file.GetLength() < 3)
         return FALSE;
 
     CArchive ar(&file, CArchive::load);
 
-    WORD count;
+    WORD count = 0;
     ar >> count;
     int total = count;
     if (total == 0) {
@@ -372,12 +404,13 @@ BOOL CFuneralSheet::LoadGraveyard()
         return FALSE;
     }
 
-    for (int i = 0; i < total;) {
+    for (int i = 0; i < total; i++) {
         CPhotoItem* item = new CPhotoItem;
-        // (MFC 4.0 new returns NULL instead of throwing; the CFile destructor then closes the file)
-        if (item == NULL)
+        if (item == NULL) {
+            ar.Close();
+            file.Close();
             return FALSE;
-        i++;
+        }
         m_graveItems.Add(item);
         item->Serialize(ar);
     }
@@ -387,18 +420,16 @@ BOOL CFuneralSheet::LoadGraveyard()
     return TRUE;
 }
 
-// Rewrites "The Graveyard": first the old entries (m_graveItems, unchanged), then one entry per grave page whose
-// gravestone was made this session. The WORD count at the start is patched in at the end. Nothing is rewritten
-// if no creature died this session.
+// Rewrites "The Graveyard": first the old entries (m_graveItems, possibly with edited epitaphs), then one
+// entry per grave page whose gravestone was made this session. The WORD count at the start is patched in at
+// the end. Nothing is rewritten if no creature died and no album epitaph was edited this session.
 // 0x00407fb0
 BOOL CFuneralSheet::SaveGraveyard()
 {
     // first: index of the first grave tab (tab 0 is the cover; tab 1 is the photo album when it exists).
-    int first = 1;
-    if (m_photoPageAdded) {
-        first = 2;
-    }
-    // No new graves: keep the file as it is, just free the old entries.
+    int first = m_photoPageAdded ? 2 : 1;
+
+    // No new graves and no edited album epitaphs: keep the file as it is, just free the old entries.
     if (!m_gravesAdded) {
         for (int i = 0; i < m_graveItems.GetSize(); i++) {
             CObject* item = m_graveItems.GetAt(i);
@@ -406,29 +437,39 @@ BOOL CFuneralSheet::SaveGraveyard()
                 delete item;
             }
         }
+        m_graveItems.RemoveAll();
         return TRUE;
     }
 
     int count = GetPageCount();
+    int oldSaved = 0;
     int saved = 0;
-    // REVIEW-QUIRK R-FUN-27: this early return, and the failed file.Open below, skip deleting m_graveItems,
-    // and OnDestroy only forgets the pointers (RemoveAll): those items leak. Likewise when the album tab does
-    // not exist the items are never deleted. Harmless at program exit.
-    if (first == count) {
+    // R-FUN-27: always free m_graveItems on every exit path.
+    // R-FUN-03: do not skip rewriting when album epitaphs were edited (m_photoPageAdded && m_graveItems > 0).
+    if (first >= count && (!m_photoPageAdded || m_graveItems.GetSize() == 0)) {
+        for (int i = 0; i < m_graveItems.GetSize(); i++) {
+            CObject* item = m_graveItems.GetAt(i);
+            if (item != NULL) {
+                delete item;
+            }
+        }
+        m_graveItems.RemoveAll();
         return TRUE;
     }
 
     CFile file;
     CFileException e;
-    CRegistryHandler registry;
-    char path[MAX_PATH];
+    char path[MAX_PATH] = "";
 
-    registry.Open("Gameware Development", "Creatures 1", "1.0");
-    registry.GetString(FALSE, "Main Directory", path, sizeof(path), "");
-    strcat(path, "The Graveyard");
-
-    // 0x2000: an MFC open flag outside this stand-in header's list (CFile::modeNoTruncate in later MFC)
-    if (!file.Open(path, CFile::modeCreate | 0x2000 | CFile::modeWrite, &e)) {
+    if (!BuildMainDirPath(path, sizeof(path), "The Graveyard") ||
+        !file.Open(path, CFile::modeCreate | CFile::modeWrite, &e)) {
+        for (int i = 0; i < m_graveItems.GetSize(); i++) {
+            CObject* item = m_graveItems.GetAt(i);
+            if (item != NULL) {
+                delete item;
+            }
+        }
+        m_graveItems.RemoveAll();
         return FALSE;
     }
 
@@ -442,28 +483,36 @@ BOOL CFuneralSheet::SaveGraveyard()
             if (item != NULL) {
                 item->Serialize(ar);
                 delete item;
+                oldSaved++;
+            }
+        }
+    } else {
+        for (int i = 0; i < m_graveItems.GetSize(); i++) {
+            CObject* item = m_graveItems.GetAt(i);
+            if (item != NULL) {
+                delete item;
             }
         }
     }
+    m_graveItems.RemoveAll();
 
     int unmarkedCount = m_unmarkedIndices.GetSize();
     for (int page = first; page < count; page++) {
         BOOL unmarked = FALSE;
-        // REVIEW-BUG R-FUN-01: m_unmarkedIndices holds "tab count just after adding", i.e. the unmarked tab's
-        // index + 1. Subtracting `first` finds the right tab only when first == 1 (no photo-album tab). With
-        // the album tab (first == 2) the test hits the tab BEFORE the unmarked one: that real grave is
-        // skipped (its gravestone and album entry are lost), and the unmarked page itself is passed to
-        // CGravePage::SaveGrave. That reads a CUnMarkedPage as if it were a CGravePage: "m_hasGrave" at
-        // +0x130 falls inside its m_frame CStatic (a pointer MFC normally leaves NULL), so by luck it returns
-        // FALSE instead of crashing.
+        // R-FUN-01: m_unmarkedIndices stores GetPageCount() right after adding the unmarked tab
+        // (i.e. tab index + 1), regardless of whether the photo-album tab is present.
         for (int k = 0; k < unmarkedCount; k++) {
-            if ((int)m_unmarkedIndices[k] - first == page) {
+            if ((int)m_unmarkedIndices[k] - 1 == page) {
                 unmarked = TRUE;
+                break;
             }
         }
         if (!unmarked) {
-            if (((CGravePage*)GetPage(page))->SaveGrave(ar)) {
-                saved++;
+            CPropertyPage* pPage = GetPage(page);
+            if (pPage != NULL && pPage->GetRuntimeClass() == RUNTIME_CLASS(CGravePage)) {
+                if (((CGravePage*)pPage)->SaveGrave(ar)) {
+                    saved++;
+                }
             }
         }
     }
@@ -471,8 +520,7 @@ BOOL CFuneralSheet::SaveGraveyard()
     // Flush the archive, then go back to offset 0 and write the true entry count over the placeholder WORD.
     ar.Close();
     file.Seek(0, CFile::begin);
-    saved += m_graveItems.GetSize();
-    WORD total = (WORD)saved;
+    WORD total = (WORD)(oldSaved + saved);
     file.Write(&total, 2);
     file.Close();
     return TRUE;
@@ -497,28 +545,34 @@ void CFuneralSheet::OnPauseChange()
     m_pagePaused = !m_pagePaused;
 }
 
-// The game's world events (data[0] is the event code). Only 9, "the game was paused or resumed", matters: it
-// toggles the kit's paused state and stops or restarts the music (unless the window is minimised).
+// The game's world events (data[0] is the event code). Only 9, "the game was paused or resumed", matters.
+// R-FUN-12 / R-FUN-13: keep game pause (CPropSheet::m_paused), minimized state (m_iconPaused), and effective
+// combined pause state (m_pagePaused) distinct so minimizing/restoring never inverts music playback.
 // 0x00408330
 BOOL CFuneralSheet::OnEvent2(BYTE* data, VARIANT* argument)
 {
+    if (data == NULL) {
+        return FALSE;
+    }
     // 6 (new subject), 7 (name changed) and 8 (close) are ignored here, unlike in CPropSheet::OnEvent2.
     if (data[0] != 9) {
         return TRUE;
     }
-    if (m_pagePaused) {
-        if (!IsIconic()) {
-            OnPauseChange();
-            OnResume();
+    if (m_paused) {
+        m_paused = FALSE;
+        if (!m_iconPaused && !IsIconic()) {
+            if (m_pagePaused) {
+                m_pagePaused = FALSE;
+                OnResume();
+            }
         }
-        m_pagePaused = FALSE;
         return TRUE;
     }
-    if (!IsIconic()) {
-        OnPauseChange();
+    m_paused = TRUE;
+    if (!m_pagePaused) {
+        m_pagePaused = TRUE;
         OnPause();
     }
-    m_pagePaused = TRUE;
     return TRUE;
 }
 
@@ -542,10 +596,14 @@ void CFuneralSheet::OnPause()
 // 0x004083e0
 void CFuneralSheet::OnEventData(VARIANT* argument)
 {
-    if (argument->vt == VT_I4) {
+    if (argument != NULL && argument->vt == VT_I4) {
         // 8 hex digits + NUL fit easily
         char moniker[12] = "";
-        wsprintf(moniker, "%lx", argument->lVal);
+        int n = _snprintf(moniker, sizeof(moniker) - 1, "%lx", argument->lVal);
+        if (n < 0)
+            moniker[sizeof(moniker) - 1] = '\0';
+        else
+            moniker[n] = '\0';
         AddGravePage(moniker);
     }
 }
@@ -555,6 +613,8 @@ void CFuneralSheet::OnEventData(VARIANT* argument)
 // 0x00408430
 BOOL CFuneralSheet::AddGravePage(LPCSTR moniker)
 {
+    if (moniker == NULL)
+        return FALSE;
     CGravePage* page = new CGravePage;
     if (page != NULL) {
         if (page->Setup(this, moniker, m_font)) {
@@ -563,18 +623,13 @@ BOOL CFuneralSheet::AddGravePage(LPCSTR moniker)
             m_gravesAdded = TRUE;
             return TRUE;
         }
-        if (page != NULL) {
-            delete page;
-        }
-        // REVIEW-BUG R-FUN-02: the next test checks `page` (already deleted just above, but still non-NULL)
-        // instead of `unmarked`. It is always true, so a failed allocation of the unmarked page (NULL) would be
-        // dereferenced by unmarked->Setup.
+        delete page;
+        page = NULL;
+        // R-FUN-02: test the newly allocated unmarked pointer, not the deleted page pointer.
         CUnMarkedPage* unmarked = new CUnMarkedPage;
-        if (page != NULL) {
+        if (unmarked != NULL) {
             if (!unmarked->Setup(this, m_font)) {
-                if (unmarked != NULL) {
-                    delete unmarked;
-                }
+                delete unmarked;
             } else {
                 AddPage(unmarked);
                 m_unmarkedPages.SetAtGrow(m_unmarkedPages.GetSize(), unmarked);
@@ -587,36 +642,31 @@ BOOL CFuneralSheet::AddGravePage(LPCSTR moniker)
     return FALSE;
 }
 
-// WM_SIZE: minimising the window marks the sheet paused; restoring it un-pauses it. Note that neither branch
-// stops or restarts the music.
+// WM_SIZE: minimising pauses music and shows paused title; restoring resumes music only if the game is not paused.
+// R-FUN-12 / R-FUN-13: tracks m_iconPaused separately from game pause (m_paused) and effective pause (m_pagePaused).
 // 0x004085b0
 void CFuneralSheet::OnSize(UINT nType, int cx, int cy)
 {
     Default();
-    // REVIEW-QUIRK R-FUN-13: IsPaused() returns CPropSheet::m_paused, which only CPropSheet::OnEvent2 sets;
-    // this class replaces OnEvent2 and never sets it, so the test is always FALSE. Also m_pagePaused (set
-    // here) is read by nobody but these pause handlers: "pausing" by minimising has no visible effect, the
-    // music keeps playing.
-    if (IsPaused())
+    if (nType == SIZE_MINIMIZED) {
+        if (!m_iconPaused) {
+            EnableAutoPause(TRUE);
+            m_iconPaused = TRUE;
+            ShowPausedTitle();
+            if (!m_pagePaused) {
+                m_pagePaused = TRUE;
+                OnPause();
+            }
+        }
         return;
-    if (nType == SIZE_MINIMIZED && !m_iconPaused) {
-        EnableAutoPause(TRUE);
-        OnPauseChange();
-        ShowPausedTitle();
-        m_iconPaused = TRUE;
-        m_pagePaused = TRUE;
     }
-    // REVIEW-BUG R-FUN-12: the same m_pagePaused flag records both "the game is paused" (OnEvent2 case 9)
-    // and "the window is minimised". Minimise and restore the window while the game is paused and this
-    // branch clears the flag; the game's next event 9 (resume) is then taken as "pause": the music stays
-    // off while the game runs and comes back on when the game is paused again.
-    if (m_pagePaused == TRUE && nType != SIZE_MINIMIZED) {
-        if (!IsIconic()) {
-            EnableAutoPause(FALSE);
-            OnPauseChange();
-            ShowTitle();
+    if (m_iconPaused && !IsIconic()) {
+        EnableAutoPause(FALSE);
+        m_iconPaused = FALSE;
+        ShowTitle();
+        if (!m_paused && m_pagePaused) {
             m_pagePaused = FALSE;
-            m_iconPaused = FALSE;
+            OnResume();
         }
     }
 }

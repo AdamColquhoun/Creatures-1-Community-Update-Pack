@@ -18,8 +18,10 @@
 // 0x00401780..0x004017a0, CSpinButtonCtrl's scalar deleting destructor 0x004017b0). The inline MFC used: the CSpinButtonCtrl()
 // constructor, CPropertyPage::OnDestroy (= CWnd::Default()), CEdit::LimitText / CSpinButtonCtrl::SetRange (SendMessageA).
 #include <windows.h>
+#include <stdio.h>
 #include "optionspage.h"
 #include "overviewsheet.h"
+#include "registryhandler.h"
 #include "versiondlg.h"
 
 // RE_CLASS(COptionsPage)
@@ -95,19 +97,24 @@ CRuntimeClass* COptionsPage::GetRuntimeClass() const
 // 0x004010b0
 COptionsPage::COptionsPage() : CPropertyPage(COptionsPage::IDD)
 {
-    // REVIEW-BUG R-OBS-04: these defaults, not the saved settings, are what the creature list uses until
-    // the Options tab has been opened once: only OnInitDialog copies the sheet's (registry) values in,
-    // and property pages are created when first shown. So a user who switched "Message Box" on gets no
-    // alert boxes in the next session until they visit this tab. And when the tab is first shown, the
-    // check boxes are filled (DDX in CPropertyPage::OnInitDialog) BEFORE OnInitDialog loads the saved
-    // values, so they show these defaults while the members hold the saved ones. A click then flips the
-    // member, which can leave the box and the real setting opposite.
+    m_sheet = NULL;
+    m_dialogReady = FALSE;
     m_onTop = TRUE;
     m_messageBox = FALSE;
     m_alertNearDeath = TRUE;
     m_paused = FALSE;
     m_alertPregnancy = TRUE;
     m_alertBirth = TRUE;
+    // R-OBS-04: load saved options from the registry right away so CDetailsPage sees them before
+    // the Options tab is ever opened.
+    CRegistryHandler reg;
+    if (reg.OpenUser("Gameware Development", "Creatures 1\\Overview Kit", "1.0")) {
+        reg.QueryInt(FALSE, "On Top", &m_onTop);
+        reg.QueryInt(FALSE, "Alert near Death", &m_alertNearDeath);
+        reg.QueryInt(FALSE, "Alert on Pregnancy", &m_alertPregnancy);
+        reg.QueryInt(FALSE, "Alert on Birth", &m_alertBirth);
+        reg.QueryInt(FALSE, "Message Box", &m_messageBox);
+    }
 }
 
 // Destructor: nothing to do.
@@ -141,8 +148,10 @@ const AFX_MSGMAP* COptionsPage::GetMessageMap() const
 // 0x00401300
 void COptionsPage::OnCloseButton()
 {
-    m_sheet->SetOptions(m_alertNearDeath, m_alertPregnancy, m_alertBirth, m_messageBox, GetWarnLevel());
-    m_sheet->CloseSheet();
+    if (m_sheet != NULL) {
+        m_sheet->SetOptions(m_alertNearDeath, m_alertPregnancy, m_alertBirth, m_messageBox, GetWarnLevel());
+        m_sheet->CloseSheet();
+    }
 }
 
 // "Always On Top": toggles the setting and applies it to the window at once.
@@ -150,8 +159,10 @@ void COptionsPage::OnCloseButton()
 void COptionsPage::OnAlwaysOnTop()
 {
     m_onTop = !m_onTop;
-    m_sheet->SetOnTop(m_onTop);
-    m_sheet->ApplyOnTop();
+    if (m_sheet != NULL) {
+        m_sheet->SetOnTop(m_onTop);
+        m_sheet->ApplyOnTop();
+    }
 }
 
 // "About": shows the version box.
@@ -168,8 +179,15 @@ void COptionsPage::Setup(COverviewSheet* sheet)
 {
     m_dialogReady = FALSE;
     m_sheet = sheet;
-    m_onTop = sheet->GetOnTop();
-    m_paused = m_sheet->IsPaused();
+    if (sheet != NULL) {
+        m_onTop = sheet->GetOnTop();
+        m_paused = sheet->IsPaused();
+        // R-OBS-04: sync the saved alert flags immediately before CDetailsPage runs.
+        m_alertNearDeath = sheet->GetAlertNearDeath();
+        m_alertPregnancy = sheet->GetAlertOnPregnancy();
+        m_alertBirth = sheet->GetAlertOnBirth();
+        m_messageBox = sheet->GetMessageBox();
+    }
 }
 
 // The warn level: what the edit field holds once the page exists (an empty field gives 0, which
@@ -178,9 +196,10 @@ void COptionsPage::Setup(COverviewSheet* sheet)
 int COptionsPage::GetWarnLevel()
 {
     CString text;
-    int level;
-    if (!m_dialogReady) {
-        level = m_sheet->GetWarnLevel();
+    int level = 25;
+    if (!m_dialogReady || m_warnEdit.m_hWnd == NULL) {
+        if (m_sheet != NULL)
+            level = m_sheet->GetWarnLevel();
     } else {
         m_warnEdit.GetWindowText(text);
         level = atoi(text);
@@ -221,14 +240,23 @@ BOOL COptionsPage::GetMessageBox()
 // 0x00401560
 BOOL COptionsPage::OnInitDialog()
 {
+    // R-OBS-04: load saved values BEFORE CPropertyPage::OnInitDialog() runs DDX to fill checkboxes.
+    if (m_sheet != NULL) {
+        m_onTop = m_sheet->GetOnTop();
+        m_alertNearDeath = m_sheet->GetAlertNearDeath();
+        m_alertPregnancy = m_sheet->GetAlertOnPregnancy();
+        m_alertBirth = m_sheet->GetAlertOnBirth();
+        m_messageBox = m_sheet->GetMessageBox();
+    }
     CPropertyPage::OnInitDialog();
     m_dialogReady = TRUE;
-    m_alertNearDeath = m_sheet->GetAlertNearDeath();
-    m_alertPregnancy = m_sheet->GetAlertOnPregnancy();
-    m_alertBirth = m_sheet->GetAlertOnBirth();
-    m_messageBox = m_sheet->GetMessageBox();
-    char text[8];
-    _itoa(m_sheet->GetWarnLevel(), text, 10);
+    char text[16];
+    int warnLevel = (m_sheet != NULL) ? m_sheet->GetWarnLevel() : 25;
+    int n = _snprintf(text, sizeof(text), "%d", warnLevel);
+    if (n < 0 || n >= (int)sizeof(text))
+        text[0] = '\0';
+    else
+        text[sizeof(text) - 1] = '\0';
     m_warnEdit.SetWindowText(text);
     m_warnEdit.LimitText(2);
     m_spin.SetRange(0, 99);
@@ -279,8 +307,10 @@ void COptionsPage::OnDestroy()
 // 0x004016c0
 void COptionsPage::SaveOptions()
 {
-    int warnLevel = GetWarnLevel();
-    m_sheet->SetOptions(m_alertNearDeath, m_alertPregnancy, m_alertBirth, m_messageBox, warnLevel);
+    if (m_sheet != NULL) {
+        int warnLevel = GetWarnLevel();
+        m_sheet->SetOptions(m_alertNearDeath, m_alertPregnancy, m_alertBirth, m_messageBox, warnLevel);
+    }
 }
 
 // Leaving the tab: hands the settings to the sheet.

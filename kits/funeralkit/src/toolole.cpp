@@ -137,9 +137,9 @@ CToolOLE::~CToolOLE()
 // 0x00405ff0
 void CToolOLE::OnFinalRelease()
 {
-    CWnd* wnd = AfxGetApp()->m_pMainWnd;
-    if (wnd != NULL)
-        PostMessage(wnd->m_hWnd, WM_CLOSE, 0, 0);
+    CWinApp* app = AfxGetApp();
+    if (app != NULL && app->m_pMainWnd != NULL)
+        PostMessage(app->m_pMainWnd->m_hWnd, WM_CLOSE, 0, 0);
     CCmdTarget::OnFinalRelease();
 }
 
@@ -147,10 +147,9 @@ void CToolOLE::OnFinalRelease()
 // 0x00406020
 BOOL CToolOLE::Communicate(VARIANT* event, VARIANT* argument)
 {
-    // REVIEW-BUG R-FUN-10: m_sheet is not checked. The game's first call (the "connected, your slot is 9" event)
-    // follows right after it creates this object, which it can do as soon as InitInstance has registered the
-    // class factory, before the sheet exists. COM delivers that call whenever the kit's thread runs a message
-    // loop, e.g. inside the "Unable to locate Creatures directory" message box shown by the sheet's constructor
-    // (CPropSheet::Init); m_sheet is still NULL then and this line crashes.
-    return ((CFuneralKitApp*)AfxGetApp())->m_sheet->OnCommunicate(event, argument);
+    // R-FUN-10: guard against events arriving before the sheet is constructed (e.g. during modal message box).
+    CFuneralKitApp* app = (CFuneralKitApp*)AfxGetApp();
+    if (app == NULL || app->m_sheet == NULL)
+        return FALSE;
+    return app->m_sheet->OnCommunicate(event, argument);
 }

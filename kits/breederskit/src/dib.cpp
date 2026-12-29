@@ -82,6 +82,9 @@ CDIB::~CDIB()
 void CDIB::Serialize(CArchive& ar)
 {
     if (ar.IsStoring()) {
+        if (m_pBMI == NULL || m_pBits == NULL) {
+            return;
+        }
         ar.Write(m_pBMI, 0x428);
         ar.Write(m_pBits, m_pBMI->bmiHeader.biSizeImage);
     } else {
@@ -95,6 +98,7 @@ void CDIB::Serialize(CArchive& ar)
         ar.Read(m_pBMI, 0x428);
         if (m_pBits != NULL && m_bMyBits) {
             delete m_pBits;
+            m_pBits = NULL;
         }
         m_pBits = new BYTE[m_pBMI->bmiHeader.biSizeImage];
         if (m_pBits == NULL) {
@@ -142,6 +146,11 @@ BOOL CDIB::Load(LPCSTR pszFileName)
         goto message;
     }
 
+    if (bfh.bfType != 0x4D42) {  // "BM"
+        lpszText = "Invalid bitmap file.";
+        goto message;
+    }
+
     if (m_pBMI != NULL) {
         operator delete(m_pBMI);
         m_pBMI = NULL;
@@ -150,13 +159,16 @@ BOOL CDIB::Load(LPCSTR pszFileName)
     if (m_pBMI == NULL) {
         goto fail;
     }
+    memset(m_pBMI, 0, 0x428);
 
-    // REVIEW-BUG R-BRK-12: assumes a full 256-entry colour table directly after the 40-byte header and
-    // never seeks to bfOffBits. A valid 8-bit .bmp with a shorter palette (biClrUsed < 256) or a bigger
-    // header would have its first pixels read as colours and the pixel data shifted. The "BM" signature
-    // and biCompression are not checked either. The game's own .bmp files are all full-palette, so it works.
-    if (file.Read(m_pBMI, 0x428) != 0x428) {
+    if (file.Read(&m_pBMI->bmiHeader, sizeof(BITMAPINFOHEADER)) != sizeof(BITMAPINFOHEADER)) {
         lpszText = "Failed to read file.";
+        goto message;
+    }
+
+    if (m_pBMI->bmiHeader.biSize < sizeof(BITMAPINFOHEADER) ||
+        m_pBMI->bmiHeader.biWidth <= 0 || m_pBMI->bmiHeader.biHeight <= 0) {
+        lpszText = "Invalid bitmap header.";
         goto message;
     }
 
@@ -165,10 +177,52 @@ BOOL CDIB::Load(LPCSTR pszFileName)
         goto message;
     }
 
-    // Pixel byte count from the file header. A file whose bfSize field is 0 or wrong gives a nonsense size.
-    size = bfh.bfSize - bfh.bfOffBits;
+    if (m_pBMI->bmiHeader.biCompression != BI_RGB) {
+        lpszText = "Uncompressed bitmap required.";
+        goto message;
+    }
 
-    if (m_pBits != NULL) {
+    {
+        DWORD fileLen = file.GetLength();
+        DWORD palOffset = sizeof(BITMAPFILEHEADER) + m_pBMI->bmiHeader.biSize;
+        if (bfh.bfOffBits < palOffset || bfh.bfOffBits > fileLen) {
+            lpszText = "Invalid bitmap offset.";
+            goto message;
+        }
+        DWORD numColors = m_pBMI->bmiHeader.biClrUsed;
+        if (numColors == 0 || numColors > 256) {
+            numColors = 256;
+        }
+        DWORD availPalBytes = bfh.bfOffBits - palOffset;
+        DWORD palBytes = numColors * sizeof(RGBQUAD);
+        if (palBytes > availPalBytes) {
+            palBytes = availPalBytes - (availPalBytes % sizeof(RGBQUAD));
+        }
+        file.Seek((LONG)palOffset, CFile::begin);
+        if (palBytes > 0 && file.Read(m_pBMI->bmiColors, palBytes) != palBytes) {
+            lpszText = "Failed to read file.";
+            goto message;
+        }
+        file.Seek((LONG)bfh.bfOffBits, CFile::begin);
+
+        DWORD stride = (DWORD)((m_pBMI->bmiHeader.biWidth + 3) & ~3);
+        DWORD expected = stride * (DWORD)m_pBMI->bmiHeader.biHeight;
+        DWORD remaining = fileLen - bfh.bfOffBits;
+        if (bfh.bfSize > bfh.bfOffBits && bfh.bfSize <= fileLen) {
+            size = bfh.bfSize - bfh.bfOffBits;
+        } else {
+            size = expected;
+        }
+        if (size == 0 || size > remaining) {
+            lpszText = "Failed to read file.";
+            goto message;
+        }
+        if (m_pBMI->bmiHeader.biSizeImage == 0) {
+            m_pBMI->bmiHeader.biSizeImage = expected;
+        }
+    }
+
+    if (m_pBits != NULL && m_bMyBits) {
         operator delete(m_pBits);
         m_pBits = NULL;
     }
@@ -189,6 +243,7 @@ BOOL CDIB::Load(LPCSTR pszFileName)
 message:
     AfxMessageBox(lpszText, MB_OK, 0);
 fail:
+    file.Close();
     return FALSE;
 }
 
@@ -197,6 +252,9 @@ fail:
 // 0x004044f0
 BOOL CDIB::Create(int width, int height, RGBQUAD* pColors)
 {
+    if (width <= 0 || height <= 0 || pColors == NULL) {
+        return FALSE;
+    }
     UINT storageWidth = (width + 3U) & 0xfffffffc;
 
     if (m_pBMI != NULL) {
@@ -238,7 +296,7 @@ BOOL CDIB::Create(int width, int height, RGBQUAD* pColors)
         pDst++;
     }
 
-    if (m_pBits != NULL) {
+    if (m_pBits != NULL && m_bMyBits) {
         operator delete(m_pBits);
         m_pBits = NULL;
     }
@@ -249,16 +307,17 @@ BOOL CDIB::Create(int width, int height, RGBQUAD* pColors)
 }
 
 // Address of pixel (x, y), counting y from the TOP of the picture (the rows are stored upside down,
-// hence "height - y - 1"). NULL when x or y is past the right / bottom edge.
+// hence "height - y - 1"). NULL when x or y is out of bounds.
 // 0x004045f0
 BYTE* CDIB::GetPixelAddress(int x, int y)
 {
+    if (m_pBMI == NULL || m_pBits == NULL) {
+        return NULL;
+    }
     int width = m_pBMI->bmiHeader.biWidth;
-    // REVIEW-QUIRK R-BRK-13: negative x or y are not rejected, so they give an address outside the
-    // pixel memory instead of NULL; callers must not pass them.
-    if (x < width) {
+    if (x >= 0 && x < width) {
         int height = m_pBMI->bmiHeader.biHeight;
-        if (y < height) {
+        if (y >= 0 && y < height) {
             return m_pBits + ((height - y) - 1) * ((width + 3U) & 0xfffffffc) + x;
         }
     }
@@ -269,50 +328,75 @@ BYTE* CDIB::GetPixelAddress(int x, int y)
 // 0x00404630
 void CDIB::GetRect(RECT* pRect)
 {
+    if (pRect == NULL) {
+        return;
+    }
+    if (m_pBMI == NULL) {
+        pRect->top = 0;
+        pRect->left = 0;
+        pRect->bottom = 0;
+        pRect->right = 0;
+        return;
+    }
     pRect->top = 0;
     pRect->left = 0;
     pRect->bottom = m_pBMI->bmiHeader.biHeight;
     pRect->right = m_pBMI->bmiHeader.biWidth;
 }
 
-// Shifts every pixel row left by |offset| pixels (the right-hand strip keeps its old pixels).
+// Shifts every pixel row left (offset < 0) or right (offset > 0) by |offset| pixels.
 // Used for scrolling graph-like displays.
 // 0x00404660 (inferred name from the caller and byte behavior)
 void CDIB::ScrollBits(int offset)
 {
-    int shift;
-    int count;
-    int stride = (m_pBMI->bmiHeader.biWidth + 3) & ~3;
-    // REVIEW-QUIRK R-BRK-14: both branches end up identical (shift = |offset|, count = row - |offset|),
-    // so the sign of offset does not matter: the image always moves left. A caller hoping for a right
-    // shift with a negative offset would not get one.
-    if (offset < 1) {
-        shift = -offset;
-        count = stride + offset;
-    } else {
-        shift = offset;
-        offset = -offset;
-        count = stride + offset;
+    if (m_pBMI == NULL || m_pBits == NULL || offset == 0) {
+        return;
     }
-    BYTE* dst = m_pBits;
-    BYTE* src = m_pBits + shift;
-    for (int rows = m_pBMI->bmiHeader.biHeight; rows != 0; --rows) {
-        memmove(dst, src, count);
+    int stride = (m_pBMI->bmiHeader.biWidth + 3) & ~3;
+    if (offset <= -stride || offset >= stride) {
+        return;
+    }
+    BYTE* row = m_pBits;
+    BYTE* dst;
+    BYTE* src;
+    int count;
+    if (offset < 0) {
+        int shift = -offset;
+        count = stride - shift;
+        dst = row;
+        src = row + shift;
+    } else {
+        count = stride - offset;
+        dst = row + offset;
+        src = row;
+    }
+    for (int rows = m_pBMI->bmiHeader.biHeight; rows > 0; --rows) {
+        memmove(dst, src, (size_t)count);
         dst += stride;
         src += stride;
     }
 }
 
-// Fills a rectangle (right / bottom edges excluded) with one palette colour, row by row starting from
-// its bottom row, which in this upside-down memory layout is the lowest address.
+// Fills a rectangle (right / bottom edges excluded) with one palette colour, clipped to image bounds.
 // 0x004046d0 (inferred name from the caller and byte behavior)
 void CDIB::FillRect(BYTE index, RECT* pRect)
 {
-    UINT width = pRect->right - pRect->left;
-    int height = pRect->bottom - pRect->top;
-    // REVIEW-BUG R-BRK-15: if the rectangle reaches past the picture's right or bottom edge,
-    // GetPixelAddress returns NULL and the memset below writes to address 0 (crash); it is not checked.
-    BYTE* bits = GetPixelAddress(pRect->left, pRect->bottom - 1);
+    if (m_pBMI == NULL || m_pBits == NULL || pRect == NULL) {
+        return;
+    }
+    int left = pRect->left < 0 ? 0 : pRect->left;
+    int top = pRect->top < 0 ? 0 : pRect->top;
+    int right = pRect->right > m_pBMI->bmiHeader.biWidth ? m_pBMI->bmiHeader.biWidth : pRect->right;
+    int bottom = pRect->bottom > m_pBMI->bmiHeader.biHeight ? m_pBMI->bmiHeader.biHeight : pRect->bottom;
+    if (left >= right || top >= bottom) {
+        return;
+    }
+    UINT width = (UINT)(right - left);
+    int height = bottom - top;
+    BYTE* bits = GetPixelAddress(left, bottom - 1);
+    if (bits == NULL) {
+        return;
+    }
     int stride = (m_pBMI->bmiHeader.biWidth + 3) & ~3;
     while (height != 0) {
         memset(bits, index, width);

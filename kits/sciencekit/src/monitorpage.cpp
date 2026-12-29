@@ -24,6 +24,7 @@
 // unchecked indexes, OnAdd's unbounded copy, OnRemove's m_theme + 1, LoadThemes' current directory, ...).
 // IMPLEMENT_DYNCREATE(CMonitorPage, CPropertyPage) and the message map (complete, program order) are written out below (not hooked).
 #include <windows.h>
+#include <stdio.h>
 #include <string.h>
 #include "monitorpage.h"
 #include "sciencesheet.h"
@@ -163,7 +164,21 @@ CMonitorPage::CMonitorPage() : CPropertyPage(CMonitorPage::IDD)
     m_macro        = 0;          // +0x94
     m_scriptLoaded = 0;          // +0x98
     m_pFont        = 0;          // +0x9c
+    m_pOldBitmap   = NULL;       // +0xfc
     m_timerId      = 1;          // +0x138
+    m_timer        = 0;          // +0x13c
+    m_paused       = FALSE;
+    m_running      = FALSE;
+    m_initialising = FALSE;
+    m_redraw       = TRUE;
+    m_chemCount    = 0;
+    m_theme        = 0;
+    m_lastTheme    = 0;
+    m_timerRunning = FALSE;
+    memset(m_selection, 0, sizeof(m_selection));
+    memset(m_chemMap, 0, sizeof(m_chemMap));
+    memset(m_y, 0, sizeof(m_y));
+    memset(m_lastY, 0, sizeof(m_lastY));
 
     m_colours[0] = 0x0000ff;     // +0xc8
     m_colours[1] = 0xff0000;     // +0xcc
@@ -261,26 +276,23 @@ void CMonitorPage::OnDestroy()
     } while (n != 0);
 
     // m_axisPen at +0xa0
-    if (&m_axisPen != NULL && m_axisPen.m_hObject != NULL) {
+    if (m_axisPen.m_hObject != NULL) {
         m_axisPen.DeleteObject();
     }
 
     // +0xfc: previously selected GDI object (placeholder name m_pOldBitmap)
-    HGDIOBJ hOld;
-    if (m_pOldBitmap == NULL) {
-        hOld = NULL;
-    } else {
-        hOld = m_pOldBitmap->m_hObject;                  // +4
+    if (m_memDC.m_hDC != NULL && m_pOldBitmap != NULL) {
+        CDC::SelectGdiObject(m_memDC.m_hDC, m_pOldBitmap->m_hObject);
+        m_pOldBitmap = NULL;
     }
-    CDC::SelectGdiObject(m_memDC.m_hDC, hOld);           // m_hDC at +0xe8
 
     // m_bitmap at +0xf4, m_hObject at +0xf8
-    if (&m_bitmap != NULL && m_bitmap.m_hObject != NULL) {
+    if (m_bitmap.m_hObject != NULL) {
         m_bitmap.DeleteObject();
     }
 
     // m_memDC at +0xe4, m_hDC at +0xe8
-    if (&m_memDC != NULL && m_memDC.m_hDC != NULL) {
+    if (m_memDC.m_hDC != NULL) {
         m_memDC.DeleteDC();
     }
 
@@ -326,22 +338,18 @@ BOOL CMonitorPage::OnInitDialog()
     InitTraceTable();
     ClearTrace();
     LoadSettings();
-    // REVIEW-BUG R-SCI-14: m_selection has never been set at this point (the
-    // constructor leaves it uninitialised), and it holds chemical NUMBERS, not
-    // list positions, so these SetCurSel calls select garbage. ApplyTheme (via
-    // OnThemeSelChange below) normally fixes it, but for a theme chemical that
-    // is not in the list the old garbage stays in m_selection and is sent to the
-    // game as "dde: putv chem <garbage>", which the game uses unchecked as a
-    // chemical index.
     for (int i = 0; i < 4; i++) {
         m_y[i] = m_plotBottom;
         m_lastY[i] = m_plotBottom;
-        m_combos[i]->SetCurSel(m_selection[i]);
+        if (m_chemCount > 0)
+            m_combos[i]->SetCurSel(0);
     }
+    if (m_theme < 0 || m_theme >= m_themeCombo.GetCount())
+        m_theme = 0;
     m_themeCombo.SetCurSel(m_theme);
     m_lastTheme = m_theme;
     m_timer = SetTimer(m_timerId, 1000, NULL);
-    m_timerRunning = TRUE;
+    m_timerRunning = (m_timer != 0);
     OnThemeSelChange();
     return TRUE;
 }
@@ -458,41 +466,37 @@ BOOL CMonitorPage::SaveSettings()
 // 0x00403e50
 void CMonitorPage::LoadAllChemicals()
 {
-    // The 16-char name plus NUL is copied into a stack buffer (local_90..local_80).
     char szFileName[17] = "allchemicals.str";
-
     CFile file;
-
-    // The CException ctor, the CString ctor, the vtable store, m_cause = 0 and
-    // m_lOsError = -1 are the inlined CFileException constructor. The
-    // CString::operator=(NULL) call is part of it.
     CFileException e;
 
-    // ORIGINAL BUG: the result of Open is only reported, never returned on.
-    // The code carries on to build the archive and read from the failed file.
-    if (!file.Open(szFileName, CFile::modeRead, &e))   // flags 0
+    if (!file.Open(szFileName, CFile::modeRead, &e))
     {
         if (!e.ReportError(0, 0))
         {
-            AfxMessageBox("Can not open data file.", 0, 0);   // s_CanNotOpenDataFile
+            AfxMessageBox("Can not open data file.", 0, 0);
         }
+        return;
     }
 
-    CArchive ar(&file, CArchive::load, 0x1000, NULL);   // mode 1
-
+    CArchive ar(&file, CArchive::load, 0x1000, NULL);
     CString str;
 
-    // Inlined "ar >> (WORD)": the guard is a pointer compare (m_lpBufMax < m_lpBufCur + 2).
-    // FillBuffer gets (cur - max) + 2. m_lpBufCur then advances by 2, and the WORD is discarded.
+    // Skip the 2-byte count header.
     if (ar.m_lpBufCur + sizeof(WORD) > ar.m_lpBufMax)
     {
         ar.FillBuffer(sizeof(WORD) - (UINT)(ar.m_lpBufMax - ar.m_lpBufCur));
     }
+    if (ar.m_lpBufCur + sizeof(WORD) > ar.m_lpBufMax)
+    {
+        ar.Close();
+        file.Close();
+        return;
+    }
     ar.m_lpBufCur += sizeof(WORD);
 
-    m_allChemicals.SetSize(256, -1);                    // CStringArray at +0x140
+    m_allChemicals.SetSize(256, -1);
 
-    // 0x400 bytes / 4 = 256 entries, written via m_pData (+0x144).
     for (int i = 0; i < 256; i++)
     {
         ar >> str;
@@ -501,7 +505,33 @@ void CMonitorPage::LoadAllChemicals()
 
     ar.Close();
     file.Close();
-    // Destructors run in reverse order: str, ar, e, file (the _unwind_* funclets).
+}
+
+// Helper: build <Main Directory>\<name> safely from the registry.
+static BOOL BuildGameDataPath(LPCSTR name, char* outPath, size_t outSize)
+{
+    if (name == NULL || outPath == NULL || outSize == 0)
+        return FALSE;
+    outPath[0] = '\0';
+
+    CRegistryHandler registry;
+    if (!registry.Open("Gameware Development", "Creatures 1", "1.0"))
+        return FALSE;
+
+    char dir[MAX_PATH] = "";
+    registry.GetString(FALSE, "Main Directory", dir, sizeof(dir), "");
+    size_t dlen = strlen(dir);
+    int n;
+    if (dlen > 0 && dir[dlen - 1] != '\\' && dir[dlen - 1] != '/')
+        n = _snprintf(outPath, outSize, "%s\\%s", dir, name);
+    else
+        n = _snprintf(outPath, outSize, "%s%s", dir, name);
+    if (n < 0 || n >= (int)outSize) {
+        outPath[0] = '\0';
+        return FALSE;
+    }
+    outPath[outSize - 1] = '\0';
+    return TRUE;
 }
 
 // Writes chemicals.str in the game folder: the names of the chemicals worth
@@ -513,25 +543,15 @@ void CMonitorPage::LoadAllChemicals()
 // 0x00404030
 BOOL CMonitorPage::MakeChemicalsFile()
 {
-    char name[] = "chemicals.str";
+    if (m_allChemicals.GetSize() < 256)
+        return FALSE;
+
+    char path[MAX_PATH] = "";
+    if (!BuildGameDataPath("chemicals.str", path, sizeof(path)))
+        return FALSE;
+
     CFile file;
     CFileException e;
-    CRegistryHandler registry;
-
-    // REVIEW-BUG R-SCI-16: Open's result is not checked. If the game's registry
-    // key cannot be opened, GetString does nothing and "path" is left as
-    // uninitialised stack bytes, which strcat then extends (possible overrun and
-    // a garbage file name). The same pattern is in SaveThemes and LoadChemicals.
-    registry.Open("Gameware Development", "Creatures 1", "1.0");
-
-    char path[MAX_PATH];
-    // Note: reads "Main Directory" from the per-user copy of the key (FALSE),
-    // whereas CPropSheet::GetMainDirectory reads the machine-wide copy; if it is
-    // missing there, "" is used (the current directory, which is the game folder
-    // anyway) and an empty value is stored in the user key.
-    registry.GetString(FALSE, "Main Directory", path, MAX_PATH, "");
-    strcat(path, name);
-
     if (!file.Open(path, CFile::modeCreate | CFile::modeWrite, &e)) {
         if (!e.ReportError(MB_OK, 0)) {
             AfxMessageBox("Can not create data file.", MB_OK, 0);
@@ -550,7 +570,6 @@ BOOL CMonitorPage::MakeChemicalsFile()
         int length = text.GetLength();
         int k = 0;
         if (0 < length) {
-            // Count the characters that are digits or '_'.
             do {
                 BYTE c = (BYTE)text[k];
                 if (c == '0' || c == '1' || c == '2' || c == '3' || c == '4' ||
@@ -574,6 +593,8 @@ BOOL CMonitorPage::MakeChemicalsFile()
         i++;
     } while (i < 0x100);
     text.Empty();
+    ar.Close();
+    file.Close();
     return TRUE;
 }
 
@@ -582,14 +603,12 @@ BOOL CMonitorPage::MakeChemicalsFile()
 // 0x00404330
 BOOL CMonitorPage::SaveThemes()
 {
-    char name[] = "themes.str";
+    char path[MAX_PATH] = "";
+    if (!BuildGameDataPath("themes.str", path, sizeof(path)))
+        return FALSE;
+
     CFile file;
     CFileException e;
-    CRegistryHandler registry;
-    registry.Open("Gameware Development", "Creatures 1", "1.0");
-    char path[MAX_PATH];
-    registry.GetString(FALSE, "Main Directory", path, MAX_PATH, "");
-    strcat(path, name);
     if (!file.Open(path, CFile::modeCreate | CFile::modeWrite, &e)) {
         if (!e.ReportError(MB_OK, 0)) {
             AfxMessageBox("Can not create data file.", MB_OK, 0);
@@ -599,6 +618,11 @@ BOOL CMonitorPage::SaveThemes()
     CArchive ar(&file, CArchive::store, 0x1000, NULL);
     CString text;
     int count = m_themeCombo.GetCount();
+    int dataCount = m_themeData.GetSize();
+    if (count > dataCount)
+        count = dataCount;
+    if (count < 0)
+        count = 0;
     ar << (WORD)count;
     for (int i = 0; i < count; i++) {
         m_themeCombo.GetLBText(i, text);
@@ -653,21 +677,19 @@ BOOL CMonitorPage::InitBitmap()
         if (m_bitmap.Attach(::CreateCompatibleBitmap(dc.m_hDC, width, height))) {
             BITMAP bm;
             if (m_bitmap.GetBitmap(&bm)) {
-                // (Over-sized buffer: bits per pixel is used as if it were bytes; see the
-                // ORIGINAL QUIRK in the header. 0xff bytes = white.)
-                UINT size = bm.bmBitsPixel * height * width;
-                BYTE* bits = new BYTE[size];
+                DWORD rowBytes = (bm.bmWidthBytes > 0)
+                    ? (DWORD)bm.bmWidthBytes
+                    : (DWORD)width * ((DWORD)(bm.bmBitsPixel + 7) / 8U);
+                DWORD size = rowBytes * (DWORD)height;
+                BYTE* bits = (size > 0) ? new BYTE[size] : NULL;
                 if (bits != NULL) {
                     memset(bits, 0xff, size);
-
-                    if (::SetBitmapBits((HBITMAP)m_bitmap.m_hObject, size, bits) == 0) {
-                        delete bits;
-                    } else {
-                        delete bits;
+                    LONG ok = ::SetBitmapBits((HBITMAP)m_bitmap.m_hObject, size, bits);
+                    delete[] bits;
+                    if (ok != 0) {
                         m_pOldBitmap = m_memDC.SelectObject(&m_bitmap);
                         if (m_pOldBitmap != NULL) {
-                            DrawGrid();
-                            return TRUE;
+                            return DrawGrid();
                         }
                     }
                 }
@@ -687,16 +709,12 @@ BOOL CMonitorPage::LoadChemicals()
     for (int k = 0; k < 4; k++)
         ::SendMessage(m_combos[k]->m_hWnd, CB_RESETCONTENT, 0, 0);
 
-    char name[] = "chemicals.str";
+    char path[MAX_PATH] = "";
+    if (!BuildGameDataPath("chemicals.str", path, sizeof(path)))
+        return FALSE;
+
     CFile file;
     CFileException e;
-    CRegistryHandler registry;
-    registry.Open("Gameware Development", "Creatures 1", "1.0");
-
-    char path[MAX_PATH];
-    registry.GetString(FALSE, "Main Directory", path, MAX_PATH, "");
-    strcat(path, name);
-
     if (!file.Open(path, CFile::modeRead, &e)) {
         if (!e.ReportError(MB_OK, 0))
             AfxMessageBox("Can not open data file.", MB_OK, 0);
@@ -705,33 +723,41 @@ BOOL CMonitorPage::LoadChemicals()
 
     CArchive ar(&file, CArchive::load, 0x1000, NULL);
     CString text;
+    BOOL ok = TRUE;
 
     int count = m_chemCount;
     for (int i = 0; i < count; i++) {
         ar >> text;
         for (int k = 0; k < 4; k++) {
-            if ((int)::SendMessage(m_combos[k]->m_hWnd, CB_INSERTSTRING, i, (LPARAM)(LPCSTR)text) != i)
-                return FALSE;
+            if ((int)::SendMessage(m_combos[k]->m_hWnd, CB_INSERTSTRING, i, (LPARAM)(LPCSTR)text) != i) {
+                ok = FALSE;
+                goto done;
+            }
         }
     }
 
+done:
     text.Empty();
-    return TRUE;
+    ar.Close();
+    file.Close();
+    return ok;
 }
 
-// Reads the theme list (themes.str) into the theme drop-down and m_themeData,
-// and selects theme 0. Note: opened from the current directory, while
-// SaveThemes writes to the "Main Directory" (both are the game folder in
-// practice).
+// Reads the theme list from <Main Directory>\themes.str (matching SaveThemes)
+// into the theme drop-down and m_themeData, and selects theme 0.
 // 0x00404b00
 BOOL CMonitorPage::LoadThemes()
 {
     ::SendMessage(m_themeCombo.m_hWnd, CB_RESETCONTENT, 0, 0);
+    m_themeData.SetSize(0, -1);
 
-    char name[] = "themes.str";
+    char path[MAX_PATH] = "";
+    if (!BuildGameDataPath("themes.str", path, sizeof(path)))
+        return FALSE;
+
     CFile file;
     CFileException e;
-    if (!file.Open(name, CFile::modeRead, &e)) {
+    if (!file.Open(path, CFile::modeRead, &e)) {
         if (!e.ReportError(MB_OK, 0))
             AfxMessageBox("Can not open data file.", MB_OK, 0);
         return FALSE;
@@ -739,20 +765,27 @@ BOOL CMonitorPage::LoadThemes()
 
     CArchive ar(&file, CArchive::load, 0x1000, NULL);
     CString text;
-    WORD count;
+    WORD count = 0;
     ar >> count;
+    BOOL ok = TRUE;
     int n = count;
     for (int i = 0; i < n; i++) {
         ar >> text;
-        if ((int)::SendMessage(m_themeCombo.m_hWnd, CB_INSERTSTRING, (WPARAM)i, (LPARAM)(LPCSTR)text) != i)
-            return FALSE;
-        DWORD data;
+        if ((int)::SendMessage(m_themeCombo.m_hWnd, CB_INSERTSTRING, (WPARAM)i, (LPARAM)(LPCSTR)text) != i) {
+            ok = FALSE;
+            goto done;
+        }
+        DWORD data = 0;
         ar >> data;
         m_themeData.SetAtGrow(i, data);
     }
-    text.Empty();
     m_theme = 0;
-    return TRUE;
+
+done:
+    text.Empty();
+    ar.Close();
+    file.Close();
+    return ok;
 }
 
 // Works out the plotting area and the table level -> y: level 0 at the bottom,
@@ -803,8 +836,8 @@ BOOL CMonitorPage::FillBackground(LPCRECT lpRect, int nWidth)
     }
 
     m_memDC.FillRect(&rect, &brush);
-    // Deletes a stock brush (already flagged as an ORIGINAL QUIRK; Windows ignores it).
-    brush.DeleteObject();
+    // Do not call DeleteObject on a stock brush; clear m_hObject so ~CBrush leaves it alone.
+    brush.m_hObject = NULL;
     return TRUE;
 }
 
@@ -814,12 +847,12 @@ BOOL CMonitorPage::FillBackground(LPCRECT lpRect, int nWidth)
 // 0x00404fc0
 BOOL CMonitorPage::ApplyTheme()
 {
+    if (m_theme < 0 || m_theme >= m_themeData.GetSize())
+        return FALSE;
+
     BYTE shift = 0;
     int remaining = 4;
     int k = 0;
-    // No check that m_theme is a valid theme number (ORIGINAL BUG in the header):
-    // with an empty theme list (themes.str missing or empty) this reads through a
-    // NULL data pointer and the kit crashes.
     DWORD data = m_themeData.m_pData[m_theme];
     do {
         // Byte k of the theme's DWORD is the chemical of line k.
@@ -856,10 +889,13 @@ BOOL CMonitorPage::ApplyTheme()
 // 0x00405070
 BOOL CMonitorPage::ReadSelections()
 {
-    for (int k = 0; k < 4; k++)
-        // No check for CB_ERR (-1, "nothing selected"): m_chemMap[-1] would read the
-        // integer stored just before the table.
-        m_selection[k] = m_chemMap[m_combos[k]->GetCurSel()];
+    for (int k = 0; k < 4; k++) {
+        int sel = m_combos[k]->GetCurSel();
+        if (sel >= 0 && sel < m_chemCount)
+            m_selection[k] = m_chemMap[sel];
+        else
+            m_selection[k] = 0;
+    }
     LoadMonitorScript(0);
     ResetTrace();
     return TRUE;
@@ -886,30 +922,35 @@ void CMonitorPage::UpdateTrace()
     CClientDC dc(&m_frame);
     BOOL scrolled = ScrollTrace();
 
-    if (m_redraw == 0) {
-        CPen* pen = &m_pens[0];
-        CPen* oldPen = NULL;
-        int* pY = &m_y[0];
-        int* pLastY = &m_lastY[0];
-        int remaining = 4;
-        m_cursorX = m_scrollX + 4;
-        do {
-            if (oldPen == NULL) {
-                oldPen = m_memDC.SelectObject(pen);
-            } else {
-                m_memDC.SelectObject(pen);
-            }
-            pen++;
-            m_memDC.MoveTo(m_scrollX, *pY);
-            m_memDC.LineTo(m_cursorX, *pLastY);
-            remaining--;
-            pY++;
-            pLastY++;
-        } while (remaining != 0);
-        m_memDC.SelectObject(oldPen);
-    } else {
+    if (m_redraw != 0) {
+        // First sample after ClearTrace: start each line at the first reading
+        // rather than drawing a spike from the bottom or dropping the tick.
+        for (int i = 0; i < 4; i++)
+            m_y[i] = m_lastY[i];
         m_redraw = FALSE;
     }
+
+    CPen* pen = &m_pens[0];
+    CPen* oldPen = NULL;
+    int* pY = &m_y[0];
+    int* pLastY = &m_lastY[0];
+    int remaining = 4;
+    m_cursorX = m_scrollX + 4;
+    do {
+        if (oldPen == NULL) {
+            oldPen = m_memDC.SelectObject(pen);
+        } else {
+            m_memDC.SelectObject(pen);
+        }
+        pen++;
+        m_memDC.MoveTo(m_scrollX, *pY);
+        m_memDC.LineTo(m_cursorX, *pLastY);
+        remaining--;
+        pY++;
+        pLastY++;
+    } while (remaining != 0);
+    if (oldPen != NULL)
+        m_memDC.SelectObject(oldPen);
 
     CDC* pMemDC = &m_memDC;
     if (scrolled) {
@@ -956,11 +997,23 @@ BOOL CMonitorPage::ReadReply()
         return FALSE;
     if (!m_pSheet->RequestReply(m_macro))
         return FALSE;
+    if (m_pSheet->m_reply == NULL)
+        return FALSE;
 
     const char* p = (const char*)m_pSheet->m_reply;
     for (int k = 0; k < 4; k++) {
-        int length;
-        m_lastY[k] = m_traceTable[ParseNumber(p, &length)];
+        int length = 0;
+        int val = ParseNumber(p, &length);
+        if (val < 0)
+            val = 0;
+        else if (val > 255)
+            val = 255;
+        m_lastY[k] = m_traceTable[val];
+        if (p[length] == '\0') {
+            for (int j = k + 1; j < 4; j++)
+                m_lastY[j] = m_traceTable[0];
+            break;
+        }
         p += length + 1;
     }
     return TRUE;
@@ -1010,7 +1063,7 @@ BOOL CMonitorPage::DrawGrid()
     CString time;
     time.LoadString(0x193);
     m_memDC.SetTextAlign(TA_CENTER | TA_BOTTOM);
-    m_memDC.TextOut((m_rect.right - m_rect.left) >> 1, m_rect.bottom - 2, (LPCSTR)time, time.GetLength());
+    m_memDC.TextOut(m_rect.left + ((m_rect.right - m_rect.left) >> 1), m_rect.bottom - 2, (LPCSTR)time, time.GetLength());
 
     m_memDC.MoveTo(m_traceRect.left, m_traceRect.bottom);
     m_memDC.LineTo(m_traceRect.left, m_traceRect.top);
@@ -1050,10 +1103,14 @@ BOOL CMonitorPage::DrawGrid()
 // 0x00405760
 void CMonitorPage::OnChemSelChange(int nCombo)
 {
+    if (nCombo < 0 || nCombo >= 4)
+        return;
     m_theme = 0;
     m_themeCombo.SetCurSel(0);
     m_lastTheme = m_theme;
-    m_selection[nCombo] = m_combos[m_chemMap[nCombo]]->GetCurSel();
+    int sel = m_combos[nCombo]->GetCurSel();
+    if (sel >= 0 && sel < m_chemCount)
+        m_selection[nCombo] = m_chemMap[sel];
     ReadSelections();
 }
 
@@ -1068,15 +1125,15 @@ BOOL CMonitorPage::LoadMonitorScript(int)
         return FALSE;
     }
 
-    char line[0x60] = "";
     char script[0x1000] = "";
-
-    wsprintf(script, "inst,");
-    for (int k = 0; k < 4; k++) {
-        wsprintf(line, "dde: putv chem %d,", m_selection[k]);
-        strcat(script, line);
+    int n = _snprintf(script, sizeof(script),
+                      "inst,dde: putv chem %d,dde: putv chem %d,dde: putv chem %d,dde: putv chem %d,endm",
+                      m_selection[0], m_selection[1], m_selection[2], m_selection[3]);
+    if (n < 0 || n >= (int)sizeof(script)) {
+        m_scriptLoaded = FALSE;
+        return FALSE;
     }
-    strcat(script, "endm");
+    script[sizeof(script) - 1] = '\0';
 
     m_scriptLoaded = m_pSheet->LoadScript(m_macro, script);
     return m_scriptLoaded;
@@ -1101,7 +1158,7 @@ BOOL CMonitorPage::OnSetActive()
 // 0x00405910
 void CMonitorPage::OnTimer(UINT nIDEvent)
 {
-    if (this == NULL || m_hWnd == NULL) {
+    if (m_hWnd == NULL) {
         StopTimer();
         return;
     }
@@ -1119,14 +1176,18 @@ void CMonitorPage::OnTimer(UINT nIDEvent)
 // 0x00405950
 void CMonitorPage::OnThemeSelChange()
 {
-    if (m_lastTheme == 0 && m_initialising == 0) {
+    if (m_lastTheme == 0 && m_initialising == 0 && m_themeData.GetSize() > 0) {
         // Packs the four chemical numbers one per byte, first line in the lowest byte.
         m_themeData.m_pData[0] =
-            (((DWORD)m_selection[3] << 0x10 | (DWORD)m_selection[1]) << 8) |
-            ((DWORD)m_selection[2] << 0x10) | (DWORD)m_selection[0];
+            ((DWORD)(BYTE)m_selection[0]) |
+            ((DWORD)(BYTE)m_selection[1] << 8) |
+            ((DWORD)(BYTE)m_selection[2] << 16) |
+            ((DWORD)(BYTE)m_selection[3] << 24);
     }
     m_initialising = FALSE;
     LRESULT sel = ::SendMessage(m_themeCombo.m_hWnd, CB_GETCURSEL, 0, 0);
+    if (sel < 0 || sel >= m_themeData.GetSize())
+        return;
     m_theme = (int)sel;
     m_lastTheme = (int)sel;
     ApplyTheme();
@@ -1178,35 +1239,33 @@ void CMonitorPage::OnAdd()
     CString caption;
     caption.LoadString(0x6e);
     CAddThemeDlg dlg(caption, this);
-    // DoModal's result is ignored, but on Cancel MFC never copies the edit box
-    // into m_name (only OK runs UpdateData), so m_name stays "" and nothing is
-    // added: the header's "a cancelled dialog's text counts too" cannot happen.
-    dlg.DoModal();
+    if (dlg.DoModal() != IDOK)
+        return;
 
     char name[0x60];
-    // 96-byte buffer; the dialog limits the name to 32 characters.
-    strcpy(name, dlg.m_name);
+    lstrcpynA(name, (LPCSTR)dlg.m_name, sizeof(name));
 
-    CString text(name);
-    if (text != "") {
-        // The new theme goes just after the selected one.
-        m_theme++;
-        if ((int)::SendMessage(m_themeCombo.m_hWnd, CB_INSERTSTRING, m_theme, (LPARAM)name) == m_theme) {
+    if (name[0] != '\0') {
+        int newTheme = m_theme + 1;
+        if (newTheme < 0)
+            newTheme = 0;
+        if ((int)::SendMessage(m_themeCombo.m_hWnd, CB_INSERTSTRING, newTheme, (LPARAM)name) == newTheme) {
+            m_theme = newTheme;
             m_themeData.InsertAt(m_theme,
-                                 (DWORD)m_selection[0] | ((DWORD)m_selection[1] << 8) |
-                                 ((DWORD)m_selection[2] << 16) | ((DWORD)m_selection[3] << 24),
+                                 ((DWORD)(BYTE)m_selection[0]) |
+                                 ((DWORD)(BYTE)m_selection[1] << 8) |
+                                 ((DWORD)(BYTE)m_selection[2] << 16) |
+                                 ((DWORD)(BYTE)m_selection[3] << 24),
                                  1);
             ::SendMessage(m_themeCombo.m_hWnd, CB_SETCURSEL, m_theme, 0);
+            m_lastTheme = m_theme;
         }
     }
 }
 
-// "Remove" button: after a Yes/No question, deletes the selected theme (the
-// last remaining one cannot be removed) and applies the theme now selected.
-// Ignored while paused.
-// REVIEW-QUIRK R-SCI-15: nothing stops the user removing theme 0, the custom
-// slot. The next theme then becomes slot 0 and is silently overwritten with
-// the hand-picked chemicals the next time the user leaves it.
+// "Remove" button: after a Yes/No question, deletes the selected theme (theme 0,
+// the custom slot, and the last remaining theme cannot be removed) and applies
+// the theme now in its place. Ignored while paused.
 // 0x00405d20
 void CMonitorPage::OnRemove()
 {
@@ -1214,15 +1273,20 @@ void CMonitorPage::OnRemove()
         return;
     if (m_themeData.GetSize() < 2)
         return;
+    // Never remove theme 0 (the custom slot).
+    if (m_theme <= 0 || m_theme >= m_themeData.GetSize())
+        return;
 
-    char name[0x60];
+    CString name;
     m_themeCombo.GetLBText(m_theme, name);
 
     CString question;
     question.LoadString(0x69);
 
     char text[0x60];
-    wsprintf(text, " %s ", name);
+    int n = _snprintf(text, sizeof(text), " %s ", (LPCSTR)name);
+    if (n < 0 || n >= (int)sizeof(text))
+        text[sizeof(text) - 1] = '\0';
     question += text;
 
     CString end;
@@ -1233,11 +1297,13 @@ void CMonitorPage::OnRemove()
         m_themeCombo.DeleteString(m_theme);
         m_themeData.RemoveAt(m_theme, 1);
 
-        int theme = m_theme + 1;
-        if (m_themeData.GetSize() - 1 <= theme)
-            theme = m_themeData.GetSize() - 1;
-        m_theme = theme;
+        int maxTheme = m_themeData.GetSize() - 1;
+        if (m_theme > maxTheme)
+            m_theme = maxTheme;
+        if (m_theme < 0)
+            m_theme = 0;
 
+        m_lastTheme = m_theme;
         m_themeCombo.SetCurSel(m_theme);
         ApplyTheme();
     }

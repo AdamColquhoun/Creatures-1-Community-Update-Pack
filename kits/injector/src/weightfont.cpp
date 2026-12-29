@@ -39,8 +39,7 @@ CWeightFont::~CWeightFont()
 // 0x0040a660
 BOOL CWeightFont::Create(int height, BYTE weight, BYTE style, BYTE pitch, BYTE family, LPCSTR face)
 {
-    // weight is not range-checked (a value above 4 reads past the table; the only caller passes 4). The
-    // extra 4 in the pitch-and-family byte has no meaning for CreateFont (4 means "TrueType" only in a
-    // TEXTMETRIC); Windows ignores it.
+    if (weight > 4)
+        weight = 4;
     return Attach(::CreateFont(height, height >> 1, 0, 0, m_weights[weight], (BYTE)(style & 2), (BYTE)(style & 4), (BYTE)(style & 8), ANSI_CHARSET, OUT_TT_PRECIS, CLIP_TT_ALWAYS, PROOF_QUALITY, (BYTE)(pitch | family | 4), face));
 }

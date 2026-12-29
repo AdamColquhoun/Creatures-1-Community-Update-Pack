@@ -54,7 +54,7 @@ BOOL ShowFileDialog(BOOL open, char* path, LPCSTR filter, LPCSTR defExt, LPCSTR 
         CString name = dialog.GetPathName();
         if (name.GetLength() < 0x100) {  // the caller's buffer is 256 bytes or more
             name = TrimSpacesBeforeExtension(name);
-            strcpy(path, name);
+            lstrcpynA(path, name, 0x100);
             return TRUE;
         }
         AfxMessageBox(0xef18, MB_OK, (UINT)-1);

@@ -26,26 +26,44 @@ int g_tintTables;  // 0x00439af8
 
 // Loads the 236 game colours from a palette file in the game's palette directory: skips a 30-byte (0x1e) header,
 // then reads RGB triples of 6-bit VGA values (0..63), each shifted left by 2 to make 0..252. FALSE if the file is missing.
-// REVIEW-QUIRK R-GB-22: `path` is 128 bytes and the name is appended with strcat without a length check, and a
-// file shorter than expected is not detected (fgetc's EOF value -1 becomes colour value 252).
+// FIXED (R-GB-22): widen path to MAX_PATH, bound the append with strncat, and detect fseek / EOF short reads.
 // 0x00420100
 BOOL TintPalette::Load(LPCSTR name)
 {
-    char path[128];
+    char path[MAX_PATH];
 
+    if (name == NULL) {
+        return FALSE;
+    }
+
+    path[0] = '\0';
     g_app->CopyPath(3, path, FALSE);
-    strcat(path, name);
+    path[MAX_PATH - 1] = '\0';
+    size_t len = strlen(path);
+    if (len < MAX_PATH - 1) {
+        strncat(path, name, MAX_PATH - 1 - len);
+    }
 
     FILE* file = fopen(path, "rb");
     if (file == NULL) {
         return FALSE;
     }
 
-    fseek(file, 0x1e, SEEK_SET);
+    if (fseek(file, 0x1e, SEEK_SET) != 0) {
+        fclose(file);
+        return FALSE;
+    }
     for (int i = 0; i < 236; i++) {
-        rgb[i][0] = (BYTE)(fgetc(file) << 2);
-        rgb[i][1] = (BYTE)(fgetc(file) << 2);
-        rgb[i][2] = (BYTE)(fgetc(file) << 2);
+        int r = fgetc(file);
+        int g = fgetc(file);
+        int b = fgetc(file);
+        if (r == EOF || g == EOF || b == EOF) {
+            fclose(file);
+            return FALSE;
+        }
+        rgb[i][0] = (BYTE)(r << 2);
+        rgb[i][1] = (BYTE)(g << 2);
+        rgb[i][2] = (BYTE)(b << 2);
     }
     fclose(file);
     return TRUE;

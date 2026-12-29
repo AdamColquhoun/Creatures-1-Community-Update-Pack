@@ -139,9 +139,12 @@ CToolOLE::~CToolOLE()
 // 0x0040ab90
 void CToolOLE::OnFinalRelease()
 {
-    CWnd* wnd = AfxGetApp()->m_pMainWnd;
-    if (wnd != NULL)
-        PostMessage(wnd->m_hWnd, WM_CLOSE, 0, 0);
+    CWinApp* app = AfxGetApp();
+    if (app != NULL) {
+        CWnd* wnd = app->m_pMainWnd;
+        if (wnd != NULL && wnd->m_hWnd != NULL)
+            PostMessage(wnd->m_hWnd, WM_CLOSE, 0, 0);
+    }
     CCmdTarget::OnFinalRelease();
 }
 
@@ -149,8 +152,8 @@ void CToolOLE::OnFinalRelease()
 // 0x0040abc0
 BOOL CToolOLE::Communicate(VARIANT* event, VARIANT* argument)
 {
-    // REVIEW-BUG R-BRK-02: m_sheet is not tested. If the game calls Communicate before InitInstance has
-    // created the sheet, or after ExitInstance deleted it (m_sheet is left dangling), this calls through a
-    // NULL or freed pointer and crashes the kit.
-    return ((CBreedersKitApp*)AfxGetApp())->m_sheet->OnCommunicate(event, argument);
+    CBreedersKitApp* app = (CBreedersKitApp*)AfxGetApp();
+    if (app == NULL || app->m_sheet == NULL || event == NULL)
+        return FALSE;
+    return app->m_sheet->OnCommunicate(event, argument);
 }

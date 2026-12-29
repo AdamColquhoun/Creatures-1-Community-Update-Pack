@@ -89,12 +89,14 @@ CItem::~CItem()
 void CItem::Serialize(CArchive& ar)
 {
     if (ar.IsStoring()) {
-        m_pSprite->SerializeBits(ar, NULL);
+        if (m_pSprite != NULL)
+            m_pSprite->SerializeBits(ar, NULL);
         operator<<(ar, m_name);
         operator<<(ar, m_description);
     } else {
-        if (m_pCanvas != NULL) {
+        if (m_pSprite != NULL) {
             delete m_pSprite;
+            m_pSprite = NULL;
         }
         m_pSprite = new CSprite;
         if (m_pSprite != NULL) {
@@ -131,5 +133,6 @@ BOOL CItem::LoadFile(LPCSTR pszFileName)
 // 0x004088f0
 void CItem::Draw(CDIB* pDst, POINT* pPos, BOOL transparent)
 {
-    m_pSprite->Draw(pDst, transparent, pPos, NULL);
+    if (m_pSprite != NULL)
+        m_pSprite->Draw(pDst, transparent, pPos, NULL);
 }

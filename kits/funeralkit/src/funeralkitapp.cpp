@@ -19,6 +19,7 @@
 // CWinApp), 0x00406d9c / 0x00406db7 / 0x00406dcb (InitInstance: CObject::operator delete 0x00401670 of the sheet / the sound manager,
 // ~CString of the caption), 0x00406f4b / 0x00406f53 / 0x00406f65 (RegisterTool: the two CStrings, ~CRegistryHandler).
 #include <windows.h>
+#include <stdio.h>
 #include "funeralkitapp.h"
 #include "funeralsheet.h"
 #include "registryhandler.h"
@@ -116,8 +117,11 @@ BOOL CFuneralKitApp::InitInstance()
         return FALSE;
 
     // Creates the window, the cover page and (if earlier graves exist) the photo-album page.
-    if (!sheet->CreateFuneralSheet())
+    if (!sheet->CreateFuneralSheet()) {
+        delete sheet;
+        m_sheet = NULL;
         return FALSE;
+    }
 
     m_pMainWnd = m_sheet;
 
@@ -125,10 +129,12 @@ BOOL CFuneralKitApp::InitInstance()
     if (g_soundManager == NULL)
         g_soundManager = new SoundManager;
 
-    // 64 KB of sound cache; 0x6674696b is the sound id "kitf" (Sounds\kitf.wav), played looping at volume -1000
-    // (-10 dB, a bit quieter than full), centred (pan 0). Its slot number goes into m_music.
-    g_soundManager->SetCacheSize(64);
-    g_soundManager->Play(0x6674696b, &m_music, -1000, 0, TRUE);
+    if (g_soundManager != NULL) {
+        // 64 KB of sound cache; 0x6674696b is the sound id "kitf" (Sounds\kitf.wav), played looping at volume -1000
+        // (-10 dB, a bit quieter than full), centred (pan 0). Its slot number goes into m_music.
+        g_soundManager->SetCacheSize(64);
+        g_soundManager->Play(0x6674696b, &m_music, -1000, 0, TRUE);
+    }
     return TRUE;
 }
 
@@ -137,7 +143,8 @@ BOOL CFuneralKitApp::InitInstance()
 void CFuneralKitApp::StopMusic()
 {
     if (m_music != -1) {
-        g_soundManager->Stop(m_music, FALSE);
+        if (g_soundManager != NULL)
+            g_soundManager->Stop(m_music, FALSE);
         m_music = -1;
     }
 }
@@ -146,7 +153,9 @@ void CFuneralKitApp::StopMusic()
 // 0x00406e10
 void CFuneralKitApp::PlayMusic()
 {
-    g_soundManager->Play(0x6674696b, &m_music, -1000, 0, TRUE);
+    if (g_soundManager != NULL && m_music == -1) {
+        g_soundManager->Play(0x6674696b, &m_music, -1000, 0, TRUE);
+    }
 }
 
 // Adds the kit to the game's kit menu: writes "Tool9" = "Funeral.OLE|<title>|<tooltip>|9" under
@@ -165,8 +174,16 @@ BOOL CFuneralKitApp::RegisterTool()
     description.LoadString(0x6b);  // "Pay your respects"
     char name[96];
     char value[192];
-    wsprintf(name, "Tool%d", 9);
-    wsprintf(value, "%s|%s|%s|%d", "Funeral.OLE", (LPCSTR)title, (LPCSTR)description, 9);
+    int n1 = _snprintf(name, sizeof(name) - 1, "Tool%d", 9);
+    if (n1 < 0)
+        name[sizeof(name) - 1] = '\0';
+    else
+        name[n1] = '\0';
+    int n2 = _snprintf(value, sizeof(value) - 1, "%s|%s|%s|%d", "Funeral.OLE", (LPCSTR)title, (LPCSTR)description, 9);
+    if (n2 < 0)
+        value[sizeof(value) - 1] = '\0';
+    else
+        value[n2] = '\0';
     registry.SetString(FALSE, name, value);
     return TRUE;
 }
@@ -197,9 +214,8 @@ int CFuneralKitApp::ExitInstance()
     }
     if (m_sheet != NULL) {
         m_sheet->DestroyWindow();
-        if (m_sheet != NULL) {
-            delete m_sheet;
-        }
+        delete m_sheet;
+        m_sheet = NULL;
     }
     return CWinApp::ExitInstance();
 }

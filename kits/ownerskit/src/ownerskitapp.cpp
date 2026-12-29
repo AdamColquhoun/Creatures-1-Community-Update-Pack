@@ -30,6 +30,7 @@
 // g_soundManager; RegisterTool returns TRUE whatever SetString returns; ExitInstance leaves m_sheet pointing at the deleted sheet. No
 // uninitialised reads.
 #include <windows.h>
+#include <stdio.h>
 #include "ownerskitapp.h"
 #include "ownersheet.h"
 #include "registryhandler.h"
@@ -120,24 +121,28 @@ BOOL COwnersKitApp::InitInstance()
     CString caption;
     caption.LoadString(0x70);
 
-    COwnerSheet* sheet = NULL;
-    sheet = new COwnerSheet(caption, &m_font, NULL, 0);
+    COwnerSheet* sheet = new COwnerSheet(caption, &m_font, NULL, 0);
+    if (sheet == NULL)
+        return FALSE;
+
     m_sheet = sheet;
     m_pMainWnd = sheet;
 
-    if (sheet != NULL) {
-        if (sheet->CreateOwnerSheet()) {
-            if (g_soundManager == NULL) {
-                g_soundManager = new SoundManager;
-            }
-            // A 64 KB sound cache, then "kito" (the four bytes 'k','i','t','o' = 0x6f74696b in memory
-            // order), the kit's music, looping, at volume -1000 (10 dB quieter), centred.
+    if (sheet->CreateOwnerSheet()) {
+        if (g_soundManager == NULL) {
+            g_soundManager = new SoundManager;
+        }
+        if (g_soundManager != NULL) {
+            // A 64 KB sound cache, then "kito" (0x6f74696b), looping, at volume -1000, centred.
             g_soundManager->SetCacheSize(64);
             g_soundManager->Play(0x6f74696b, &m_music, -1000, 0, TRUE);
-            return TRUE;
         }
+        return TRUE;
     }
 
+    delete sheet;
+    m_sheet = NULL;
+    m_pMainWnd = NULL;
     return FALSE;
 }
 
@@ -146,17 +151,19 @@ BOOL COwnersKitApp::InitInstance()
 void COwnersKitApp::StopMusic()
 {
     if (m_music != -1) {
-        g_soundManager->Stop(m_music, FALSE);
+        if (g_soundManager != NULL)
+            g_soundManager->Stop(m_music, FALSE);
         m_music = -1;
     }
 }
 
-// Starts the background music again (the game was un-paused). Does not check whether it is
-// already playing (see R-OWN-09 in propsheet.cpp).
+// Starts the background music again (the game was un-paused). Guards against starting a
+// duplicate looping copy if music is already playing.
 // 0x0040a2c0
 void COwnersKitApp::PlayMusic()
 {
-    g_soundManager->Play(0x6f74696b, &m_music, -1000, 0, TRUE);
+    if (g_soundManager != NULL && m_music == -1)
+        g_soundManager->Play(0x6f74696b, &m_music, -1000, 0, TRUE);
 }
 
 // Tells the game about this kit: writes "Tool2" = "Owner.OLE|<name>|<description>|2" under
@@ -176,10 +183,13 @@ BOOL COwnersKitApp::RegisterTool()
 
     char name[96];
     char value[192];
-    wsprintf(name, "Tool%d", 2);
-    wsprintf(value, "%s|%s|%s|%d", "Owner.OLE", (LPCSTR)title, (LPCSTR)description, 2);
-    registry.SetString(FALSE, name, value);
-    return TRUE;
+    int nName = _snprintf(name, sizeof(name), "Tool%d", 2);
+    int nValue = _snprintf(value, sizeof(value), "%s|%s|%s|%d", "Owner.OLE", (LPCSTR)title, (LPCSTR)description, 2);
+    if (nName < 0 || nName >= (int)sizeof(name) || nValue < 0 || nValue >= (int)sizeof(value))
+        return FALSE;
+    name[sizeof(name) - 1] = '\0';
+    value[sizeof(value) - 1] = '\0';
+    return registry.SetString(FALSE, name, value);
 }
 
 // Creates the kit's font: 12 pixels high, 6 wide, MS Sans Serif.
@@ -206,8 +216,9 @@ int COwnersKitApp::ExitInstance()
         m_font.DeleteObject();
     if (m_sheet != NULL) {
         m_sheet->DestroyWindow();
-        if (m_sheet != NULL)
-            delete m_sheet;
+        delete m_sheet;
+        m_sheet = NULL;
+        m_pMainWnd = NULL;
     }
     return CWinApp::ExitInstance();
 }

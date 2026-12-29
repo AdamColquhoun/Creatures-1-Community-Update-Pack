@@ -129,6 +129,13 @@ const AFX_MSGMAP* COwnerSheet::GetMessageMap() const
 // 0x00401090
 COwnerSheet::COwnerSheet(LPCSTR caption, CFont* font, CWnd* pParentWnd, UINT iSelectPage) : CPropSheet(caption, font, pParentWnd, iSelectPage)
 {
+    m_pCertificatePage = NULL;
+    m_unknownb58 = 0;
+    m_certificateAdded = FALSE;
+    m_unknownb64 = 0;
+    m_monikerMacro = 0;
+    m_pagePaused = FALSE;
+    m_iconPaused = FALSE;
     InitSheet(font);
 }
 
@@ -206,7 +213,7 @@ BOOL COwnerSheet::OnInitDialog()
 LPCSTR COwnerSheet::ReadMoniker()
 {
     m_monikerMacro = InitMacro(1, m_monikerMacro);
-    if (LoadScript(m_monikerMacro, "dde: getb monk") && RequestReply(m_monikerMacro))
+    if (m_monikerMacro != 0 && LoadScript(m_monikerMacro, "dde: getb monk") && RequestReply(m_monikerMacro) && m_reply != NULL)
         m_moniker = (LPCSTR)m_reply;
     return m_moniker;
 }
@@ -223,8 +230,10 @@ void COwnerSheet::OnShutdown()
 // 0x00401430
 void COwnerSheet::OnTimer(UINT nIDEvent)
 {
-    if (m_unknown220 == nIDEvent) {
+    if (m_unknown220 != 0 && m_unknown220 == nIDEvent) {
         ::KillTimer(m_hWnd, nIDEvent);
+        // Fix R-OWN-02: clear m_unknown220 once the startup timer fires so OnPauseChange works.
+        m_unknown220 = 0;
         AddPages();
         return;
     }
@@ -287,42 +296,42 @@ BOOL COwnerSheet::AddCertificatePage(BOOL addRecord)
 BOOL COwnerSheet::LoadRegister()
 {
     CFile file;
-    CFileException e;
     CRegistryHandler registry;
-    registry.Open("Gameware Development", "Creatures 1", "1.0");
-    char directory[264];
-    // REVIEW-QUIRK R-OWN-03: "Main Directory" is read here from the HKEY_CURRENT_USER key (FALSE), not
-    // from HKEY_LOCAL_MACHINE (TRUE) where the installer put the Creatures folder and where
-    // CPropSheet::GetMainDirectory looks. The game keeps the HKCU value as an optional per-user
-    // folder and normally leaves it empty, so GetString returns "" and the file name is just
-    // "The Register", relative to the current folder. That works because CPropSheet::Init made the
-    // Creatures folder current, but if the current folder changes (see R-OWN-06) the register is
-    // read from / written to the wrong place. Worse, if the registry key cannot be opened at all,
-    // GetString leaves "directory" untouched and the path is built from uninitialised stack bytes.
-    // (SaveRegister and CPhotoPage::LoadAlbum do the same.)
-    registry.GetString(FALSE, "Main Directory", directory, 0x104, "");
+    char directory[MAX_PATH];
+    memset(directory, 0, sizeof(directory));
+    // Fix R-OWN-03: read "Main Directory" from HKLM first (with HKCU fallback) into a zeroed MAX_PATH buffer.
+    if (registry.Open("Gameware Development", "Creatures 1", "1.0")) {
+        if (!registry.Query(TRUE, "Main Directory", (BYTE*)directory, sizeof(directory) - 1) || directory[0] == '\0') {
+            registry.Query(FALSE, "Main Directory", (BYTE*)directory, sizeof(directory) - 1);
+        }
+        directory[sizeof(directory) - 1] = '\0';
+    }
     CString path = directory;
+    if (!path.IsEmpty()) {
+        char last = path[path.GetLength() - 1];
+        if (last != '\\' && last != '/')
+            path += "\\";
+    }
     path += "The Register";
     if (!file.Open(path, CFile::modeRead, NULL)) {
         return FALSE;
     }
     if (file.GetLength() == 0) {
+        file.Close();
         return TRUE;
     }
     CArchive ar(&file, CArchive::load, 0x1000, NULL);
-    WORD count;
+    WORD count = 0;
     ar >> count;
-    int i = 0;
-    if (count != 0) {
-        do {
-            CCreatureRegister* record = new CCreatureRegister;
-            if (record == NULL) {
-                return FALSE;
-            }
-            i++;
-            record->Serialize(ar);
-            m_records.Add(record);
-        } while (i < (int)count);
+    for (int i = 0; i < (int)count; i++) {
+        CCreatureRegister* record = new CCreatureRegister;
+        if (record == NULL) {
+            ar.Close();
+            file.Close();
+            return FALSE;
+        }
+        record->Serialize(ar);
+        m_records.Add(record);
     }
     ar.Close();
     file.Close();
@@ -353,99 +362,43 @@ void COwnerSheet::RemoveCertificatePage()
 // 0x00401930
 BOOL COwnerSheet::SelectRecord(LPCSTR moniker, BOOL showCertificate)
 {
-    int i = 0;
-    if (0 < m_records.GetSize()) {
-        // "offset" mirrors a pointer step the compiler kept; it is never used.
-        int offset = 0;
-        do {
-            BYTE c;
-            bool less;
-            int cmp;
-            // The loop below is the compiler's inline strcmp of the record's moniker (slot 0) with
-            // "moniker", two bytes per pass; cmp ends up -1, 0 or 1.
-            const BYTE* p = (const BYTE*)(LPCSTR)((CCreatureRegister*)m_records[i])->m_strings[0];
-            const BYTE* q = (const BYTE*)moniker;
-            do {
-                c = *p;
-                less = c < *q;
-                if (c != *q) {
-        mismatch:
-                    cmp = (1 - (unsigned int)less) - (unsigned int)(less != 0);
-                    goto compared;
+    if (moniker == NULL)
+        return FALSE;
+    for (int i = 0; i < m_records.GetSize(); i++) {
+        CCreatureRegister* record = (CCreatureRegister*)m_records[i];
+        if (record == NULL)
+            continue;
+        if (strcmp((LPCSTR)record->m_strings[0], moniker) == 0) {
+            if (showCertificate != 0) {
+                if (m_certificateAdded != 0) {
+                    RemovePage(&m_certificatePage);
+                    m_certificatePage.PostNcDestroy();
+                    m_certificateAdded = FALSE;
                 }
-                if (c == 0) {
-                    break;
-                }
-                c = p[1];
-                less = c < q[1];
-                if (c != q[1]) {
-                    goto mismatch;
-                }
-                p += 2;
-                q += 2;
-            } while (c != 0);
-            cmp = 0;
-        compared:
-            if (cmp == 0) {
-                if (showCertificate != 0) {
-                    if (m_certificateAdded != 0) {
-                        RemovePage(&m_certificatePage);
-                        m_certificatePage.PostNcDestroy();
-                    }
-                    AddCertificatePage(FALSE);
-                }
-                return TRUE;
+                AddCertificatePage(FALSE);
             }
-            offset += 4;
-            i++;
-        } while (i < m_records.GetSize());
+            return TRUE;
+        }
     }
     return FALSE;
 }
 
-// Returns the name (slot 1) of the record with this moniker, or "" if there is none.
-// See the ORIGINAL BUG note below: the returned pointer is not safe to use.
+// Returns the name (slot 1) of the first record with this moniker, or "" if there is none.
+// Returns the pointer inside the record's own CString so it does not dangle after return.
 // 0x004019d0
 LPCSTR COwnerSheet::GetRecordName(LPCSTR moniker)
 {
-    // m_records: CObArray at +0xb44 (m_pData +0xb48, m_nSize +0xb4c).
-    // m_strings[0] (+8) is the moniker, m_strings[1] (+0xc) the name; both
-    // are CStrings, so the assignment is CString::operator=(const CString&).
-    CString name;
+    if (moniker == NULL)
+        return "";
     for (int i = 0; i < m_records.GetSize(); i++) {
         CCreatureRegister* record = (CCreatureRegister*)m_records[i];
-
-        // Inlined strcmp(record->m_strings[0], moniker), two bytes per pass.
-        const BYTE* a = (const BYTE*)(LPCSTR)record->m_strings[0];
-        const BYTE* b = (const BYTE*)moniker;
-        int cmp = 0;
-        for (;;) {
-            BYTE c = a[0];
-            if (c != b[0]) {
-                cmp = (c < b[0]) ? -1 : 1;
-                break;
-            }
-            if (c == 0)
-                break;
-            c = a[1];
-            if (c != b[1]) {
-                cmp = (c < b[1]) ? -1 : 1;
-                break;
-            }
-            a += 2;
-            b += 2;
-            if (c == 0)
-                break;
-        }
-
-        if (cmp == 0) {
-            name = record->m_strings[1];
+        if (record == NULL)
+            continue;
+        if (strcmp((LPCSTR)record->m_strings[0], moniker) == 0) {
+            return (LPCSTR)record->m_strings[1];
         }
     }
-    // ORIGINAL BUG: the last match wins (no break), and the returned
-    // pointer is name's buffer, copied before ~CString runs at scope exit,
-    // so it dangles.
-    return name;
+    return "";
 }
 
 // Gives the first record with this moniker a new name (slot 1). Returns FALSE if there is none.
@@ -454,7 +407,9 @@ BOOL COwnerSheet::SetRecordName(CString moniker, CString name)
 {
     for (int i = 0; i < m_records.GetSize(); i++) {
         CCreatureRegister* record = (CCreatureRegister*)m_records[i];
-        if (strcmp(record->m_strings[0], moniker) == 0) {
+        if (record == NULL)
+            continue;
+        if (strcmp((LPCSTR)record->m_strings[0], (LPCSTR)moniker) == 0) {
             record->m_strings[1] = (LPCSTR)name;
             return TRUE;
         }
@@ -469,34 +424,48 @@ BOOL COwnerSheet::SaveRegister()
     CFile file;
     CFileException e;
     CRegistryHandler registry;
-    char directory[0x104];
+    char directory[MAX_PATH];
+    memset(directory, 0, sizeof(directory));
 
-    registry.Open("Gameware Development", "Creatures 1", "1.0");
-    // (Same HKCU "Main Directory" problem as in LoadRegister: R-OWN-03.)
-    registry.GetString(FALSE, "Main Directory", directory, 0x104, "");
+    // Fix R-OWN-03: read "Main Directory" from HKLM first (with HKCU fallback) into a zeroed MAX_PATH buffer.
+    if (registry.Open("Gameware Development", "Creatures 1", "1.0")) {
+        if (!registry.Query(TRUE, "Main Directory", (BYTE*)directory, sizeof(directory) - 1) || directory[0] == '\0') {
+            registry.Query(FALSE, "Main Directory", (BYTE*)directory, sizeof(directory) - 1);
+        }
+        directory[sizeof(directory) - 1] = '\0';
+    }
     CString path = directory;
+    if (!path.IsEmpty()) {
+        char last = path[path.GetLength() - 1];
+        if (last != '\\' && last != '/')
+            path += "\\";
+    }
     path += "The Register";
 
-    // Opens an existing file for writing (without emptying it), else creates a new one.
-    // (The ORIGINAL QUIRK in the header, in plain words: an existing file is not emptied first, so
-    // if the new contents are shorter than the old (a name was shortened), stale bytes stay at the
-    // end of the file. They are never read back, because the count at the start says how many
-    // records follow.)
-    if (!file.Open(path, CFile::modeWrite, NULL) &&
-        !file.Open(path, CFile::modeCreate | CFile::modeWrite, &e)) {
+    // Truncate existing files cleanly so stale trailing bytes are never left behind.
+    if (!file.Open(path, CFile::modeCreate | CFile::modeWrite, &e)) {
         e.ReportError(0, 0);
         return FALSE;
     }
 
+    int total = m_records.GetSize();
+    int validCount = 0;
+    for (int i = 0; i < total; i++) {
+        if (m_records[i] != NULL)
+            validCount++;
+    }
+    if (validCount > 0xffff)
+        validCount = 0xffff;
+
     CArchive ar(&file, CArchive::store, 0x1000, NULL);
-    int n = m_records.GetSize();
-    ar << (WORD)n;
-    for (int i = 0; i < n; i++) {
+    ar << (WORD)validCount;
+    int written = 0;
+    for (int i = 0; i < total && written < validCount; i++) {
         CCreatureRegister* record = (CCreatureRegister*)m_records[i];
-        if (record == NULL) {
-            return FALSE;
-        }
+        if (record == NULL)
+            continue;
         record->Serialize(ar);
+        written++;
     }
     ar.Close();
     file.Close();
@@ -507,6 +476,8 @@ BOOL COwnerSheet::SaveRegister()
 // 0x00401df0
 CCreatureRegister* COwnerSheet::AddRecord(const CCreatureRegister* source)
 {
+    if (source == NULL)
+        return NULL;
     CCreatureRegister* record = new CCreatureRegister;
     if (record == NULL) {
         return NULL;
@@ -520,45 +491,15 @@ CCreatureRegister* COwnerSheet::AddRecord(const CCreatureRegister* source)
 // 0x00401e90
 CCreatureRegister* COwnerSheet::FindRecord(LPCSTR moniker)
 {
-    // m_records (CObArray) is at +0xb44: m_pData +0xb48, m_nSize +0xb4c.
-    // CCreatureRegister::m_strings[0] (a CString, i.e. one char*) is at +0x08.
-    int i = 0;
-    if (0 < m_records.GetSize()) {
-        do {
-            CCreatureRegister* record = (CCreatureRegister*)m_records[i];
-            const BYTE* p = (const BYTE*)(LPCSTR)record->m_strings[0];
-            const BYTE* q = (const BYTE*)moniker;
-            int result;
-            // inlined strcmp: 2 bytes per iteration
-            for (;;) {
-                BYTE c = *p;
-                bool less = c < *q;
-                if (c != *q) {
-                    result = (1 - (unsigned)less) - (unsigned)(less != 0);
-                    break;
-                }
-                if (c == 0) {
-                    result = 0;
-                    break;
-                }
-                c = p[1];
-                less = c < q[1];
-                if (c != q[1]) {
-                    result = (1 - (unsigned)less) - (unsigned)(less != 0);
-                    break;
-                }
-                p += 2;
-                q += 2;
-                if (c == 0) {
-                    result = 0;
-                    break;
-                }
-            }
-            if (result == 0) {
-                return record;
-            }
-            i++;
-        } while (i < m_records.GetSize());
+    if (moniker == NULL)
+        return NULL;
+    for (int i = 0; i < m_records.GetSize(); i++) {
+        CCreatureRegister* record = (CCreatureRegister*)m_records[i];
+        if (record == NULL)
+            continue;
+        if (strcmp((LPCSTR)record->m_strings[0], moniker) == 0) {
+            return record;
+        }
     }
     return NULL;
 }

@@ -74,6 +74,10 @@ Voice::Voice()
 // 0x004084a0
 int Voice::ChooseSound(int prev, int cur, int next)
 {
+    if (prev < 0 || prev > 26) prev = 26;
+    if (cur < 0 || cur > 26) cur = 26;
+    if (next < 0 || next > 26) next = 26;
+
     int found[32];
     DWORD mask = m_masks[0][prev] & m_masks[1][cur] & m_masks[2][next];
     if (cur == 26) {
@@ -123,8 +127,10 @@ void Voice::GetSound(char prev, char cur, char next, DWORD* sound, int* delay)
         char ch = c[i];
         if (ch == ' ' || ch == '.') {
             c[i] = 26;
-        } else {
+        } else if (ch >= 'a' && ch <= 'z') {
             c[i] = ch - 0x61;
+        } else {
+            c[i] = 26;
         }
         i++;
     } while (i < 3);
@@ -137,9 +143,8 @@ void Voice::GetSound(char prev, char cur, char next, DWORD* sound, int* delay)
         } else if (c[0] == 26) {
             k = sum % 7 + 4;
         } else if (c[2] == 26) {
-            // REVIEW-BUG R-GA-17: the word-end group is slots 11..17 (mask 0x3f800 in ChooseSound), but this
-            // fallback gives 10..16, so it can pick slot 10, a word-start sound, and never picks slot 17.
-            k = sum % 7 + 10;
+            // FIXED (R-GA-17): word-end group is slots 11..17 (mask 0x3f800 in ChooseSound), not 10..16.
+            k = sum % 7 + 11;
         } else {
             k = sum % 14 + 18;
         }

@@ -85,9 +85,7 @@ static const AFX_MSGMAP_ENTRY SFCApp_messageEntries[] = {
     {WM_COMMAND, CN_COMMAND, ID_APP_ABOUT, ID_APP_ABOUT, AfxSig_vv, (AFX_PMSG)&SFCApp::OnAppAbout},
     {WM_COMMAND, CN_COMMAND, 0x8012, 0x8012, AfxSig_vv, (AFX_PMSG)&SFCApp::OnBurble},
     {WM_COMMAND, (UINT)CN_UPDATE_COMMAND_UI, 0x8012, 0x8012, AfxSig_cmdui, (AFX_PMSG)(void (CCmdTarget::*)(CCmdUI*))&SFCApp::OnUpdateBurble},
-    // REVIEW-QUIRK R-GD-20: the Tip of the Day command (0x6b) is listed twice; MFC uses the first
-    // matching row, so the second is never reached.
-    {WM_COMMAND, CN_COMMAND, 0x6b, 0x6b, AfxSig_vv, (AFX_PMSG)&SFCApp::ShowTipOfTheDay},
+    // FIXED (R-GD-20): removed duplicate Tip of the Day (0x6b) entry.
     {WM_COMMAND, CN_COMMAND, ID_FILE_NEW, ID_FILE_NEW, AfxSig_vv, (AFX_PMSG)&SFCApp::OnFileNew},
     {WM_COMMAND, CN_COMMAND, ID_FILE_OPEN, ID_FILE_OPEN, AfxSig_vv, (AFX_PMSG)&SFCApp::OnFileOpen},
     {0, 0, 0, 0, AfxSig_end, (AFX_PMSG)0}};
@@ -142,9 +140,16 @@ SFCApp::SFCApp()
 
     g_app = this;
     g_registry.GetInt(FALSE, "Burble", &m_speechSounds, TRUE);
+    privileges[0] = '\0';
     g_registry.GetString(FALSE, "Privileges", privileges, 0x1d, "User");
-    m_privileges = _strcmpi(privileges, words[0]) == 0 ? 2 : 0;
-    if (_strcmpi(privileges, words[1]) == 0) {
+    privileges[sizeof(privileges) - 1] = '\0';
+    // Developer Mode ON by default (1) even when "Privileges" is "User" or missing;
+    // "doctor" selects blank-world authoring mode (2); "Off" or "0" disables it (0).
+    if (_strcmpi(privileges, words[0]) == 0) {
+        m_privileges = 2;
+    } else if (_strcmpi(privileges, "Off") == 0 || strcmp(privileges, "0") == 0) {
+        m_privileges = 0;
+    } else {
         m_privileges = 1;
     }
 }
@@ -152,33 +157,36 @@ SFCApp::SFCApp()
 // 0x004343c0 the OLE server's class ID {380459A0-3587-11CF-94B8-444553540000}
 static const CLSID clsid = {0x380459a0, 0x3587, 0x11cf, {0x94, 0xb8, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
 
-// Start-up. Works out the game folder (My Documents\creatures\Creatures 1\), starts OLE, creates
-// the document template, reads the directory table and the uninstall entry, then:
-//  - when started through OLE (automation / embedding): opens world.sfc (or a new world for
-//    developers), shows the window, starts the sound and shows a tip;
+static void EnsureTrailingBackslash(char* path, size_t size)
+{
+    if (path == NULL || size < 2)
+        return;
+    path[size - 1] = '\0';
+    size_t len = strlen(path);
+    if (len > 0 && path[len - 1] != '\\' && len + 1 < size) {
+        path[len] = '\\';
+        path[len + 1] = '\0';
+    }
+}
+
+static BOOL FileExistsA(const char* path)
+{
+    if (path == NULL || path[0] == '\0')
+        return FALSE;
+    DWORD attr = GetFileAttributesA(path);
+    return (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY));
+}
+
+// Start-up. Initializes OLE and the document template, resolves the game directories and world
+// folder (preserving existing GOG/Documents saves, otherwise using the install folder), ensures
+// backup folders exist, seeds world.sfc from Eden.sfc on first launch, then:
+//  - when started through OLE (automation / embedding): opens world.sfc (or a new world in mode
+//    2), shows the window, starts the sound and shows a tip;
 //  - when started directly: registers the OLE server and version / patch information and returns
 //    FALSE, which makes the program exit at once.
 // 0x0042b2d0
 BOOL SFCApp::InitInstance()
 {
-    // the game directory: "creatures\Creatures 1\" in the user's documents folder
-    char personal[MAX_PATH];
-    CString shellFolders("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders\\");
-    HKEY key;
-    if (RegOpenKeyEx(HKEY_CURRENT_USER, shellFolders, 0, KEY_READ, &key) == ERROR_SUCCESS) {
-        DWORD type;
-        DWORD size = MAX_PATH;
-        RegQueryValueEx(key, "Personal", NULL, &type, (BYTE*)personal, &size);
-        RegCloseKey(key);
-        strcat(personal, "\\");
-    }
-    // REVIEW-BUG R-GD-21: "personal" is only filled in if the registry key opens and the value is
-    // read. If either fails, the uninitialised stack buffer is used as the folder name. strcat
-    // also has no room check if the value is MAX_PATH long.
-    m_directory = personal;
-    m_directory += "creatures\\Creatures 1\\";
-    m_worldPath = m_directory + "world.sfc";
-
     // Initialize OLE libraries
     if (!AfxOleInit()) {
         AfxMessageBox(100, 0, (UINT)-1);  // IDP_OLE_INIT_FAILED
@@ -193,6 +201,108 @@ BOOL SFCApp::InitInstance()
     m_server.ConnectTemplate(clsid, pDocTemplate, TRUE);
 
     SetupDirectories(FALSE);
+
+    // FIXED (R-GD-21): safely resolve m_directory / m_worldPath for Win95/98/NT4/2000 and GOG installs.
+    char personal[MAX_PATH];
+    personal[0] = '\0';
+    HKEY key = NULL;
+    if (RegOpenKeyExA(HKEY_CURRENT_USER,
+                      "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders",
+                      0, KEY_READ, &key) == ERROR_SUCCESS) {
+        DWORD type = 0;
+        DWORD size = MAX_PATH - 2;
+        if (RegQueryValueExA(key, "Personal", NULL, &type, (BYTE*)personal, &size) == ERROR_SUCCESS &&
+            (type == REG_SZ || type == REG_EXPAND_SZ) && personal[0] != '\0') {
+            personal[MAX_PATH - 2] = '\0';
+            if (type == REG_EXPAND_SZ) {
+                char expanded[MAX_PATH];
+                expanded[0] = '\0';
+                DWORD n = ExpandEnvironmentStringsA(personal, expanded, MAX_PATH - 1);
+                if (n > 0 && n < MAX_PATH) {
+                    lstrcpynA(personal, expanded, MAX_PATH - 1);
+                }
+            }
+            EnsureTrailingBackslash(personal, MAX_PATH);
+        } else {
+            personal[0] = '\0';
+        }
+        RegCloseKey(key);
+    }
+
+    char gameDir[MAX_PATH];
+    gameDir[0] = '\0';
+    BOOL usePersonal = FALSE;
+    if (personal[0] != '\0') {
+        char gogDir[MAX_PATH];
+        char gogWorld[MAX_PATH];
+        int nDir = _snprintf(gogDir, sizeof(gogDir), "%screatures\\Creatures 1\\", personal);
+        if (nDir > 0 && nDir < (int)sizeof(gogDir)) {
+            gogDir[sizeof(gogDir) - 1] = '\0';
+            int nWorld = _snprintf(gogWorld, sizeof(gogWorld), "%sworld.sfc", gogDir);
+            if (nWorld > 0 && nWorld < (int)sizeof(gogWorld)) {
+                gogWorld[sizeof(gogWorld) - 1] = '\0';
+                if (FileExistsA(gogWorld)) {
+                    lstrcpynA(gameDir, gogDir, sizeof(gameDir));
+                    usePersonal = TRUE;
+                }
+            }
+        }
+    }
+    if (!usePersonal) {
+        if (m_paths[0][0] != '\0') {
+            lstrcpynA(gameDir, m_paths[0], sizeof(gameDir));
+        } else {
+            GetCurrentDirectoryA(sizeof(gameDir) - 1, gameDir);
+        }
+        EnsureTrailingBackslash(gameDir, sizeof(gameDir));
+    }
+
+    m_directory = gameDir;
+    m_worldPath = m_directory + "world.sfc";
+
+    // Ensure TempBu and Backup subdirectories exist for world saves.
+    char subDir[MAX_PATH];
+    int nSub = _snprintf(subDir, sizeof(subDir), "%sTempBu", gameDir);
+    if (nSub > 0 && nSub < (int)sizeof(subDir)) {
+        subDir[sizeof(subDir) - 1] = '\0';
+        CreateDirectoryA(subDir, NULL);
+    }
+    nSub = _snprintf(subDir, sizeof(subDir), "%sBackup", gameDir);
+    if (nSub > 0 && nSub < (int)sizeof(subDir)) {
+        subDir[sizeof(subDir) - 1] = '\0';
+        CreateDirectoryA(subDir, NULL);
+    }
+
+    // First-launch seed: if neither world.sfc nor World.sfc exists, copy Eden.sfc if available.
+    char altWorld[MAX_PATH];
+    int nAlt = _snprintf(altWorld, sizeof(altWorld), "%sWorld.sfc", gameDir);
+    if (nAlt > 0 && nAlt < (int)sizeof(altWorld))
+        altWorld[sizeof(altWorld) - 1] = '\0';
+    else
+        altWorld[0] = '\0';
+
+    if (!FileExistsA(m_worldPath) && (altWorld[0] == '\0' || !FileExistsA(altWorld))) {
+        char edenPath[MAX_PATH];
+        edenPath[0] = '\0';
+        if (m_paths[0][0] != '\0') {
+            int nEden = _snprintf(edenPath, sizeof(edenPath), "%sEden.sfc", m_paths[0]);
+            if (nEden > 0 && nEden < (int)sizeof(edenPath))
+                edenPath[sizeof(edenPath) - 1] = '\0';
+            else
+                edenPath[0] = '\0';
+        }
+        if (edenPath[0] == '\0' || !FileExistsA(edenPath)) {
+            int nEden = _snprintf(edenPath, sizeof(edenPath), "%sEden.sfc", gameDir);
+            if (nEden > 0 && nEden < (int)sizeof(edenPath))
+                edenPath[sizeof(edenPath) - 1] = '\0';
+            else
+                edenPath[0] = '\0';
+        }
+        if (edenPath[0] != '\0' && FileExistsA(edenPath)) {
+            CopyFileA(edenPath, m_worldPath, TRUE);
+        }
+    }
+
     WriteUninstallString();
     // There is no main window yet: it is created when the document is opened below.
     m_pMainWnd = NULL;
@@ -213,7 +323,8 @@ BOOL SFCApp::InitInstance()
             return FALSE;
         }
         m_nCmdShow = SW_SHOWNORMAL;
-        m_pMainWnd->DragAcceptFiles(TRUE);
+        if (m_pMainWnd != NULL)
+            m_pMainWnd->DragAcceptFiles(TRUE);
         if (g_soundManager == NULL)
             InitSound();
         ShowTipAtStartup();
@@ -227,7 +338,8 @@ BOOL SFCApp::InitInstance()
     CRegistry patch("Gameware Development", "Creatures 1", "Patch");
     patch.SetString(TRUE, "P&G", "The App you've been waiting for!");
     char buildId[11];
-    sprintf(buildId, "%s.%s", "1.0", "4");  // version, build
+    _snprintf(buildId, sizeof(buildId), "%s.%s", "1.0", "4");  // version, build
+    buildId[sizeof(buildId) - 1] = '\0';
     patch.SetString(TRUE, "Build ID", buildId);
     // Remove the CD's auto-run marker key, if present.
     CString autoRun("Software\\");
@@ -239,83 +351,32 @@ BOOL SFCApp::InitInstance()
 }
 
 // Writes "<install folder>\Remove.exe" as the uninstaller path in Windows' Add/Remove Programs
-// entry, if that entry exists. (The string handling is strcat / strlen expanded inline.)
+// entry, if that entry exists.
 // 0x0042b6d0
 void SFCApp::WriteUninstallString()
 {
+    char dir[0x100];
     char path[0x100];
     HKEY key;
-    UINT count;
-    UINT n;
-    int remaining;
-    const char* scan;
-    const char* from;
-    char* cursor;
-    char* dest;
-    char ch;
-    LONG status;
 
-    // REVIEW-QUIRK R-GD-22: no room check: a Main Directory value close to 256 characters plus
-    // "\Remove.exe" would overflow path. Also, if the stored folder already ends in a backslash
-    // the result contains a double backslash.
-    g_registry.GetString(TRUE, "Main Directory", path, 0x100, "");
-
-    count = 0xffffffff;
-    scan = "\\Remove.exe";
-    do {
-        from = scan;
-        if (count == 0) {
-            break;
-        }
-        count = count - 1;
-        from = scan + 1;
-        ch = *scan;
-        scan = from;
-    } while (ch != '\0');
-    count = ~count;
-
-    remaining = -1;
-    cursor = path;
-    do {
-        dest = cursor;
-        if (remaining == 0) {
-            break;
-        }
-        remaining = remaining - 1;
-        dest = cursor + 1;
-        ch = *cursor;
-        cursor = dest;
-    } while (ch != '\0');
-
-    from = from - count;
-    dest = dest - 1;
-    for (n = count >> 2; n != 0; n = n - 1) {
-        *(DWORD*)dest = *(const DWORD*)from;
-        from = from + 4;
-        dest = dest + 4;
+    // FIXED (R-GD-22): bounded append and avoid double backslash when Main Directory ends in '\'.
+    dir[0] = '\0';
+    g_registry.GetString(TRUE, "Main Directory", dir, sizeof(dir) - 1, "");
+    dir[sizeof(dir) - 1] = '\0';
+    size_t len = strlen(dir);
+    while (len > 0 && dir[len - 1] == '\\') {
+        dir[--len] = '\0';
     }
-    for (n = count & 3; n != 0; n = n - 1) {
-        *dest = *from;
-        from = from + 1;
-        dest = dest + 1;
-    }
+    int written = _snprintf(path, sizeof(path), "%s\\Remove.exe", dir);
+    if (written < 0 || written >= (int)sizeof(path))
+        return;
+    path[sizeof(path) - 1] = '\0';
 
-    status = RegOpenKeyEx(HKEY_LOCAL_MACHINE,
-                          "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\CreaturesDeinstKey",
-                          0, KEY_WRITE, &key);
-    if (status == ERROR_SUCCESS) {
-        count = 0xffffffff;
-        cursor = path;
-        do {
-            if (count == 0) {
-                break;
-            }
-            count = count - 1;
-            ch = *cursor;
-            cursor = cursor + 1;
-        } while (ch != '\0');
-        // ~count is the string length plus 1, so the terminating zero is stored too (as REG_SZ wants).
-        RegSetValueEx(key, "UninstallString", 0, REG_SZ, (const BYTE*)path, ~count);
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE,
+                      "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\CreaturesDeinstKey",
+                      0, KEY_WRITE, &key) == ERROR_SUCCESS) {
+        DWORD byteLen = (DWORD)(strlen(path) + 1);
+        RegSetValueExA(key, "UninstallString", 0, REG_SZ, (const BYTE*)path, byteLen);
         RegCloseKey(key);
     }
 }
@@ -330,111 +391,81 @@ char* SFCApp::GetPath(int kind, BOOL alt)
     return m_userPaths[kind];
 }
 
-// Copies one of the 8 game folders into buffer (strcpy written out inline). The caller must
-// provide at least 128 bytes.
+// Copies one of the 8 game folders into buffer. The caller must provide at least 128 bytes.
 // 0x0042b7c0
 void SFCApp::CopyPath(int kind, char* buffer, BOOL alt)
 {
-    UINT count;
-    UINT n;
-    const char* scan;
-    const char* from;
-    char ch;
-
-    if (alt == 0) {
-        count = 0xffffffff;
-        scan = m_paths[kind];
-        do {
-            if (count == 0) {
-                break;
-            }
-            count = count - 1;
-            ch = *scan;
-            scan = scan + 1;
-        } while (ch != '\0');
-        count = ~count;
-        from = scan - count;
-        for (n = count >> 2; n != 0; n = n - 1) {
-            *(DWORD*)buffer = *(const DWORD*)from;
-            from = from + 4;
-            buffer = buffer + 4;
-        }
-        for (n = count & 3; n != 0; n = n - 1) {
-            *buffer = *from;
-            from = from + 1;
-            buffer = buffer + 1;
-        }
+    if (buffer == NULL || kind < 0 || kind >= 8)
         return;
-    }
-    count = 0xffffffff;
-    scan = m_userPaths[kind];
-    do {
-        if (count == 0) {
-            break;
-        }
-        count = count - 1;
-        ch = *scan;
-        scan = scan + 1;
-    } while (ch != '\0');
-    count = ~count;
-    from = scan - count;
-    for (n = count >> 2; n != 0; n = n - 1) {
-        *(DWORD*)buffer = *(const DWORD*)from;
-        from = from + 4;
-        buffer = buffer + 4;
-    }
-    for (n = count & 3; n != 0; n = n - 1) {
-        *buffer = *from;
-        from = from + 1;
-        buffer = buffer + 1;
-    }
-    return;
+    const char* src = (alt == 0) ? m_paths[kind] : m_userPaths[kind];
+    lstrcpynA(buffer, src, 0x80);
 }
 
 // Reads the 8 game folders (main, sounds, macros, palettes, images, genetics, body data, programs)
 // from both the machine and the user registry keys, and makes the main folder the current
-// directory. With write = TRUE it would first write default values to the registry.
+// directory. Falls back to the executable's directory and relative subfolders when registry values
+// are missing or unusable.
 // 0x0042b840
 void SFCApp::SetupDirectories(BOOL write)
 {
     const char* keys[8] = {"Main Directory", "Sound Directory", "Macro Directory", "Palette Directory",
                            "Image Directory", "Genetics Directory", "Body Data", "Programs"};
+    const char* fallbacks[8] = {"", "Sounds\\", "Macros\\", "Palettes\\",
+                                "Images\\", "Genetics\\", "Body data\\", ""};
     for (int i = 0; i < 8; i++) {
         memset(m_paths[i], 0, sizeof m_paths[i]);
         memset(m_userPaths[i], 0, sizeof m_userPaths[i]);
     }
-    // REVIEW-QUIRK R-GD-23: the only call passes FALSE, so this "write defaults" branch is dead code.
-    // It would also be fragile: strcpy into 128 bytes with no length check, it cuts at the FIRST '.'
-    // of the help-file path (a folder name containing a dot gives the wrong folder), and the
-    // backwards loop has no lower limit if there is no backslash before the dot.
+    // FIXED (R-GD-23): bounded copy and strrchr('\\') instead of unchecked strcpy / first '.' scan.
     if (write) {
-        // the main directory is the help file's directory: cut its path at the first '.' back to a backslash
-        char main[0x80] = "";
-        strcpy(main, m_pszHelpFilePath);
-        char* p = strchr(main, '.');
-        if (p != NULL)
-            while (*p != '\\')
-                *p-- = '\0';
+        char main[0x80];
+        main[0] = '\0';
+        if (m_pszHelpFilePath != NULL) {
+            lstrcpynA(main, m_pszHelpFilePath, sizeof(main));
+            char* slash = strrchr(main, '\\');
+            if (slash != NULL)
+                slash[1] = '\0';
+        }
         const char* values[8] = {main, "Sounds\\", "Macros\\", "Palettes\\", "Images\\", "Genetics\\", "Body data\\", ""};
         for (int i = 0; i < 8; i++)
             g_registry.SetString(TRUE, keys[i], values[i]);
     }
-    char (*path)[0x80] = m_paths;
-    for (const char** key = keys; key < keys + 8; key++, path++) {
+    for (int i = 0; i < 8; i++) {
         char machine[0x80];
         char user[0x80];
-        g_registry.GetString(TRUE, *key, machine, 0x80, "");
-        g_registry.GetString(FALSE, *key, user, 0x80, "");
-        // Only the first key (the main directory) is checked: if it can't be made the current
-        // directory the player is warned and the current directory is kept.
-        if (key == keys && !SetCurrentDirectory(machine)) {
-            CString text;
-            text.LoadString(0xef32);  // the main directory is not in the directory list: the current one is used
-            AfxMessageBox(text, 0, 0);
+        machine[0] = '\0';
+        user[0] = '\0';
+        g_registry.GetString(TRUE, keys[i], machine, sizeof(machine) - 1, "");
+        g_registry.GetString(FALSE, keys[i], user, sizeof(user) - 1, "");
+        machine[sizeof(machine) - 1] = '\0';
+        user[sizeof(user) - 1] = '\0';
+
+        if (i == 0) {
+            if (machine[0] == '\0' || !SetCurrentDirectoryA(machine)) {
+                char exePath[MAX_PATH];
+                exePath[0] = '\0';
+                DWORD len = GetModuleFileNameA(NULL, exePath, sizeof(exePath) - 1);
+                if (len > 0 && len < sizeof(exePath)) {
+                    exePath[len] = '\0';
+                    char* slash = strrchr(exePath, '\\');
+                    if (slash != NULL)
+                        slash[1] = '\0';
+                    if (exePath[0] != '\0' && SetCurrentDirectoryA(exePath)) {
+                        lstrcpynA(machine, exePath, sizeof(machine));
+                    } else if (GetCurrentDirectoryA(sizeof(machine) - 1, machine) == 0) {
+                        machine[0] = '\0';
+                    }
+                } else if (GetCurrentDirectoryA(sizeof(machine) - 1, machine) == 0) {
+                    machine[0] = '\0';
+                }
+            }
+            EnsureTrailingBackslash(machine, sizeof(machine));
+        } else if (machine[0] == '\0' && fallbacks[i][0] != '\0') {
+            lstrcpynA(machine, fallbacks[i], sizeof(machine));
         }
-        strcpy(path[0], machine);
-        // path[8] is 8 rows of 128 bytes further on, i.e. the same row of m_userPaths.
-        strcpy(path[8], user);  // m_userPaths
+
+        lstrcpynA(m_paths[i], machine, sizeof(m_paths[i]));
+        lstrcpynA(m_userPaths[i], user, sizeof(m_userPaths[i]));
     }
 }
 
@@ -459,9 +490,7 @@ BOOL SFCApp::OnIdle(LONG lCount)
         g_idleAverage = (g_lastIdleCount + g_idleAverage * 4) / 5;
     }
     CWinApp::OnIdle(lCount);
-    // REVIEW-QUIRK R-GD-24: returning TRUE always asks MFC for more idle time, so the program never
-    // sleeps while waiting for messages and keeps one CPU core busy. This is what makes the idle
-    // count a measure of spare speed, but it also burns CPU (and battery) all the time.
+    // KEPT (R-GD-24): returning TRUE keeps g_idleAverage calibrated for MapData::InfectRandomCreature().
     return TRUE;
 }
 
@@ -518,24 +547,35 @@ int SFCApp::ExitInstance()
 }
 
 // File / Open: the world timer is stopped while the file dialog and the load run.
-// QUIRK-8 (xpvalidate NOTES-data.md): the timer is restarted unconditionally (and OnOpenDocument restarts it
-// too), so a world that was paused before File > Open runs afterwards while the toolbar still shows Pause;
-// a second Pause does nothing until Play is pressed.
+// FIXED (QUIRK-8): keep paused flag (g_0043a15c) and timer state synchronized; if the world was
+// paused and the user cancels, keep it paused; if a world opened, OnOpenDocument clears g_0043a15c.
 // 0x0042bd60
 void SFCApp::OnFileOpen()
 {
+    BOOL wasPaused = (g_0043a15c != 0);
     StopWorldTimer();
     CWinApp::OnFileOpen();
-    StartWorldTimer();
+    if (!wasPaused || g_0043a15c == 0) {
+        g_0043a15c = 0;
+        StartWorldTimer();
+    }
+    if (g_toolBar != NULL)
+        InvalidateRect(g_toolBar->m_hWnd, NULL, FALSE);
 }
 
 // File / New: the same, around creating a new world.
 // 0x0042bd80
 void SFCApp::OnFileNew()
 {
+    BOOL wasPaused = (g_0043a15c != 0);
     StopWorldTimer();
     CWinApp::OnFileNew();
-    StartWorldTimer();
+    if (!wasPaused || g_0043a15c == 0) {
+        g_0043a15c = 0;
+        StartWorldTimer();
+    }
+    if (g_toolBar != NULL)
+        InvalidateRect(g_toolBar->m_hWnd, NULL, FALSE);
 }
 
 // Creates the sound manager (with a 512 KB sample cache) and picks the creatures' voice set from the

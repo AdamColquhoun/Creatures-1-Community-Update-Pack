@@ -72,8 +72,10 @@ CreatureDialog::~CreatureDialog()
 // 0x00409c80
 void CreatureDialog::UpdateTitle()
 {
+    if (!g_pointer)
+        return;
     char name[256];
-    strcpy(name, ((Creature*)g_pointer)->m_register.m_strings[1]);
+    lstrcpynA(name, (LPCSTR)((Creature*)g_pointer)->m_register.m_strings[1], sizeof(name));
     CString title;
     title.LoadString(0xef26);
     title += " - ";
@@ -210,10 +212,8 @@ void CreatureDialog::Update_0040a000()
 
 // The world is 8352 (0x20a0) pixels wide and wraps round: take the short way
 // round, so dx is never more than half the width (0x1050).
-// REVIEW-QUIRK R-GE-16: only dx is wrapped. When the short way crosses the seam,
-// m_x is stepped by 16 in that direction but then compared with the unwrapped x
-// below, which is on the other side of the world, so m_x snaps straight to x.
-// Near the seam the close-up jumps instead of gliding.
+// FIXED (R-GE-16): step m_x by clamped dx and wrap m_x instead of comparing
+// against the unwrapped x, so the close-up glides smoothly across the world seam.
     int dx = x - m_x;
     if (dx < -0x1050)
         dx += 0x20a0;
@@ -228,14 +228,11 @@ void CreatureDialog::Update_0040a000()
     } else {
 // Otherwise glide 16 pixels per tick in x and y, without overshooting.
         if (dx > 0) {
-            m_x = m_x + 0x10;
-            if (x < m_x)
-                m_x = x;
+            m_x += (dx < 0x10) ? dx : 0x10;
         } else if (dx < 0) {
-            m_x = m_x - 0x10;
-            if (m_x < x)
-                m_x = x;
+            m_x += (dx > -0x10) ? dx : -0x10;
         }
+        WrapX(&m_x);
 
         if (m_y < y) {
             m_y = m_y + 0x10;

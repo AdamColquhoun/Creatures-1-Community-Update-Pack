@@ -43,13 +43,11 @@ CRuntimeClass* COwner::GetRuntimeClass() const
 }
 
 // New owner record: stamps slot 1 with the current time.
-// REVIEW-QUIRK R-GE-01: the format "%H:%S" is hours:SECONDS, not hours:minutes
-// (%M), so the time reads e.g. "14:37" when it is really 14:05:37. The creature
-// register uses "%H:%M"; this looks like a typo. Harmless: no code reads it.
+// FIXED (R-GE-01): changed "%H:%S" (hours:seconds) to "%H:%M" (hours:minutes).
 // 0x004091f0
 COwner::COwner()
 {
-    m_strings[1] = CTime::GetCurrentTime().Format("%H:%S, %#x");
+    m_strings[1] = CTime::GetCurrentTime().Format("%H:%M, %#x");
 }
 
 // Empties all six strings.

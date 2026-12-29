@@ -75,6 +75,9 @@ CMacroHolder::~CMacroHolder()
 // 0x004060c0
 BOOL CMacroHolder::Handle(MacroRequest* request)
 {
+    if (m_macro == NULL || m_mode < 0 || m_mode >= 5) {
+        return FALSE;
+    }
     m_macro->m_owner = g_pointer;
     return (this->*m_handlers[m_mode])(request);
 }
@@ -83,6 +86,9 @@ BOOL CMacroHolder::Handle(MacroRequest* request)
 // 0x004060e0
 BOOL CMacroHolder::Run(MacroRequest* request)
 {
+    if (m_macro == NULL) {
+        return FALSE;
+    }
     m_macro->Start();
     return TRUE;
 }
@@ -92,7 +98,7 @@ BOOL CMacroHolder::Run(MacroRequest* request)
 BOOL CMacroHolder::Execute(MacroRequest* request)
 {
     // m_macro: this+0x08; request->m_text: request+0x08
-    if (m_macro == NULL) {
+    if (m_macro == NULL || request == NULL || request->m_text == NULL) {
         return FALSE;
     }
     try {
@@ -111,12 +117,19 @@ BOOL CMacroHolder::Execute(MacroRequest* request)
 // 0x00406180
 BOOL CMacroHolder::AskBrain(MacroRequest* request)
 {
-    if (m_macro == NULL) {
+    if (m_macro == NULL || request == NULL || request->m_text == NULL) {
         return FALSE;
     }
-    // REVIEW-QUIRK R-GC-37: TARG is not checked to be a creature (or not NULL), and Query's int result is
-    // compared with NULL, i.e. "returned something non-zero".
-    return ((Creature*)m_macro->m_targ)->m_brain->Query(request->m_text, m_macro->m_vars[0], m_macro->m_vars[1]) != NULL;
+    // FIXED (R-GC-37): verify TARG is a non-NULL Creature with a brain, and compare int result with 0.
+    Object* targ = m_macro->m_targ;
+    if (targ == NULL || (targ->m_classifier & 0xff000000) != 0x04000000) {
+        return FALSE;
+    }
+    Creature* creature = (Creature*)targ;
+    if (creature->m_brain == NULL) {
+        return FALSE;
+    }
+    return creature->m_brain->Query(request->m_text, m_macro->m_vars[0], m_macro->m_vars[1]) != 0;
 }
 
 // Mode 3: does nothing.

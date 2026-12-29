@@ -137,13 +137,12 @@ CToolOLE::~CToolOLE()
 void CToolOLE::OnFinalRelease()
 {
     // Ordinal_1035 = AfxGetModuleState(); +0x04 = m_pCurrentWinApp; +0x20 = CWinThread::m_pMainWnd
-    CMainFrame* frame = (CMainFrame*)AfxGetModuleState()->m_pCurrentWinApp->m_pMainWnd;
+    CWinApp* app = AfxGetModuleState()->m_pCurrentWinApp;
+    CMainFrame* frame = (app != NULL) ? (CMainFrame*)app->m_pMainWnd : NULL;
     if (frame != NULL) {
+        frame->m_notifyGameOnClose = FALSE;
         PostMessage(frame->m_hWnd, WM_CLOSE, 0, 0);
     }
-    // Faithful to the original: this store is outside the null check, so it
-    // dereferences frame even when it is NULL (possible null dereference).
-    frame->m_notifyGameOnClose = FALSE;
     // Ordinal_4096
     CCmdTarget::OnFinalRelease();
 }

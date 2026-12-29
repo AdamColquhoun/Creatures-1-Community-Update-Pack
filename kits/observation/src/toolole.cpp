@@ -116,6 +116,18 @@ CToolOLE::~CToolOLE()
 // 0x00401970
 void CToolOLE::OnFinalRelease()
 {
+    // R-OBS-06: mark the sheet as already closed by the game and post WM_CLOSE so a delayed close
+    // (e.g. while an alert dialog is open) will not send APP: QUIT 6 a second time.
+    CObservationApp* app = (CObservationApp*)AfxGetApp();
+    if (app != NULL) {
+        COverviewSheet* sheet = app->GetSheet();
+        if (sheet != NULL) {
+            sheet->m_closing = TRUE;
+            if (sheet->m_hWnd != NULL) {
+                ::PostMessage(sheet->m_hWnd, WM_CLOSE, 0, 0);
+            }
+        }
+    }
     CCmdTarget::OnFinalRelease();
 }
 
@@ -145,7 +157,10 @@ const AFX_INTERFACEMAP* CToolOLE::GetInterfaceMap() const
 BOOL CToolOLE::Communicate(VARIANT* event, VARIANT* argument)
 {
     CObservationApp* app = (CObservationApp*)AfxGetApp();
-    // GetSheet() is not tested for NULL; safe in practice because OLE calls are only served from a
-    // message loop, which runs after InitInstance has created the sheet.
-    return app->GetSheet()->OnCommunicate(event, argument);
+    if (app == NULL || event == NULL)
+        return FALSE;
+    COverviewSheet* sheet = app->GetSheet();
+    if (sheet == NULL)
+        return FALSE;
+    return sheet->OnCommunicate(event, argument);
 }

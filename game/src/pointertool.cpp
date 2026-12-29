@@ -115,6 +115,7 @@ void PointerTool::Serialize(CArchive& ar)
         ar.m_lpBufCur += 1;
         i++;
     } while (i < 0x19);
+    m_text[0x18] = '\0';
 
     if (m_movementStatus == 1)
         AttachToPointer();
@@ -162,12 +163,13 @@ PointerTool::~PointerTool()
 // 0x0040e3b0
 void PointerTool::HandlePickup(Message* message)
 {
-    if ((message->m_from->m_classifier & 0xff000000) == 0x04000000) {
+    if (message != NULL && message->m_from != NULL &&
+        (message->m_from->m_classifier & 0xff000000) == 0x04000000) {
         StimulateCreature(this, message->m_from, 0);
         return;
     }
     AttachToPointer();
-    FireClickScript(message->m_from, 4);
+    FireClickScript(message != NULL ? message->m_from : NULL, 4);
     m_attributes = m_attributes & 0xef;
 }
 
@@ -196,48 +198,26 @@ void PointerTool::HandleDrop(Message* message)
 // 0x0040e450
 void PointerTool::SetText(char* text)
 {
-    char c;
-    // Inline strcpy into m_text (25 bytes); the keyboard limits the hand's text to 24 characters.
-    unsigned int count = 0xffffffff;
-    char* src = text;
-    char* next;
-    do {
-        next = src;
-        if (count == 0)
-            break;
-        count = count - 1;
-        next = src + 1;
-        c = *src;
-        src = next;
-    } while (c != '\0');
-    count = ~count;
-    src = next - count;
-    char* dst = m_text;
-    for (unsigned int n = count >> 2; n != 0; n = n - 1) {
-        *(DWORD*)dst = *(DWORD*)src;
-        src = src + 4;
-        dst = dst + 4;
-    }
-    for (count = count & 3; count != 0; count = count - 1) {
-        *dst = *src;
-        src = src + 1;
-        dst = dst + 1;
-    }
+    if (text == NULL)
+        return;
+    lstrcpynA(m_text, text, (int)sizeof(m_text));
     // The typing bubble is replaced by a normal, timed bubble that is not tracked (so m_bubble becomes NULL).
     if (m_bubble != NULL)
         m_bubble->Kill();
     ShowBubble(text, 10, 0);
     m_bubble = NULL;
     PostMessageToCreatures(this, 6, 0, 0, 0);
-    WPARAM index = SendMessageA(g_toolBar->m_comboBox.m_hWnd, CB_FINDSTRINGEXACT, 0, (LPARAM)text);
-    if (index != CB_ERR)
-        SendMessageA(g_toolBar->m_comboBox.m_hWnd, CB_DELETESTRING, index, 0);
-    SendMessageA(g_toolBar->m_comboBox.m_hWnd, CB_INSERTSTRING, 0, (LPARAM)text);
-    SendMessageA(g_toolBar->m_comboBox.m_hWnd, CB_SETCURSEL, 0, 0);
-    LRESULT total = SendMessageA(g_toolBar->m_comboBox.m_hWnd, CB_GETCOUNT, 0, 0);
-    if (10 < total) {
-        total = SendMessageA(g_toolBar->m_comboBox.m_hWnd, CB_GETCOUNT, 0, 0);
-        SendMessageA(g_toolBar->m_comboBox.m_hWnd, CB_DELETESTRING, total - 1, 0);
+    if (g_toolBar != NULL && g_toolBar->m_comboBox.m_hWnd != NULL) {
+        WPARAM index = SendMessageA(g_toolBar->m_comboBox.m_hWnd, CB_FINDSTRINGEXACT, 0, (LPARAM)text);
+        if (index != CB_ERR)
+            SendMessageA(g_toolBar->m_comboBox.m_hWnd, CB_DELETESTRING, index, 0);
+        SendMessageA(g_toolBar->m_comboBox.m_hWnd, CB_INSERTSTRING, 0, (LPARAM)text);
+        SendMessageA(g_toolBar->m_comboBox.m_hWnd, CB_SETCURSEL, 0, 0);
+        LRESULT total = SendMessageA(g_toolBar->m_comboBox.m_hWnd, CB_GETCOUNT, 0, 0);
+        if (10 < total) {
+            total = SendMessageA(g_toolBar->m_comboBox.m_hWnd, CB_GETCOUNT, 0, 0);
+            SendMessageA(g_toolBar->m_comboBox.m_hWnd, CB_DELETESTRING, total - 1, 0);
+        }
     }
 }
 
@@ -247,53 +227,28 @@ void PointerTool::SetText(char* text)
 void PointerTool::Say(char* text)
 {
     if (m_bubble == NULL) {
-        // REVIEW-QUIRK R-GC-65: when there is no bubble yet, it is created even for an empty text (e.g. the first key
-        // pressed is not allowed), leaving an empty bubble on screen until the next key.
+        // FIXED (R-GC-65): do not create an empty bubble when the text is empty (e.g. rejected first key).
+        if (text == NULL || *text == '\0')
+            return;
         m_bubble = ShowBubble(text, 0, 1);
         return;
     }
-    m_bubble->ChangeText(text);
-    if (*text == 0) {
+    if (text == NULL || *text == '\0') {
         m_bubble->Kill();
         m_bubble = NULL;
+        return;
     }
+    m_bubble->ChangeText(text);
 }
 
 // Like SetText, but without adding the text to the toolbar's history list.
 // 0x0040e5c0
 void PointerTool::SetTextNoHistory(char* text)
 {
-    unsigned int remaining = 0xffffffff;
-    char* scan = text;
-    char* end;
-    char c;
-    do {
-        end = scan;
-        if (remaining == 0) {
-            break;
-        }
-        remaining = remaining - 1;
-        end = scan + 1;
-        c = *scan;
-        scan = end;
-    } while (c != '\0');
-    remaining = ~remaining;
-
-    char* src = end - remaining;
-    // REVIEW-BUG R-GC-66: unlike the keyboard path, nothing limits the length of text here; anything longer than
-    // 24 characters (the toolbar's speak button, SFCDoc::On59394, passes up to 127) overflows m_text (25 bytes)
-    // into the rest of the object.
-    char* dst = m_text;
-    for (unsigned int words = remaining >> 2; words != 0; words = words - 1) {
-        *(unsigned int*)dst = *(unsigned int*)src;
-        src = src + 4;
-        dst = dst + 4;
-    }
-    for (remaining = remaining & 3; remaining != 0; remaining = remaining - 1) {
-        *dst = *src;
-        src = src + 1;
-        dst = dst + 1;
-    }
+    if (text == NULL)
+        return;
+    // FIXED (R-GC-66): bound copy into the 25-byte m_text buffer.
+    lstrcpynA(m_text, text, (int)sizeof(m_text));
 
     if (m_bubble != NULL) {
         m_bubble->Kill();
@@ -331,49 +286,49 @@ void PointerTool::FireClickScript(Object* target, int action)
     }
 }
 
-// The object under the hand's hotspot, for choosing the edit object: the first one found in g_objects, else
-// the first scenery piece.
-// REVIEW-QUIRK R-GC-67: "first in the list" is not "front-most on screen" (FindObjectUnder picks by plane),
-// and plain PtInRect ignores the world's horizontal wrap, so behind / overlapping objects may be chosen.
+// The object under the hand's hotspot, for choosing the edit object: the front-most one found in g_objects,
+// else the front-most scenery piece.
+// FIXED (R-GC-67): pick by highest plane and use PtInWorldRect so horizontal wrap is respected.
 // 0x0040e6b0
 Object* PointerTool::FindObjectAtHotspot()
 {
-    int x = m_hotspotX + m_entity->m_x;
-    int y = m_hotspotY + m_entity->m_y;
+    if (m_entity == NULL)
+        return NULL;
+    POINT pt;
+    pt.x = m_hotspotX + m_entity->m_x;
+    pt.y = m_hotspotY + m_entity->m_y;
 
-    int i = 0;
-    if (g_objects.GetSize() > 0) {
-        do {
-            Object* object = (Object*)g_objects[i];
-            if (object != this) {
-                RECT rect;
-                object->GetRect(&rect);
-                POINT pt;
-                pt.y = y;
-                pt.x = x;
-                if (PtInRect(&rect, pt)) {
-                    return object;
-                }
-            }
-            i++;
-        } while (i < g_objects.GetSize());
-    }
-
-    i = 0;
-    if (g_sceneryList.GetSize() > 0) {
-        do {
-            Object* object = (Object*)g_sceneryList[i];
+    Object* best = NULL;
+    int bestPlane = -1;
+    for (int i = 0; i < g_objects.GetSize(); i++) {
+        Object* object = (Object*)g_objects[i];
+        if (object != this) {
             RECT rect;
             object->GetRect(&rect);
-            POINT pt;
-            pt.y = y;
-            pt.x = x;
-            if (PtInRect(&rect, pt)) {
-                return object;
+            if (PtInWorldRect(&rect, &pt)) {
+                int plane = object->GetPlane();
+                if (best == NULL || plane > bestPlane) {
+                    bestPlane = plane;
+                    best = object;
+                }
             }
-            i++;
-        } while (i < g_sceneryList.GetSize());
+        }
+    }
+    if (best != NULL)
+        return best;
+
+    for (int i = 0; i < g_sceneryList.GetSize(); i++) {
+        Object* object = (Object*)g_sceneryList[i];
+        RECT rect;
+        object->GetRect(&rect);
+        if (PtInWorldRect(&rect, &pt)) {
+            int plane = object->GetPlane();
+            if (best == NULL || plane > bestPlane) {
+                bestPlane = plane;
+                best = object;
+            }
+        }
     }
 
-    return NULL;
+    return best;
 }

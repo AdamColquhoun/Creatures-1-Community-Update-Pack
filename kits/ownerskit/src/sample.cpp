@@ -34,6 +34,7 @@ Sample::Sample()
 Sample::~Sample()
 {
     if (m_buffer != NULL) {
-        delete m_buffer;
+        m_buffer->Release();
+        m_buffer = NULL;
     }
 }

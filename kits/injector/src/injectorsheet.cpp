@@ -122,10 +122,8 @@ BOOL CInjectorSheet::OnInitDialog()
     CPropSheet::OnInitDialog();
     m_iconPaused = FALSE;
     m_pagePaused = FALSE;
-    // REVIEW-QUIRK R-INJ-09: the timer id is m_unlinked (1 = "not linked yet"), post-incremented to 2, so the
-    // flag doubles as a timer counter. Harmless, because OpenLink sets it to 0 anyway; but id 1 may collide
-    // with the base class's sound timer, whose id is uninitialised (R-INJ-01), and replace it.
-    m_unknown220 = SetTimer(m_unlinked++, 1, NULL);
+    // R-INJ-09: use explicit non-colliding timer ID 1 (CPropSheet uses 2) instead of mutating m_unlinked.
+    m_unknown220 = SetTimer(1, 1, NULL);
     return FALSE;
 }
 
@@ -140,8 +138,9 @@ void CInjectorSheet::OnShutdown()
 // 0x00405530
 void CInjectorSheet::OnTimer(UINT nIDEvent)
 {
-    if (m_unknown220 == nIDEvent) {
+    if (m_unknown220 != 0 && m_unknown220 == nIDEvent) {
         KillTimer(nIDEvent);
+        m_unknown220 = 0;
         AddInjectorPage();
         return;
     }
@@ -157,15 +156,17 @@ void CInjectorSheet::AddInjectorPage()
     CString text;
     text.LoadString(0x65);
     SetWindowText(text);
-    // REVIEW-QUIRK R-INJ-10: if the link or the page set-up fails, nothing tells the user beyond OpenLink's
-    // own error boxes: the window stays open on the cover picture with the "Object Injector..." caption and
-    // no way to inject anything until it is closed.
+    // R-INJ-10: notify user if page setup fails after connecting.
     if (OpenLink())
     {
         if (m_injectorPage.Setup(this, NULL, "Black.bmp", m_font))
         {
             AddPage(&m_injectorPage);
             ShowTitle();
+        }
+        else
+        {
+            AfxMessageBox("Failed to initialize Object Injector page.", MB_OK | MB_ICONEXCLAMATION, 0);
         }
     }
 }
@@ -234,26 +235,20 @@ void CInjectorSheet::OnSize(UINT nType, int cx, int cy)
     Default();
     if (IsPaused())
         return;
-    // REVIEW-QUIRK R-INJ-11: the minimise pause only flips m_pagePaused and changes the title (to the same
-    // text, see ShowPausedTitle): the music keeps playing while minimised. Because m_pagePaused is also
-    // flipped by the activation auto-pause in CPropSheet::WindowProc, the two can get out of step, so a
-    // later restore may "un-pause" a kit that was never paused (or skip one that was). Nothing visible
-    // depends on the flag in the Injector.
+    // R-INJ-11: track minimize-pause explicitly with m_iconPaused rather than toggling shared flag
+    // m_pagePaused, so minimize and activation auto-pause cannot get out of step.
     if (nType == SIZE_MINIMIZED && !m_iconPaused)
     {
         EnableAutoPause(TRUE);
-        OnPauseChange();
-        ShowPausedTitle();
         m_iconPaused = TRUE;
+        m_pagePaused = TRUE;
+        ShowPausedTitle();
     }
-    if (m_pagePaused == TRUE && nType != SIZE_MINIMIZED)
+    else if (m_iconPaused && nType != SIZE_MINIMIZED && !IsIconic())
     {
-        if (!IsIconic())
-        {
-            EnableAutoPause(FALSE);
-            OnPauseChange();
-            ShowTitle();
-            m_iconPaused = FALSE;
-        }
+        EnableAutoPause(FALSE);
+        m_iconPaused = FALSE;
+        m_pagePaused = FALSE;
+        ShowTitle();
     }
 }

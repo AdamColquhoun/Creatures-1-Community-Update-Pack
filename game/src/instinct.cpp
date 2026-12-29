@@ -59,10 +59,15 @@ CInstinct::CInstinct(CGenome* genome, CBrain* brain)
 {
     for (int i = 0; i < 3; i++) {
         m_lobes[i] = genome->ReadClamped(0, 7);
-        // REVIEW-BUG R-GA-13: if the gene names a lobe the brain does not have (a genome with fewer than 8 lobes, or
-        // a lobe gene that switches on later), that Lobe still has m_neuronCount 0, so the range is 0..-1 and
-        // ReadClamped divides by zero (crash).
-        m_neurons[i] = genome->ReadClamped(0, brain->m_lobes[m_lobes[i]].m_neuronCount - 1);
+        // FIXED (R-GA-13): guard against missing/0-neuron lobes before calling ReadClamped(0, count - 1).
+        int count = (brain != NULL) ? brain->m_lobes[m_lobes[i]].m_neuronCount : 0;
+        if (count > 0) {
+            m_neurons[i] = genome->ReadClamped(0, count - 1);
+        } else {
+            genome->ReadClamped(0, 255);  // keep cursor aligned with the gene stream
+            m_lobes[i] = 0;               // disable this input (lobe 0 = no input in Fire)
+            m_neurons[i] = 0;
+        }
     }
     m_action = genome->ReadClamped(0, 15);
     m_drive = genome->ReadClamped(0, 255);
@@ -138,6 +143,9 @@ void CInstinct::Serialize(CArchive& ar)
 // 0x004216c0
 BOOL CInstinct::Process(CBrain* brain, CBiochemistry* biochemistry, DWORD tick)
 {
+    if (brain == NULL || biochemistry == NULL) {
+        return TRUE;
+    }
     if (m_value28 == 0) {
         brain->ClearActivity();
     } else {
@@ -147,7 +155,9 @@ BOOL CInstinct::Process(CBrain* brain, CBiochemistry* biochemistry, DWORD tick)
                 brain->ClearActivity();
                 return TRUE;
             }
-            biochemistry->m_chemicals[m_drive].m_concentration = (BYTE)m_level;
+            if (m_drive >= 0 && m_drive < 256) {
+                biochemistry->m_chemicals[m_drive].m_concentration = (BYTE)m_level;
+            }
         }
         Fire(brain, biochemistry, tick);
     }
@@ -160,6 +170,9 @@ BOOL CInstinct::Process(CBrain* brain, CBiochemistry* biochemistry, DWORD tick)
 // 0x00421740
 void CInstinct::Fire(CBrain* brain, CBiochemistry* biochemistry, DWORD tick)
 {
+    if (brain == NULL || biochemistry == NULL) {
+        return;
+    }
     int lobe = 0;
     biochemistry->Update(tick);
     do {
@@ -176,13 +189,14 @@ void CInstinct::Fire(CBrain* brain, CBiochemistry* biochemistry, DWORD tick)
     int i = 0;
     do {
         // lobe 0 is used as "no input", so an instinct can never use a lobe-0 neuron as an input
-        if (m_lobes[i] != 0) {
+        if (m_lobes[i] > 0 && m_lobes[i] < 8 &&
+            m_neurons[i] >= 0 && m_neurons[i] < brain->m_lobes[m_lobes[i]].m_neuronCount) {
             brain->SetNeuronState(m_lobes[i], m_neurons[i], 0xff);
         }
         i++;
     } while (i < 3);
-    // REVIEW-QUIRK R-GA-14: always true; m_action is 0..15 from the gene (and only a saved value could be negative)
-    if (m_action >= 0) {
+    // FIXED (R-GA-14): guard both lower and upper bounds in case a saved instinct is corrupted.
+    if (m_action >= 0 && m_action < 16) {
         brain->SetNeuronOutput(6, m_action, 0xff);
     }
     brain->Update(tick);

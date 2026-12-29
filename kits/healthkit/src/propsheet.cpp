@@ -221,9 +221,20 @@ void CPropSheet::Init(CFont* font)
     // icon resource 128 = the kit's application icon
     m_psh.hIcon = ::LoadIcon(AfxFindResourceHandle(MAKEINTRESOURCE(128), RT_GROUP_ICON), MAKEINTRESOURCE(128));
     m_onTop = FALSE;
+    m_paused = FALSE;
+    m_ignoreActivate = FALSE;
+    m_activatePaused = FALSE;
+    m_autoPaused = FALSE;
+    m_closing = FALSE;
+    m_skipSubject = FALSE;
+    m_macro = 0;
     m_buffer = NULL;
+    m_reply = NULL;
     m_quitCode = 0;
     m_unlinked = 1;
+    // Start well above CHealthSheet's one-shot start timer ID (m_unlinked = 1) to avoid collision.
+    m_timerId = 16;
+    m_timer = 0;
     m_font = font;
     m_name.Empty();
 }
@@ -290,13 +301,13 @@ void CPropSheet::OnDestroy()
     m_registry.SetInt(FALSE, "On Top", m_onTop);
     m_registry.SetInt(FALSE, "Page", GetActiveIndex());
     m_name.Empty();
-    // (ORIGINAL QUIRK, listed in the header: m_buffer is freed but not set to NULL.)
-    SysFreeString((BSTR)m_buffer);
-    // REVIEW-BUG R-HLT-01 (second half): OnInitDialog created the sound timer with the value m_timerId
-    // had BEFORE its post-increment, so this kills a different (non-existent) timer id. Harmless here
-    // because the window is being destroyed, which kills its timers anyway.
+    if (m_buffer != NULL) {
+        SysFreeString((BSTR)m_buffer);
+        m_buffer = NULL;
+    }
     if (m_timerId != 0) {
         KillTimer(m_timerId);
+        m_timerId = 0;
     }
     Default();
 }
@@ -312,8 +323,10 @@ void CPropSheet::OnClose()
     m_closing = TRUE;
     if (m_sfc.m_lpDispatch != NULL) {
         char macro[96];
-        wsprintf(macro, "inst,app: quit %d,endm", (UINT)m_quitCode);
-        SendMacro(macro);
+        if (_snprintf(macro, sizeof(macro), "inst,app: quit %u,endm", (UINT)m_quitCode) > 0) {
+            macro[sizeof(macro) - 1] = '\0';
+            SendMacro(macro);
+        }
     } else {
         this->WinHelp(0, HELP_QUIT);
         ::PostMessage(m_hWnd, WM_COMMAND, ID_APP_EXIT, 0);
@@ -366,11 +379,12 @@ BOOL CPropSheet::OnInitDialog()
 
     SetWindowPos(after, pos.x, pos.y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
 
-    // REVIEW-BUG R-HLT-01: the post-increment makes SetTimer use the OLD value of m_timerId (itself
-    // never initialised, see the header), while OnTimer compares the timer id with the NEW value. The
-    // two never match, so g_soundManager->Update() is never called. Update frees finished sounds, runs
-    // delayed sounds and fades; the Health Kit only plays its looping tune, so nothing audible breaks.
-    m_timer = SetTimer(m_timerId++, 90, NULL);
+    // FIXED (R-HLT-01): use m_timerId consistently (no post-increment) so OnTimer and KillTimer match.
+    if (m_timerId == 0)
+        m_timerId = 16;
+    m_timer = SetTimer(m_timerId, 90, NULL);
+    if (m_timer == 0)
+        m_timerId = 0;
     return FALSE;
 }
 
@@ -392,8 +406,10 @@ void CPropSheet::OnPaint()
 // 0x00407670
 void CPropSheet::OnTimer(UINT nIDEvent)
 {
-    if (nIDEvent == m_timerId)
-        g_soundManager->Update();
+    if (m_timerId != 0 && nIDEvent == m_timerId) {
+        if (g_soundManager != NULL)
+            g_soundManager->Update();
+    }
     Default();
 }
 
@@ -407,17 +423,23 @@ BOOL CPropSheet::OpenLink()
     if (!Connect("SFC.OLE"))
         return FALSE;
     m_macro = 0;
+    if (m_buffer != NULL) {
+        SysFreeString((BSTR)m_buffer);
+        m_buffer = NULL;
+    }
     m_buffer = (char*)SysAllocStringByteLen(NULL, 0x1000);
     if (m_buffer == NULL)
         return FALSE;
     if (!m_skipSubject) {
-        // REVIEW-BUG R-HLT-05: QuerySubject's result is ignored. If no creature is selected and the user
-        // presses Cancel in the "There is no subject" box, OpenLink still returns TRUE and the pages are
-        // added. Their scripts then run with no target creature: the "Brain activity" page asks the game
-        // for the brain of TARG (CAOS "dde: lobe" and the mode-2 holder), and the game's code for both
-        // uses TARG without a NULL check (game macro.cpp / macroholder.cpp, R-GC-37), so the game can
-        // crash or show its "exception during a DDE command" box.
-        QuerySubject();
+        // FIXED (R-HLT-05): abort cleanly if QuerySubject fails (e.g. user pressed Cancel).
+        if (!QuerySubject()) {
+            FreeMacro(m_macro);
+            m_macro = 0;
+            SysFreeString((BSTR)m_buffer);
+            m_buffer = NULL;
+            m_unlinked = 1;
+            return FALSE;
+        }
         QueryName();
     }
     return TRUE;
@@ -431,6 +453,8 @@ BOOL CPropSheet::OpenLink()
 BOOL CPropSheet::QuerySubject()
 {
     char* reply = m_buffer;
+    if (reply == NULL)
+        return FALSE;
     BOOL retry;
     do {
         m_macro = InitMacro(1, m_macro);
@@ -457,7 +481,7 @@ BOOL CPropSheet::QuerySubject()
 void CPropSheet::QueryName()
 {
     m_name.Empty();
-    if (LoadScript(m_macro, "dde: getb cnam") && RequestReply(m_macro))
+    if (LoadScript(m_macro, "dde: getb cnam") && RequestReply(m_macro) && m_reply != NULL)
         m_name = (LPCSTR)m_reply;
 }
 
@@ -466,8 +490,11 @@ void CPropSheet::QueryName()
 // 0x00407840
 void CPropSheet::DecodeMoniker(LPCSTR hex, char* moniker)
 {
-    DWORD value = 0x5a;
-    sscanf(hex, "%lx", &value);
+    if (moniker == NULL)
+        return;
+    DWORD value = 0;
+    if (hex == NULL || sscanf(hex, "%lx", &value) != 1)
+        value = 0;
     for (int i = 0; i < 4; i++) {
         *moniker++ = (char)value;
         value >>= 8;
@@ -480,10 +507,13 @@ void CPropSheet::DecodeMoniker(LPCSTR hex, char* moniker)
 // 0x00407880
 BOOL CPropSheet::CheckPrivileges(LPCSTR level)
 {
+    if (level == NULL)
+        return FALSE;
     CRegistryHandler registry;
     if (!registry.Open("Gameware Development", "Creatures 1", "1.0"))
         return FALSE;
-    char value[96];
+    char value[MAX_PATH];
+    value[0] = '\0';
     registry.GetString(FALSE, "Privileges", value, sizeof(value), "User");
     return strcmp(level, value) == 0;
 }
@@ -494,13 +524,13 @@ CString CPropSheet::GetMainDirectory()
 {
     CRegistryHandler registry;
     const char* lpsz;
-    char path[96];
+    char path[MAX_PATH];
     if (!registry.Open("Gameware Development", "Creatures 1", "1.0")) {
         lpsz = "";
     } else {
-        path[0] = '\0';
-        memset(path + 1, 0, sizeof(path) - 1);
+        memset(path, 0, sizeof(path));
         registry.GetString(TRUE, "Main Directory", path, sizeof(path), "C:\\");
+        path[sizeof(path) - 1] = '\0';
         lpsz = path;
     }
     return CString(lpsz);
@@ -525,6 +555,8 @@ BOOL CPropSheet::Connect(LPCSTR progId)
 // 0x00407b30
 LONG CPropSheet::InitMacro(short mode, LONG macro)
 {
+    if (m_sfc.m_lpDispatch == NULL)
+        return 0;
     VARIANT modeVar, macroVar;
     modeVar.vt = VT_I2;
     modeVar.iVal = mode;
@@ -543,6 +575,8 @@ LONG CPropSheet::InitMacro(short mode, LONG macro)
 // 0x00407bb0
 BOOL CPropSheet::FreeMacro(LONG macro)
 {
+    if (m_sfc.m_lpDispatch == NULL)
+        return FALSE;
     VARIANT v;
     v.vt = VT_I4;
     if (macro != 0) {
@@ -572,43 +606,18 @@ void CPropSheet::EnableAutoPause(BOOL enable)
 // 0x00407c30
 BOOL CPropSheet::LoadScript(LONG macro, LPCSTR text)
 {
-    VARIANT scriptVar;
+    // FIXED (R-HLT-03): check m_buffer, text, and buffer capacity (4 KB) before copying.
+    if (m_buffer == NULL || text == NULL || m_sfc.m_lpDispatch == NULL)
+        return FALSE;
+
+    size_t length = strlen(text) + 1;
+    if (length > 0x1000)
+        return FALSE;
+
+    memcpy(m_buffer, text, length);
+
     VARIANT macroVar;
-    const char* src = text;
-    const char* next;
-    char c;
-    UINT remaining = 0xffffffff;
-
-    // REVIEW-BUG R-HLT-03: neither the script length nor m_buffer itself is checked. The buffer is 4 KB
-    // (OpenLink) and may be NULL when its allocation failed; the scripts used are short, but a longer
-    // one (or a NULL buffer) would write past the end / through NULL. SendMacro has the same problem.
-    // inline strlen (repne scasb)
-    do {
-        next = src;
-        if (remaining == 0)
-            break;
-        remaining = remaining - 1;
-        next = src + 1;
-        c = *src;
-        src = next;
-    } while (c != '\0');
-
-    UINT length = ~remaining;
-    src = next - length;
-    char* dst = m_buffer;
-
-    // inline copy (rep movsd, then rep movsb)
-    for (UINT dwords = length >> 2; dwords != 0; dwords = dwords - 1) {
-        *(DWORD*)dst = *(const DWORD*)src;
-        src = src + 4;
-        dst = dst + 4;
-    }
-    for (UINT bytes = length & 3; bytes != 0; bytes = bytes - 1) {
-        *dst = *src;
-        src = src + 1;
-        dst = dst + 1;
-    }
-
+    VARIANT scriptVar;
     macroVar.vt = VT_I4;
     scriptVar.bstrVal = (BSTR)m_buffer;
     macroVar.lVal = macro;
@@ -625,13 +634,16 @@ BOOL CPropSheet::LoadScript(LONG macro, LPCSTR text)
 // 0x00407cc0
 BOOL CPropSheet::SendMacro(LPCSTR script)
 {
+    // FIXED (R-HLT-03): check m_buffer, script, and buffer capacity (4 KB) before copying.
+    if (m_buffer == NULL || script == NULL)
+        return FALSE;
+    size_t length = strlen(script) + 1;
+    if (length > 0x1000)
+        return FALSE;
     LONG macro = InitMacro(0, 0);
     if (macro == 0)
         return FALSE;
-    // (R-HLT-03: unchecked copy into the 4 KB buffer, which is NULL if OpenLink's allocation failed;
-    // OnClose calls this whenever the OLE link is up. The Doctor's page sends scripts from a data
-    // file, so their length is not under the program's control either.)
-    strcpy(m_buffer, script);
+    memcpy(m_buffer, script, length);
     VARIANT macroVar;
     VARIANT scriptVar;
     macroVar.vt = VT_I4;
@@ -653,6 +665,8 @@ BOOL CPropSheet::SendMacro(LPCSTR script)
 // 0x00407d80
 BOOL CPropSheet::RequestReply(LONG macro)
 {
+    if (m_buffer == NULL || m_sfc.m_lpDispatch == NULL)
+        return FALSE;
     VARIANT macroVar;
     VARIANT request;
 
@@ -709,8 +723,12 @@ BOOL CPropSheet::OnEvent2(BYTE* data, VARIANT* argument)
     case 6:
         if (m_unlinked)
             return FALSE;
+        // Re-query the subject first so OnNewSubject() (e.g. Brain scanner mode-2 holder) targets the new creature.
+        if (!QuerySubject()) {
+            ::PostMessage(m_hWnd, WM_CLOSE, 0, 0);
+            return FALSE;
+        }
         OnNewSubject();
-        QuerySubject();
         // fall through
     case 7:
         QueryName();
@@ -726,32 +744,24 @@ BOOL CPropSheet::OnEvent2(BYTE* data, VARIANT* argument)
         return TRUE;
     }
 
-    // Game pause / resume (event 9). While the window has paused itself (see WindowProc), the game's
-    // toggle is ignored entirely.
-    // REVIEW-BUG R-HLT-02: when the window is minimised, OnPause / OnResume (stop / start the music)
-    // are skipped but m_paused still flips. Pause while minimised, then resume while restored: OnResume
-    // calls PlayMusic although the tune never stopped, so a second looping copy starts and the first
-    // one's handle is overwritten (StopMusic can never stop it again). The other way round (pause while
-    // restored, resume while minimised) the tune is never restarted.
-    if (m_autoPaused)
-        return TRUE;
-
+    // FIXED (R-HLT-02): always pause / resume the music on game pause / resume regardless of minimised or
+    // auto-paused state, and only toggle page polling when not already paused by minimise / auto-pause.
     if (m_paused) {
-        if (!::IsIconic(m_hWnd)) {
+        OnResume();
+        m_paused = FALSE;
+        if (!::IsIconic(m_hWnd) && !m_autoPaused) {
             OnPauseChange();
-            OnResume();
             ShowTitle();
         }
-        m_paused = FALSE;
         return TRUE;
     }
 
-    if (!::IsIconic(m_hWnd)) {
+    OnPause();
+    m_paused = TRUE;
+    if (!::IsIconic(m_hWnd) && !m_autoPaused) {
         OnPauseChange();
-        OnPause();
     }
     ShowPausedTitle();
-    m_paused = TRUE;
     return TRUE;
 }
 
@@ -777,7 +787,7 @@ LRESULT CPropSheet::WindowProc(UINT message, WPARAM wParam, LPARAM lParam)
             }
         }
         if ((message == WM_LBUTTONDOWN || message == WM_CONTEXTMENU || message == WM_SYSCOMMAND ||
-             message == WM_MOUSEACTIVATE || message == WM_CONTEXTMENU ||
+             message == WM_MOUSEACTIVATE ||
              (message == WM_ACTIVATE && wParam == WA_CLICKACTIVE) || message == WM_MOUSEMOVE) &&
             m_activatePaused) {
             OnPauseChange();

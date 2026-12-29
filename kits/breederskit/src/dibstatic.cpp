@@ -195,7 +195,9 @@ void CDIBStatic::OnDestroy()
 // 0x00404b50
 void CDIBStatic::OnPaletteChanged(CWnd* pFocusWnd)
 {
-    if (pFocusWnd->m_hWnd != AfxGetApp()->m_pMainWnd->GetSafeHwnd())
+    CWinApp* app = AfxGetApp();
+    if (pFocusWnd != NULL && app != NULL && app->m_pMainWnd != NULL &&
+        pFocusWnd->m_hWnd != app->m_pMainWnd->GetSafeHwnd())
     {
         OnQueryNewPalette();
     }
@@ -297,7 +299,7 @@ BOOL CDIBStatic::CreateDIB()
 // 0x00404df0
 BOOL CDIBStatic::MakeBitmap()
 {
-    if (m_pDIB == NULL)
+    if (m_pDIB == NULL || m_pDIB->m_pBMI == NULL || m_pDIB->m_pBits == NULL)
         return FALSE;
     if (m_pBMI != NULL) {
         delete m_pBMI;
@@ -312,8 +314,10 @@ BOOL CDIBStatic::MakeBitmap()
     WORD* pIndex = (WORD*)m_pBMI->bmiColors;
     for (int i = 0; i < 256; i++)
         *pIndex++ = (WORD)i;
-    if (m_pPal != NULL)
+    if (m_pPal != NULL) {
         delete m_pPal;
+        m_pPal = NULL;
+    }
     m_pPal = new CDIBPal;
     if (m_pPal == NULL)
         return FALSE;
@@ -323,16 +327,22 @@ BOOL CDIBStatic::MakeBitmap()
         m_pPal = NULL;
         return FALSE;
     }
-    if (m_hBitmap != NULL)
+    if (m_hBitmap != NULL) {
         ::DeleteObject(m_hBitmap);
+        m_hBitmap = NULL;
+    }
     CPalette* pOldPal = dc.SelectPalette(m_pPal, FALSE);
     dc.RealizePalette();
     void* pBits = NULL;
-    // REVIEW-BUG R-BRK-11: neither the returned handle nor pBits is checked. If CreateDIBSection fails
-    // (out of GDI memory, odd bitmap header), pBits stays NULL and the memcpy below writes to address 0,
-    // crashing the kit; the function would also return TRUE with no bitmap.
     m_hBitmap = ::CreateDIBSection(dc.m_hDC, m_pBMI, DIB_PAL_COLORS, &pBits, NULL, 0);
     dc.SelectPalette(pOldPal, FALSE);
+    if (m_hBitmap == NULL || pBits == NULL) {
+        if (m_hBitmap != NULL) {
+            ::DeleteObject(m_hBitmap);
+            m_hBitmap = NULL;
+        }
+        return FALSE;
+    }
     BITMAPINFOHEADER* bi = &m_pDIB->m_pBMI->bmiHeader;
     // Each pixel row of an 8-bit DIB is padded to a multiple of 4 bytes: "(w + 3) & ~3" rounds up.
     memcpy(pBits, m_pDIB->m_pBits, ((bi->biWidth + 3) & ~3) * bi->biHeight);
@@ -348,7 +358,7 @@ BOOL CDIBStatic::MakeBitmap()
 // 0x00404fe0
 void CDIBStatic::Draw(RECT* pRect, int x, int y)
 {
-    if (m_pDIB == NULL) {
+    if (m_pDIB == NULL || m_hBitmap == NULL) {
         return;
     }
     CClientDC dc(this);
@@ -361,36 +371,36 @@ void CDIBStatic::Draw(RECT* pRect, int x, int y)
         ::GetClientRect(m_hWnd, &rcDraw);
     }
     m_pDIB->GetRect(&rcDIB);
-    ::IntersectRect(&rc, &rcDraw, &rcDIB);
+    if (!::IntersectRect(&rc, &rcDraw, &rcDIB)) {
+        return;
+    }
     CPalette* pOldPal = NULL;
     if (m_pPal != NULL) {
         pOldPal = dc.SelectPalette(m_pPal, FALSE);
     }
     HDC hMemDC = ::CreateCompatibleDC(dc.m_hDC);
-    HGDIOBJ hOld = ::SelectObject(hMemDC, m_hBitmap);
-    ::BitBlt(dc.m_hDC, m_x + rc.left, m_y + rc.top, rc.right - rc.left, rc.bottom - rc.top,
-             hMemDC, x + rc.left, y + rc.top, SRCCOPY);
-    ::SelectObject(hMemDC, hOld);
-    ::DeleteDC(hMemDC);
+    if (hMemDC != NULL) {
+        HGDIOBJ hOld = ::SelectObject(hMemDC, m_hBitmap);
+        ::BitBlt(dc.m_hDC, m_x + rc.left, m_y + rc.top, rc.right - rc.left, rc.bottom - rc.top,
+                 hMemDC, x + rc.left, y + rc.top, SRCCOPY);
+        ::SelectObject(hMemDC, hOld);
+        ::DeleteDC(hMemDC);
+    }
     if (pOldPal != NULL) {
         dc.SelectPalette(pOldPal, FALSE);
     }
 }
 
-// Meant to paint the control's area light grey. Because of the original bug noted inside, it fills an
-// empty rectangle and so draws nothing.
+// Paints the control's area light grey.
 // 0x00405140
 void CDIBStatic::FillBackground()
 {
-    if (m_pDIB != NULL) {
+    if (m_pDIB != NULL && m_hWnd != NULL) {
         CBrush brush;
         CWindowDC dc(this);
-        RECT rect;
-        // ORIGINAL BUG: the fill size is computed from a second RECT (ebp-0x24) the original never writes; GetWindowRect fills
-        // `rect` and its result is then discarded by SetRect. Modelled with zeros (what the emulator's fresh stack holds).
-        RECT unset = {0, 0, 0, 0};
+        RECT rect = {0, 0, 0, 0};
         ::GetWindowRect(m_hWnd, &rect);
-        ::SetRect(&rect, 0, 0, unset.right - unset.left, unset.bottom - unset.top);
+        ::SetRect(&rect, 0, 0, rect.right - rect.left, rect.bottom - rect.top);
         brush.m_hObject = (HGDIOBJ)::GetStockObject(LTGRAY_BRUSH);
         dc.FillRect(&rect, &brush);
         // (Deleting a stock brush is harmless: Windows ignores it.)

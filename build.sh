@@ -26,7 +26,7 @@
 #  Output:  build/<target>/<Exe>, plus a .map file and link.log next to it.
 #
 #  Needs:   clang++ (with the i686-pc-windows-msvc target), lld-link, llvm-dlltool, python3 (standard library only),
-#           and the i686 MinGW-w64 headers and import libraries (Fedora: mingw32-headers mingw32-crt). See docs/BUILDING.md.
+#           and the i686 MinGW-w64 headers and import libraries (Fedora: mingw32-headers mingw32-crt).
 # =====================================================================================================================
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -56,7 +56,10 @@ fi
 #     so the compiler keeps them as real calls instead of inlining them;
 #   - -mno-incremental-linker-compatible: writes 0, not the compile time, into each object's COFF timestamp, so
 #     builds are reproducible (the link adds /Brepro for the same reason).
-BASEFLAGS=(--target=i686-pc-windows-msvc -mno-sse -mno-mmx -fms-extensions -fno-ms-compatibility -std=c++17 -w
+BASEFLAGS=(--target=i686-pc-windows-msvc -mno-sse -mno-mmx -fms-extensions -fno-ms-compatibility -std=c++17
+           -Wall -Wextra -Wno-invalid-offsetof -Wno-tautological-undefined-compare -Wno-unused-parameter
+           -Wno-missing-field-initializers -Wno-sign-compare -Wno-writable-strings
+           -Wno-overloaded-virtual -Wno-mismatched-tags -Wno-multichar -Wno-tautological-pointer-compare
            -fno-delete-null-pointer-checks -O1 -fno-threadsafe-statics -mno-incremental-linker-compatible)
 
 # build_target <name> <dir> <exe> <winlibs...>
@@ -116,11 +119,17 @@ build_target() {
     done
     local opts=()
     while read -r l; do [ -n "$l" ] && [ "${l:0:1}" != "#" ] && opts+=("$l"); done < "$dir/link/link_options.txt"
-    lld-link /nologo /lldmingw /nodefaultlib /machine:x86 /subsystem:windows,4.0 /entry:WinMainCRTStartup \
+    lld-link /nologo /lldmingw /nodefaultlib /machine:x86 /subsystem:windows,4.0 /dynamicbase:no /nxcompat:no /tsaware:no /entry:WinMainCRTStartup \
         /base:0x400000 /fixed /Brepro /errorlimit:0 /out:"$out/$exe" /map:"$out/${exe%.*}.map" \
         "${objs[@]}" "${libs[@]}" "${res[@]}" "${opts[@]}" > "$out/link.log" 2>&1
     local rc=$?
     echo "   lld-link rc $rc, undefined symbols: $(grep -c 'undefined symbol' "$out/link.log")"
+    if [ "$rc" -eq 0 ]; then
+        local inst_exe="$exe"
+        [ -f "$dir/link/original_exe.txt" ] && inst_exe="$(cat "$dir/link/original_exe.txt")"
+        mkdir -p "$BUILD_DIR/bin"
+        cp -f "$out/$exe" "$BUILD_DIR/bin/$inst_exe"
+    fi
     return $rc
 }
 

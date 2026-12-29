@@ -134,9 +134,17 @@ CToolOLE::~CToolOLE()
 // 0x00408300
 void CToolOLE::OnFinalRelease()
 {
-    CWnd* wnd = AfxGetApp()->m_pMainWnd;
-    if (wnd != NULL)
-        PostMessage(wnd->m_hWnd, WM_CLOSE, 0, 0);
+    CInjectorApp* app = (CInjectorApp*)AfxGetApp();
+    if (app != NULL) {
+        // R-INJ-02: the game already closed this applet slot; mark closing so a delayed WM_CLOSE
+        // does not send APP: QUIT a second time.
+        if (app->m_sheet != NULL) {
+            app->m_sheet->m_closing = TRUE;
+        }
+        CWnd* wnd = app->m_pMainWnd;
+        if (wnd != NULL && wnd->m_hWnd != NULL)
+            PostMessage(wnd->m_hWnd, WM_CLOSE, 0, 0);
+    }
     CCmdTarget::OnFinalRelease();
 }
 
@@ -144,7 +152,9 @@ void CToolOLE::OnFinalRelease()
 // 0x00408330
 BOOL CToolOLE::Communicate(VARIANT* event, VARIANT* argument)
 {
-    // m_sheet is not tested for NULL; safe in practice because OLE calls are only served from the message
-    // loop, which starts after InitInstance has created the sheet (or the program has already quit).
-    return ((CInjectorApp*)AfxGetApp())->m_sheet->OnCommunicate(event, argument);
+    CInjectorApp* app = (CInjectorApp*)AfxGetApp();
+    if (app == NULL || app->m_sheet == NULL || event == NULL) {
+        return FALSE;
+    }
+    return app->m_sheet->OnCommunicate(event, argument);
 }

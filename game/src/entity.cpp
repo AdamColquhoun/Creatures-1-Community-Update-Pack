@@ -212,7 +212,10 @@ void Entity::Serialize(CArchive& ar)
     BYTE offset = *(BYTE*)ar.m_lpBufCur;
     ar.m_lpBufCur += 1;
 
-    // the cursor offset is not checked against the 32-byte buffer (a damaged file could point it outside)
+    // Clamp cursor offset inside the 32-byte animation buffer on load.
+    if (offset >= 32) {
+        offset = 0;
+    }
     m_anim = new char[32];
     m_animCursor = m_anim + offset;
 
@@ -223,6 +226,7 @@ void Entity::Serialize(CArchive& ar)
         *dst = *(char*)ar.m_lpBufCur;
         ar.m_lpBufCur += 1;
     }
+    m_anim[31] = '\0';
 }
 
 // Moves the entity to (x, y), wrapping x around the world's width.
@@ -310,53 +314,75 @@ void Entity::GetRect(RECT* rect)
 // Starts an animation from a script string like "[0123R]": copies the characters between '[' and ']' into the
 // entity's 32-byte animation buffer and rewinds to the first one. Returns the script position after the "] ".
 // Each character is a pose: '0'..'9' (and 'a'.. for 10.., see AnimateAndRedraw); 'R' loops back to the start.
-// REVIEW-BUG R-GB-20: there is no length check. An animation string of more than 31 poses in an object script
-// writes past the end of the 32-byte heap buffer. The loop also assumes a ']' is present.
+// FIXED (R-GB-20): clamp copied animation to 31 characters + NUL, handle missing ']' (stop at '\0'), and
+// advance cleanly past ']' (and optional trailing separator).
 // 0x00430090
 char* Entity::SetAnimation(char* text)
 {
     if (m_anim == NULL) {
         m_anim = new char[32];
     }
-    m_animCursor = m_anim;
-    char* p = text + 1;
-    char c = text[1];
-    while (c != ']') {
-        c = *p;
-        p++;
-        *m_animCursor = c;
-        m_animCursor++;
-        c = *p;
+    if (text == NULL || *text == '\0') {
+        m_anim[0] = '\0';
+        m_animCursor = m_anim;
+        return text;
     }
-    *m_animCursor = '\0';
+    char* p = text + 1;
+    int len = 0;
+    while (*p != ']' && *p != '\0') {
+        if (len < 31) {
+            m_anim[len++] = *p;
+        }
+        p++;
+    }
+    m_anim[len] = '\0';
     m_animCursor = m_anim;
-    return p + 2;
+    if (*p == ']') {
+        p++;
+        if (*p != '\0') {
+            p++;
+        }
+    }
+    return p;
 }
 
 // Advances the animation by one frame without redrawing (used by simple objects and vehicles): 'R' jumps back
-// to the start, otherwise the next character becomes the pose (base pose + character - '0').
-// REVIEW-BUG R-GB-21: unlike AnimateAndRedraw this does not understand the letters 'a'.. for poses 10 and up:
-// 'a' becomes pose base + 49 instead of base + 10, an image that may not exist in the gallery, so an object
-// animated this way shows the wrong sprite or reads past its gallery's image table.
+// to the start, otherwise the next character becomes the pose (digits '0'..'9' -> 0..9, letters 'a'..'z' -> 10..35).
+// FIXED (R-GB-21): parse 'a'..'z' poses identically to AnimateAndRedraw and guard against empty/loop-only strings
+// and out-of-range gallery indices.
 // 0x004300f0
 void Entity::Animate()
 {
-    if (m_anim != NULL && *m_animCursor != '\0') {
+    if (m_anim != NULL && m_animCursor != NULL && *m_animCursor != '\0') {
         if (*m_animCursor == 'R') {
             m_animCursor = m_anim;
         }
         char c = *m_animCursor;
+        if (c == '\0' || c == 'R') {
+            return;
+        }
+        int offset = -1;
+        if (c >= '0' && c <= '9') {
+            offset = c - '0';
+        } else if (c >= 'a' && c <= 'z') {
+            offset = c - 'a' + 10;
+        }
         m_animCursor = m_animCursor + 1;
-        m_pose = (BYTE)((m_basePose + c) - 0x30);
+        if (offset >= 0) {
+            int pose = (int)m_basePose + offset;
+            if (m_gallery == NULL || pose < m_gallery->m_count) {
+                m_pose = (BYTE)pose;
+            }
+        }
     }
 }
 
 // Advances the animation by one frame and asks the world window to redraw the area covered by the old and the new
-// image. Digits are poses 0..9, letters 'a'.. are poses 10.. ('a' - 87 = 10); 'R' loops back to the start.
+// image. Digits are poses 0..9, letters 'a'..'z' are poses 10..35 ('a' - 87 = 10); 'R' loops back to the start.
 // 0x00430120
 void Entity::AnimateAndRedraw()
 {
-    if (m_anim != NULL && *m_animCursor != '\0') {
+    if (m_anim != NULL && m_animCursor != NULL && *m_animCursor != '\0') {
         RECT before;
         RECT after;
         RECT both;
@@ -365,12 +391,22 @@ void Entity::AnimateAndRedraw()
             m_animCursor = m_anim;
         }
         char c = *m_animCursor;
-        if (c < 'a') {
-            m_pose = (BYTE)((m_basePose + c) - 0x30);
-        } else {
-            m_pose = (BYTE)(m_basePose + c - 87);
+        if (c == '\0' || c == 'R') {
+            return;
+        }
+        int offset = -1;
+        if (c >= '0' && c <= '9') {
+            offset = c - '0';
+        } else if (c >= 'a' && c <= 'z') {
+            offset = c - 'a' + 10;
         }
         m_animCursor = m_animCursor + 1;
+        if (offset >= 0) {
+            int pose = (int)m_basePose + offset;
+            if (m_gallery == NULL || pose < m_gallery->m_count) {
+                m_pose = (BYTE)pose;
+            }
+        }
         GetRect(&after);
         RECT r = *UnionWorldRect(&both, &before, &after);
         g_view->m_worldWnd->RedrawRect(r.left, r.top, r.right, r.bottom);
@@ -379,16 +415,37 @@ void Entity::AnimateAndRedraw()
 
 // Preloads ("touches") every image an animation string will use, so the frames are in memory before playing.
 // Returns the script position after the "] ".
-// Same as R-GB-21: letters are treated as digits ('a' -> base + 49), and an 'R' touches image base + 34, so the
-// wrong images are preloaded and an out-of-range index can be touched.
+// FIXED (R-GB-21): skip 'R', parse 'a'..'z' as 10..35 (and '0'..'9' as 0..9), stop on '\0' as well as ']', and
+// bounds-check against m_gallery->m_count.
 // 0x00430200
 char* Entity::TouchAnimation(char* text)
 {
-    char* p = text + 1;
-    while (*p != ']') {
-        m_gallery->m_images[m_basePose + *p++ - 0x30].Touch();
+    if (text == NULL || *text == '\0') {
+        return text;
     }
-    return p + 2;
+    char* p = text + 1;
+    while (*p != ']' && *p != '\0') {
+        char c = *p++;
+        int offset = -1;
+        if (c >= '0' && c <= '9') {
+            offset = c - '0';
+        } else if (c >= 'a' && c <= 'z') {
+            offset = c - 'a' + 10;
+        }
+        if (offset >= 0 && m_gallery != NULL) {
+            int idx = (int)m_basePose + offset;
+            if (idx >= 0 && idx < m_gallery->m_count) {
+                m_gallery->m_images[idx].Touch();
+            }
+        }
+    }
+    if (*p == ']') {
+        p++;
+        if (*p != '\0') {
+            p++;
+        }
+    }
+    return p;
 }
 
 // TRUE when there is no animation or it has played to the end (an 'R' loop never ends).

@@ -15,6 +15,7 @@
 // CString / CFile destructors), 0x00402770 / 0x00402780 and 0x004027c0 / 0x004027d0 the dynamic initializers of the two
 // CStrings below (atexit destructors 0x004027a0 / 0x004027f0).
 #include <windows.h>
+#include <stdio.h>
 #include <string.h>
 #include "blitmap.h"
 
@@ -107,34 +108,52 @@ BOOL Blitmap::Load(LPCSTR path, BOOL opaque)
     ext.MakeUpper();
 
     if (!file.Open(name, CFile::modeRead, NULL)) {
-        // REVIEW-QUIRK R-HAT-17: on failure the only message is a box showing the bare file name, with no
-        // explanation; the picture then stays empty (draws nothing).
-        AfxMessageBox(name, 0, 0);
+        // Fixed R-HAT-17: explain why the box appeared instead of showing only the bare filename.
+        char msg[MAX_PATH + 32];
+        int n = _snprintf(msg, sizeof(msg), "Unable to load image: %s", (LPCSTR)name);
+        if (n >= 0 && n < (int)sizeof(msg)) {
+            msg[sizeof(msg) - 1] = '\0';
+            AfxMessageBox(msg, 0, 0);
+        } else {
+            AfxMessageBox(name, 0, 0);
+        }
         return FALSE;
     }
 
     m_opaque = opaque;
 
     if (_mbscmp((const unsigned char*)(LPCSTR)ext, (const unsigned char*)"BMP") == 0) {
-        // The .BMP is assumed to be 8-bit, bottom-up and to have a full 256-entry colour table; nothing is
-        // checked, and the read results are not checked either.
+        // The .BMP is assumed to be 8-bit, bottom-up and to have a full 256-entry colour table.
         BITMAPFILEHEADER fileHeader;
         BITMAPINFOHEADER infoHeader;
 
-        file.Read(&fileHeader, sizeof(BITMAPFILEHEADER));
-        file.Read(&infoHeader, sizeof(BITMAPINFOHEADER));
-        file.Seek(256 * sizeof(RGBQUAD), CFile::current);
-
-        if (m_pixels != NULL) {
-            PixelFree(m_width * m_height);
+        if (file.Read(&fileHeader, sizeof(BITMAPFILEHEADER)) != sizeof(BITMAPFILEHEADER) ||
+            file.Read(&infoHeader, sizeof(BITMAPINFOHEADER)) != sizeof(BITMAPINFOHEADER)) {
+            file.Close();
+            return FALSE;
         }
+        file.Seek(256 * sizeof(RGBQUAD), CFile::current);
 
         int width = infoHeader.biWidth;
         int rows = infoHeader.biHeight;
-        // REVIEW-QUIRK R-HAT-18: when the pool is full, PixelAlloc silently returns the start of the pool, so the
-        // new picture would overwrite the first loaded ones. The Hatchery's pictures use only a small part of
-        // the 1.9 MB pool, so it never happens.
+        if (width <= 0 || rows <= 0 || rows > (int)(sizeof(s_pixelArena) / (size_t)width)) {
+            file.Close();
+            return FALSE;
+        }
+
+        if (m_pixels != NULL) {
+            PixelFree(m_width * m_height);
+            m_pixels = NULL;
+            m_width = 0;
+            m_height = 0;
+        }
+
+        // Fixed R-HAT-18: PixelAlloc now returns NULL when the pool is full instead of overwriting.
         m_pixels = PixelAlloc(rows * width);
+        if (m_pixels == NULL) {
+            file.Close();
+            return FALSE;
+        }
         m_width = width;
         m_height = rows;
 
@@ -145,16 +164,18 @@ BOOL Blitmap::Load(LPCSTR path, BOOL opaque)
 
         // Rows are stored top-down, so the first row in the file (the bottom row) goes to the last line.
         BYTE* row = m_pixels + (rows - 1) * width;
-        if (rows > 0) {
-            do {
-                file.Read(row, width);
-                if (padding != 0) {
-                    file.Seek(padding, CFile::current);
-                }
-                row -= width;
-                rows--;
-            } while (rows != 0);
-        }
+        int remaining = rows;
+        do {
+            if (file.Read(row, width) != (UINT)width) {
+                memset(row, 0, width);
+                break;
+            }
+            if (padding != 0) {
+                file.Seek(padding, CFile::current);
+            }
+            row -= width;
+            remaining--;
+        } while (remaining != 0);
     } else {
         struct {
             DWORD unknown;
@@ -163,16 +184,30 @@ BOOL Blitmap::Load(LPCSTR path, BOOL opaque)
             DWORD size;
         } header;
 
-        file.Read(&header, 12);
+        if (file.Read(&header, 12) != 12 || header.size == 0 ||
+            header.size > sizeof(s_pixelArena) ||
+            (DWORD)header.width * (DWORD)header.height > header.size) {
+            file.Close();
+            return FALSE;
+        }
 
         if (m_pixels != NULL) {
             PixelFree(m_width * m_height);
+            m_pixels = NULL;
+            m_width = 0;
+            m_height = 0;
         }
 
-        m_pixels = PixelAlloc(header.size);
+        m_pixels = PixelAlloc((int)header.size);
+        if (m_pixels == NULL) {
+            file.Close();
+            return FALSE;
+        }
         m_width = header.width;
         m_height = header.height;
-        file.Read(m_pixels, header.size);
+        if (file.Read(m_pixels, header.size) != header.size) {
+            memset(m_pixels, 0, header.size);
+        }
     }
 
     file.Close();
@@ -191,17 +226,30 @@ void Blitmap::DrawMasked(int x, int y, int width, int height, int srcX, int srcY
         DrawOpaque(x, y, width, height, srcX, srcY);
         return;
     }
-    if (m_pixels == NULL) {
+    if (m_pixels == NULL || s_screen == NULL) {
         return;
     }
 
     int stride = m_width;
-    if (stride < width) {
-        width = stride;
-    }
     int rows = height;
-    if (m_height < height) {
-        rows = m_height;
+    if (srcX < 0) {
+        width += srcX;
+        x -= srcX;
+        srcX = 0;
+    }
+    if (srcY < 0) {
+        rows += srcY;
+        y -= srcY;
+        srcY = 0;
+    }
+    if (srcX >= m_width || srcY >= m_height) {
+        return;
+    }
+    if (width > m_width - srcX) {
+        width = m_width - srcX;
+    }
+    if (rows > m_height - srcY) {
+        rows = m_height - srcY;
     }
     if (s_clip.bottom < y + rows - 1) {
         rows = (s_clip.bottom - y) + 1;
@@ -268,16 +316,29 @@ void Blitmap::DrawAt(const POINT* pos)
 // 0x00402530
 void Blitmap::DrawOpaque(int x, int y, int width, int height, int srcX, int srcY)
 {
-    if (m_pixels == NULL) {
+    if (m_pixels == NULL || s_screen == NULL) {
         return;
     }
 
-    if (m_width < width) {
-        width = m_width;
-    }
     int rows = height;
-    if (m_height < height) {
-        rows = m_height;
+    if (srcX < 0) {
+        width += srcX;
+        x -= srcX;
+        srcX = 0;
+    }
+    if (srcY < 0) {
+        rows += srcY;
+        y -= srcY;
+        srcY = 0;
+    }
+    if (srcX >= m_width || srcY >= m_height) {
+        return;
+    }
+    if (width > m_width - srcX) {
+        width = m_width - srcX;
+    }
+    if (rows > m_height - srcY) {
+        rows = m_height - srcY;
     }
     if (s_clip.bottom < y + rows - 1) {
         rows = (s_clip.bottom - y) + 1;
@@ -319,16 +380,9 @@ void Blitmap::DrawOpaque(int x, int y, int width, int height, int srcX, int srcY
         dst = (BYTE*)d;
         src = (BYTE*)s;
 
-        // REVIEW-BUG R-HAT-19: the leftover-bytes loop is wrong. With 1 byte left over (width = 4n + 1) it copies
-        // nothing, so the rightmost column is not drawn; with none left over it copies one byte that was already
-        // copied (harmless). Only the 320-pixel background is drawn opaque and always at full width, so the
-        // missing column never shows in the Hatchery.
-        if (tail - 1 != 0) {
-            int i = tail - 1;
-            do {
-                dst[i] = src[i];
-                i--;
-            } while (-1 < i);
+        // Fixed R-HAT-19: copy exactly the remaining 0..3 bytes of the row.
+        for (int i = 0; i < tail; i++) {
+            dst[i] = src[i];
         }
 
         // Move to the next row: the source down one row (stride), the screen one row up (0x140 bytes back).
@@ -387,13 +441,17 @@ void Blitmap::SetClipRect(RECT rect)
 // 0x00402810
 BYTE* Blitmap::PixelAlloc(int size)
 {
+    if (size <= 0) {
+        return NULL;
+    }
     BYTE* p = s_pixelCursor;
-    if (s_pixelCursor == NULL) {
+    if (p == NULL) {
         p = s_pixelArena;
     }
     s_pixelCursor = p;
-    if (s_pixelArena + sizeof(s_pixelArena) < p + size) {
-        return s_pixelArena;
+    size_t used = (size_t)(p - s_pixelArena);
+    if ((size_t)size > sizeof(s_pixelArena) - used) {
+        return NULL;
     }
     s_pixelCursor = p + size;
     return p;

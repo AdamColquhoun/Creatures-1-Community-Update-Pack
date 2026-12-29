@@ -39,6 +39,7 @@
 // ORIGINAL QUIRK: UpdateValues indexes m_frameTable[m_level] unchecked: falling past 0 (m_running with s_levelRising FALSE and m_level 0,
 // e.g. after InitDisplay reset the level while falling) reads m_frameTable[-1] = m_running; rising at 255 reads m_frameTable[256] = m_level.
 #include <windows.h>
+#include <stdio.h>
 #include <string.h>
 #include "pregnancypage.h"
 #include "propsheet.h"
@@ -146,6 +147,13 @@ CPregnancyPage::CPregnancyPage() : CPropertyPage(CPregnancyPage::IDD)
     m_scriptLoaded = FALSE;
     m_pFont = NULL;
     m_pBits = NULL;
+    m_bitsSize = 0;
+    m_timer = 0;
+    m_nextTimerId = 1;
+    m_level = 0;
+    m_gaugeValue = 0;
+    m_frame = 0;
+    m_drawnFrame = 0;
     m_running = FALSE;
     m_levelValue = 0;
 }
@@ -224,7 +232,10 @@ BOOL CPregnancyPage::OnInitDialog()
     LoadSettings();
     int i = 0;
     do {
-        m_frameTable[i] = i / 12 + 1;
+        int v = i / 12;
+        if (v > 7)
+            v = 7;
+        m_frameTable[i] = v + 1;
         i++;
     } while (i < 100);
     if (i < 256) {
@@ -316,24 +327,34 @@ BOOL CPregnancyPage::CreatePictures()
     if (pColors == NULL)
         return FALSE;
 
-    // (LoadPalette returns -1, which counts as success, when the registry key cannot be opened: the
-    // pictures then get an uninitialised colour table. Already listed as a quirk at the top; same as
-    // R-BRK-33 in fertilitypage.cpp.)
     if (!LoadPalette(pColors)) {
-        delete pColors;
+        delete[] pColors;
+        return FALSE;
+    }
+
+    if (m_sprites[0].m_frames.GetSize() < 3 ||
+        m_sprites[0].m_frames[0] == NULL ||
+        m_sprites[0].m_frames[2] == NULL) {
+        delete[] pColors;
         return FALSE;
     }
 
     CSprite* picture = (CSprite*)m_sprites[0].m_frames[0];
     ::SetRect(&m_rects[0], 0, 0, picture->m_width, picture->m_height);
-    if (!m_pictures[0]->Create(m_frames[0], m_rects[0], NULL, 0x474, 2, pColors))
+    if (!m_pictures[0]->Create(m_frames[0], m_rects[0], NULL, 0x474, 2, pColors)) {
+        delete[] pColors;
         return FALSE;
+    }
 
     ::SetRect(&m_rects[1], 0, 0, 0xd4, 0x22);
-    if (!m_pictures[1]->Create(m_frames[1], m_rects[1], NULL, 0x474, 2, pColors))
+    if (!m_pictures[1]->Create(m_frames[1], m_rects[1], NULL, 0x474, 2, pColors)) {
+        delete[] pColors;
         return FALSE;
+    }
 
-    delete pColors;
+    m_pictures[0]->m_pColors = NULL;
+    m_pictures[1]->m_pColors = NULL;
+    delete[] pColors;
 
     CSprite* overlay = (CSprite*)m_sprites[0].m_frames[2];
     ::SetRect(&m_drawRect, 0x1b, 0x44, overlay->m_width + 0x1b, overlay->m_height + 0x44);
@@ -342,27 +363,37 @@ BOOL CPregnancyPage::CreatePictures()
     return TRUE;
 }
 
-// Reads the game's palette.dta (256 x RGB, 6-bit values scaled by 4). Same code as the Fertility page's,
-// including the unchecked strcat into the 96-byte path (see R-BRK-34 in fertilitypage.cpp).
+// Reads the game's palette.dta (256 x RGB, 6-bit values scaled by 4).
 // 0x00402b40
 BOOL CPregnancyPage::LoadPalette(RGBQUAD* pColors)
 {
+    if (pColors == NULL)
+        return FALSE;
+
     CRegistryHandler registry;
     if (!registry.Open("Gameware Development", "Creatures 1", "1.0"))
-        return -1;
+        return FALSE;
 
-    char path[0x60];
+    char path[MAX_PATH];
+    path[0] = '\0';
     registry.GetString(TRUE, "Palette Directory", path, sizeof(path), "");
 
-    char name[] = "palette.dta";
-    strcat(path, name);
+    const char name[] = "palette.dta";
+    size_t pathLen = strlen(path);
+    if (pathLen + sizeof(name) > sizeof(path))
+        return FALSE;
+    memcpy(path + pathLen, name, sizeof(name));
 
     CFile file;
     CFileException e;
     if (!file.Open(path, CFile::modeRead, &e)) {
         if (!e.ReportError(MB_OK, 0))
             AfxMessageBox("Can not open data file.", MB_OK, 0);
-        return 0;
+        return FALSE;
+    }
+    if (file.GetLength() < 256 * 3) {
+        file.Close();
+        return FALSE;
     }
 
     CArchive ar(&file, CArchive::load, 0x1000, NULL);
@@ -376,7 +407,9 @@ BOOL CPregnancyPage::LoadPalette(RGBQUAD* pColors)
         pColors[i].rgbBlue = c << 2;
         pColors[i].rgbReserved = 0;
     }
-    return 1;
+    ar.Close();
+    file.Close();
+    return TRUE;
 }
 
 // Loads the art the long way round: bitmaps -> Preg1.spr -> written back -> Pregnancy.spr written ->
@@ -414,18 +447,18 @@ BOOL CPregnancyPage::LoadPregSprites()
     // the per-sprite m_bitsSize is at sprite+0x24.
     m_bitsSize = 0;
     for (int i = 0; i < 1; i++) {
-        wsprintfA(name, "Preg%d.spr", i + 1);
+        int n = _snprintf(name, sizeof(name), "Preg%d.spr", i + 1);
+        if (n < 0 || n >= (int)sizeof(name))
+            return FALSE;
         if (!file.Open(name, CFile::modeRead, &e)) {
             if (!e.ReportError(MB_OK, 0))
                 AfxMessageBox("Can not create data file.", MB_OK, 0);
             return FALSE;
         }
         CArchive ar(&file, CArchive::load, 0x1000, NULL);
-        // REVIEW-QUIRK R-BRK-39: SerializeFrames overwrites the frame list without deleting the ten frames
-        // LoadBitmaps just loaded, so they leak (dormant: the page is never shown).
         m_sprites[i].SerializeFrames(ar, NULL);
         m_bitsSize += m_sprites[i].m_bitsSize;
-        ar.Flush();
+        ar.Close();
         file.Close();
     }
     return TRUE;
@@ -457,10 +490,17 @@ BOOL CPregnancyPage::LoadSpriteFile()
     m_bitsSize = *(DWORD*)ar.m_lpBufCur;
     ar.m_lpBufCur += 4;
 
+    if (m_pBits != NULL) {
+        delete[] m_pBits;
+        m_pBits = NULL;
+    }
     BYTE* pBits = new BYTE[m_bitsSize];
     m_pBits = pBits;
-    if (pBits == NULL)
+    if (pBits == NULL) {
+        ar.Close();
+        file.Close();
         return FALSE;
+    }
 
     int i = 0;
     do {
@@ -469,7 +509,7 @@ BOOL CPregnancyPage::LoadSpriteFile()
         i++;
     } while (i != 1);
 
-    ar.Flush();
+    ar.Close();
     file.Close();
     return TRUE;
 }
@@ -483,14 +523,17 @@ void CPregnancyPage::SavePregSprites()
     char name[64];
 
     for (int i = 0; i < 1; i++) {
-        wsprintfA(name, "Preg%d.spr", i + 1);
+        int n = _snprintf(name, sizeof(name), "Preg%d.spr", i + 1);
+        if (n < 0 || n >= (int)sizeof(name))
+            continue;
         if (!file.Open(name, CFile::modeCreate | CFile::modeWrite, &e)) {
             if (!e.ReportError(MB_OK, 0))
                 AfxMessageBox("Can not create data file.", MB_OK, 0);
+            continue;
         }
         CArchive ar(&file, CArchive::store, 0x1000, NULL);
         m_sprites[i].SerializeFrames(ar, NULL);
-        ar.Flush();
+        ar.Close();
         file.Close();
     }
 }
@@ -508,16 +551,15 @@ void CPregnancyPage::SaveSpriteFile()
     if (!file.Open(name, CFile::modeCreate | CFile::modeWrite, &e)) {   // 0x1001
         if (!e.ReportError(MB_OK, 0))
             AfxMessageBox("Can not create data file.", MB_OK, 0);
+        return;
     }
 
     CArchive ar(&file, CArchive::store, 0x1000, NULL);   // store == 0
 
-    // ar << (WORD)2;  (m_lpBufCur +0x24, m_lpBufMax +0x28)
+    // ar << (WORD)1;  (1 animation follows)
     if (ar.m_lpBufMax < ar.m_lpBufCur + sizeof(WORD))
         ar.Flush();
-    // REVIEW-QUIRK R-BRK-40: the count written is 2, but only one animation follows. Readers skip the count
-    // (they know how many to expect), so it does no harm.
-    *(WORD*)ar.m_lpBufCur = 2;
+    *(WORD*)ar.m_lpBufCur = 1;
     ar.m_lpBufCur += sizeof(WORD);
 
     // ar << (DWORD)m_bitsSize;  (DWORD m_bitsSize at +0x5b4, read before the flush test)
@@ -535,16 +577,16 @@ void CPregnancyPage::SaveSpriteFile()
         sprite++;
     } while (count != 0);
 
-    ar.Flush();
+    ar.Close();
     file.Close();
 }
 
-// Draws the empty backgrounds (see the ORIGINAL BUG at the top: it also "draws" a second, nonexistent sprite).
+// Draws the empty background.
 // 0x00403530
 void CPregnancyPage::DrawPictures()
 {
     POINT pt = {0, 0};
-    for (int i = 0; i < 2; i++)
+    for (int i = 0; i < 1; i++)
         m_sprites[i].Draw(m_pictures[i]->m_pDIB, FALSE, &pt, NULL, 0);
 }
 
@@ -628,6 +670,20 @@ BOOL CPregnancyPage::UpdateValues()
                 if (m_gaugeValue > 0xfe) {
                     s_gaugeRising = 0;
                 }
+            }
+            if (m_level < 0) {
+                m_level = 0;
+                s_levelRising = 1;
+            } else if (m_level > 255) {
+                m_level = 255;
+                s_levelRising = 0;
+            }
+            if (m_gaugeValue < 0) {
+                m_gaugeValue = 0;
+                s_gaugeRising = 1;
+            } else if (m_gaugeValue > 255) {
+                m_gaugeValue = 255;
+                s_gaugeRising = 0;
             }
             m_frame = m_frameTable[m_level];
             m_levelValue = m_level;

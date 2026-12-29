@@ -80,6 +80,7 @@ public:
     BOOL Setup(CHealthSheet* sheet, LPCSTR title, CFont* font);  // 0x0040b340 (ret 0xc; CHealthSheet::AddPages 0x00410100: string 0x70)
     void StopTimer();                                  // 0x0040b2e0 (CHealthSheet::OnShutdown 0x004100a0, OnTimer)
     void TogglePause();                                // 0x0040b7a0 (CHealthSheet::OnPauseChange 0x00410430)
+    void OnNewSubject();                               // FIXED (R-HLT-21): recreate mode-2 holder for the new creature
 
     // helpers (callers in the comments)
     BOOL InitInterval();                               // 0x0040b3a0 (OnInitDialog): &m_pSheet->m_registry != NULL -> m_interval = 1000

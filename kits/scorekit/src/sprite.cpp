@@ -50,6 +50,9 @@ CRuntimeClass* CSprite::GetRuntimeClass() const
 // 0x00402b10
 CSprite::CSprite()
 {
+    m_stride = 0;
+    m_height = 0;
+    m_width = 0;
     m_pBits = NULL;
     m_bMyBits = TRUE;
 }
@@ -59,7 +62,7 @@ CSprite::CSprite()
 CSprite::~CSprite()
 {
     if (m_bMyBits && m_pBits != NULL) {
-        delete m_pBits;
+        ::operator delete(m_pBits);
         m_pBits = NULL;
     }
 }
@@ -93,11 +96,17 @@ void CSprite::SerializeBits(CArchive& ar, BYTE* pBits)
     ar.m_lpBufCur += sizeof(WORD);
     m_width = width;
 
-    if (m_pBits != NULL && m_bMyBits)
-        delete m_pBits;
+    if (m_pBits != NULL && m_bMyBits) {
+        ::operator delete(m_pBits);
+        m_pBits = NULL;
+    }
 
+    if (m_stride < 0 || m_height < 0)
+        return;
+
+    UINT frameBytes = (UINT)m_height * (UINT)m_stride;
     if (pBits == NULL) {
-        m_pBits = new BYTE[m_height * m_stride];
+        m_pBits = new BYTE[frameBytes];
         if (m_pBits == NULL)
             return;
         m_bMyBits = TRUE;
@@ -106,88 +115,114 @@ void CSprite::SerializeBits(CArchive& ar, BYTE* pBits)
         m_pBits = pBits;
     }
 
-    ar.Read(m_pBits, m_height * m_stride);
+    if (frameBytes > 0)
+        ar.Read(m_pBits, frameBytes);
 }
 
-// Address of pixel (x, y), y counted from the top (rows are stored bottom-up). NULL if out of range
-// (negative values are not checked).
+// Address of pixel (x, y), y counted from the top (rows are stored bottom-up). NULL if out of range.
 // 0x00402d20
 BYTE* CSprite::GetPixelAddress(int x, int y)
 {
-    if (x >= m_width || y >= m_height)
+    if (m_pBits == NULL || x < 0 || y < 0 || x >= m_width || y >= m_height)
         return NULL;
-    return m_pBits + (m_height - y - 1) * m_stride + x;
+    return m_pBits + (size_t)(m_height - y - 1) * (size_t)m_stride + x;
 }
 
-// Copies the sprite into pDst with its top-left corner at *pPos, optionally limited to the clip rectangle
-// pClip. With transparent set, colour 0 pixels are skipped. Both images are walked from their bottom row
-// upwards, one row at a time.
-// REVIEW-BUG R-SCO-26: without a clip rectangle there is no check that the sprite fits inside pDst. If it
-// sticks out at the bottom or right, GetPixelAddress returns NULL (or an address in the wrong row) and the
-// copy writes through it. Score Kit's positions are chosen to fit its boards, so this does not happen
-// with the original files, but a larger replacement sprite would crash the kit.
+// Copies the sprite into pDst with its top-left corner at *pPos, clipped to pClip (if provided),
+// the source sprite bounds, and the destination DIB bounds.
 // 0x00402d50
 void CSprite::Draw(CDIB* pDst, BOOL transparent, POINT* pPos, RECT* pClip)
 {
-    if (pDst == NULL)
+    if (pDst == NULL || pDst->m_pBMI == NULL || pDst->m_pBits == NULL || pPos == NULL || m_pBits == NULL)
         return;
 
     int srcX = 0;
     int srcY = 0;
-    UINT width = m_width;
+    int width = m_width;
     int height = m_height;
     int dstX = pPos->x;
     int dstY = pPos->y;
 
     if (pClip != NULL) {
-        dstX = pClip->left;
-        dstY = pClip->top;
-        srcY = pClip->top - pPos->y;
-        width = pClip->right - pClip->left;
-        srcX = pClip->left - pPos->x;
-        height = pClip->bottom - pClip->top;
+        if (pClip->left > dstX) {
+            srcX += pClip->left - dstX;
+            width -= pClip->left - dstX;
+            dstX = pClip->left;
+        }
+        if (pClip->top > dstY) {
+            srcY += pClip->top - dstY;
+            height -= pClip->top - dstY;
+            dstY = pClip->top;
+        }
+        if (dstX + width > pClip->right)
+            width = pClip->right - dstX;
+        if (dstY + height > pClip->bottom)
+            height = pClip->bottom - dstY;
     }
 
-    BYTE* src = GetPixelAddress(srcX, height + srcY - 1);
-    BYTE* dst = pDst->GetPixelAddress(dstX, dstY + height - 1);
-    int srcStride = m_stride;
-    // DIB rows are padded to a multiple of 4 bytes.
-    UINT dstStride = (pDst->m_pBMI->bmiHeader.biWidth + 3) & ~3;
+    // Clip to source sprite bounds.
+    if (srcX < 0) {
+        dstX -= srcX;
+        width += srcX;
+        srcX = 0;
+    }
+    if (srcY < 0) {
+        dstY -= srcY;
+        height += srcY;
+        srcY = 0;
+    }
+    if (srcX + width > m_width)
+        width = m_width - srcX;
+    if (srcY + height > m_height)
+        height = m_height - srcY;
 
-    if (transparent == 0) {
-        while (height != 0) {
-            height--;
+    // Clip to destination DIB bounds.
+    int dstW = pDst->m_pBMI->bmiHeader.biWidth;
+    int dstH = pDst->m_pBMI->bmiHeader.biHeight;
+    if (dstX < 0) {
+        srcX -= dstX;
+        width += dstX;
+        dstX = 0;
+    }
+    if (dstY < 0) {
+        srcY -= dstY;
+        height += dstY;
+        dstY = 0;
+    }
+    if (dstX + width > dstW)
+        width = dstW - dstX;
+    if (dstY + height > dstH)
+        height = dstH - dstY;
+
+    if (width <= 0 || height <= 0)
+        return;
+
+    BYTE* src = GetPixelAddress(srcX, srcY + height - 1);
+    BYTE* dst = pDst->GetPixelAddress(dstX, dstY + height - 1);
+    if (src == NULL || dst == NULL)
+        return;
+
+    int srcStride = m_stride;
+    int dstStride = (int)(((UINT)dstW + 3U) & ~3U);
+
+    if (!transparent) {
+        for (int row = 0; row < height; row++) {
+            memcpy(dst, src, (size_t)width);
+            src += srcStride;
+            dst += dstStride;
+        }
+    } else {
+        for (int row = 0; row < height; row++) {
             BYTE* s = src;
             BYTE* d = dst;
-            for (UINT n = width >> 2; n != 0; n--) {
-                *(DWORD*)d = *(DWORD*)s;
-                s += 4;
-                d += 4;
-            }
-            for (UINT n = width & 3; n != 0; n--) {
-                *d = *s;
-                s++;
+            for (int col = 0; col < width; col++) {
+                BYTE c = *s++;
+                if (c != 0)
+                    *d = c;
                 d++;
             }
             src += srcStride;
             dst += dstStride;
         }
-    } else if (height != 0) {
-        do {
-            height--;
-            UINT n = width;
-            while (n != 0) {
-                n--;
-                BYTE c = *src;
-                src++;
-                if (c != 0)
-                    *dst = c;
-                dst++;
-            }
-            src += srcStride - width;
-            // Step to the start of the next row: srcStride - width for the source, dstStride - width for the
-            // destination (written as a sum that comes out the same).
-            dst += (dstStride - srcStride) + (srcStride - width);
-        } while (height != 0);
     }
 }

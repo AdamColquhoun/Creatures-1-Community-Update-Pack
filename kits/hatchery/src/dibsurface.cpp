@@ -30,14 +30,13 @@ DibSurface::DibSurface()
     m_bits = NULL;
     m_palInfo = NULL;
     m_haveDibSection = FALSE;
+    m_createDIBSection = NULL;
     m_bitmap = NULL;
     m_ownsBits = TRUE;
 
     Create(320, 240);
 
-    // REVIEW-BUG R-HAT-20: on Win32s (or if the lookup fails) m_createDIBSection is left unset and
-    // m_haveDibSection FALSE, but SetPalette calls the pointer anyway without checking, which would crash.
-    // The Hatchery therefore cannot run on Win32s; on Windows 95 / NT it is always found.
+    // Fixed R-HAT-20: m_createDIBSection is initialised to NULL and checked before calling in SetPalette.
     if ((GetVersion() & 0x800000ff) != 0x80000003) {
         HMODULE gdi = GetModuleHandleA("gdi32");
         if (gdi != NULL) {
@@ -54,16 +53,20 @@ DibSurface::DibSurface()
 DibSurface::~DibSurface()
 {
     if (m_info != NULL) {
-        delete[] (BYTE*)m_info;
+        ::operator delete(m_info);
+        m_info = NULL;
     }
     if (m_ownsBits && m_bits != NULL) {
-        delete[] m_bits;
+        ::operator delete(m_bits);
+        m_bits = NULL;
     }
     if (m_palInfo != NULL) {
-        delete[] (BYTE*)m_palInfo;
+        ::operator delete(m_palInfo);
+        m_palInfo = NULL;
     }
     if (m_bitmap != NULL) {
         DeleteObject(m_bitmap);
+        m_bitmap = NULL;
     }
 }
 
@@ -72,11 +75,16 @@ DibSurface::~DibSurface()
 // 0x00402a20
 BOOL DibSurface::Create(int width, int height)
 {
+    if (width <= 0 || height <= 0) {
+        return FALSE;
+    }
     if (m_info != NULL) {
         ::operator delete(m_info);
+        m_info = NULL;
     }
     if (m_ownsBits != 0 && m_bits != NULL) {
         ::operator delete(m_bits);
+        m_bits = NULL;
     }
 
     m_info = (BITMAPINFO*)::operator new(sizeof(BITMAPINFOHEADER) + 256 * sizeof(RGBQUAD));
@@ -84,7 +92,13 @@ BOOL DibSurface::Create(int width, int height)
         return FALSE;
     }
 
-    UINT size = ((width + 3) & ~3) * height;
+    UINT stride = (UINT)((width + 3) & ~3);
+    if (stride > 0xffffffffu / (UINT)height) {
+        ::operator delete(m_info);
+        m_info = NULL;
+        return FALSE;
+    }
+    UINT size = stride * (UINT)height;
     m_bits = (BYTE*)::operator new(size);
     if (m_bits == NULL) {
         ::operator delete(m_info);
@@ -166,14 +180,8 @@ BOOL DibSurface::Create(int width, int height)
 // 0x00402b80
 void DibSurface::SetPalette(CDC* pDC, CPalette* pPalette, const PALETTEENTRY* entries)
 {
-    if (m_bitmap != NULL) {
-        DeleteObject(m_bitmap);
-    }
-    // The buffer is freed whether or not it is owned, and m_ownsBits is not cleared; harmless, since the
-    // pointer is set to NULL.
-    if (m_bits != NULL) {
-        delete[] m_bits;
-        m_bits = NULL;
+    if (pDC == NULL || m_info == NULL || entries == NULL) {
+        return;
     }
 
     for (int i = 0; i < 256; i++) {
@@ -183,20 +191,45 @@ void DibSurface::SetPalette(CDC* pDC, CPalette* pPalette, const PALETTEENTRY* en
         m_info->bmiColors[i].rgbReserved = 0;
     }
 
-    // The test of pDC below comes after pDC has already been used, so it can never help.
-    HDC hdc = NULL;
-    CPalette* oldPalette = pDC->SelectPalette(pPalette, FALSE);
-    pDC->RealizePalette();
-    if (pDC != NULL) {
-        hdc = pDC->m_hDC;
+    // Fixed R-HAT-20 / R-HAT-21: guard CreateDIBSection pointer lookup and return value before
+    // freeing m_bits or updating the screen pointer, so a failure falls back cleanly instead of crashing.
+    if (!m_haveDibSection || m_createDIBSection == NULL) {
+        return;
     }
 
-    void* bits = NULL;
-    // REVIEW-BUG R-HAT-21: the result is not checked. If CreateDIBSection fails (low memory, unusual display),
-    // bits stays NULL and becomes the screen, and the next drawing writes near address 0 and crashes.
-    m_bitmap = ((CREATEDIBSECTION)m_createDIBSection)(hdc, m_info, DIB_RGB_COLORS, &bits, NULL, 0);
+    CPalette* oldPalette = NULL;
+    if (pPalette != NULL) {
+        oldPalette = pDC->SelectPalette(pPalette, FALSE);
+        pDC->RealizePalette();
+    }
+    HDC hdc = pDC->m_hDC;
 
-    pDC->SelectPalette(oldPalette, FALSE);
+    void* bits = NULL;
+    HBITMAP newBitmap = (hdc != NULL)
+        ? ((CREATEDIBSECTION)m_createDIBSection)(hdc, m_info, DIB_RGB_COLORS, &bits, NULL, 0)
+        : NULL;
+
+    if (pPalette != NULL && oldPalette != NULL) {
+        pDC->SelectPalette(oldPalette, FALSE);
+    }
+
+    if (newBitmap == NULL || bits == NULL) {
+        if (newBitmap != NULL) {
+            DeleteObject(newBitmap);
+        }
+        return;
+    }
+
+    if (m_bitmap != NULL) {
+        DeleteObject(m_bitmap);
+    }
+    if (m_ownsBits && m_bits != NULL) {
+        ::operator delete(m_bits);
+        m_bits = NULL;
+        m_ownsBits = FALSE;
+    }
+
+    m_bitmap = newBitmap;
     Blitmap::SetScreen((BYTE*)bits);
 }
 
@@ -205,16 +238,24 @@ void DibSurface::SetPalette(CDC* pDC, CPalette* pPalette, const PALETTEENTRY* en
 // 0x00402c40
 void DibSurface::Blit(CDC* pDC, int x, int y, int srcX, int srcY, int width, int height)
 {
-    HDC hdcDest = NULL;
-    if (pDC != NULL) {
-        hdcDest = pDC->m_hDC;
+    if (pDC == NULL || pDC->m_hDC == NULL) {
+        return;
+    }
+    HDC hdcDest = pDC->m_hDC;
+    if (m_bitmap == NULL) {
+        if (m_bits != NULL && m_info != NULL) {
+            SetDIBitsToDevice(hdcDest, x, y, (DWORD)width, (DWORD)height, srcX,
+                              m_info->bmiHeader.biHeight - srcY - height,
+                              0, (UINT)m_info->bmiHeader.biHeight,
+                              m_bits, m_info, DIB_RGB_COLORS);
+        }
+        return;
     }
     HDC memDC = CreateCompatibleDC(hdcDest);
-    HGDIOBJ oldBitmap = SelectObject(memDC, m_bitmap);
-    hdcDest = NULL;
-    if (pDC != NULL) {
-        hdcDest = pDC->m_hDC;
+    if (memDC == NULL) {
+        return;
     }
+    HGDIOBJ oldBitmap = SelectObject(memDC, m_bitmap);
     BitBlt(hdcDest, x, y, width, height, memDC, srcX, srcY, SRCCOPY);
     SelectObject(memDC, oldBitmap);
     DeleteDC(memDC);

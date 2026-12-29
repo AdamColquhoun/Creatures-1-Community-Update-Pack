@@ -14,6 +14,7 @@
 // (constructor: ~CObArray / ~CObject 0x00401390), 0x00406317 / 0x0040632c (destructor: ~CObArray / ~CObject), 0x004064a6
 // (SerializeFrames) and 0x004065fd (LoadFrames): CObject::operator delete on the new CSprite.
 #include <windows.h>
+#include <stdio.h>
 #include "phasedsprite.h"
 #include "sprite.h"
 
@@ -84,7 +85,7 @@ CPhasedSprite::~CPhasedSprite()
     }
     m_frames.SetSize(0, -1);
     if (m_bMyBits != 0 && m_pBits != NULL) {
-        delete m_pBits;
+        delete[] m_pBits;
         m_pBits = NULL;
     }
 }
@@ -138,23 +139,27 @@ BOOL CPhasedSprite::LoadFrames(LPCSTR pszBase, int count)
 
     m_bitsSize = 0;
     m_frames.SetSize(count, 0);
+    for (int j = 0; j < count; j++)
+        m_frames.m_pData[j] = NULL;
     if (0 < count)
     {
         do
         {
             CSprite* pSprite = NULL;
-            wsprintfA(szFile, "%s_%d.bmp", pszBase, i);
+            _snprintf(szFile, sizeof(szFile), "%s_%d.bmp", pszBase, i);
+            szFile[sizeof(szFile) - 1] = '\0';
             pSprite = new CSprite;
             if (pSprite == NULL)
             {
+                m_frames.SetSize(i, 0);
                 i = 0;
                 goto done;
             }
-            // REVIEW-BUG R-HLT-11: on a failed load the new CSprite is neither deleted nor stored (a leak), and
-            // the frames not yet loaded stay NULL in m_frames although the array already has count entries;
-            // a later Draw of such a frame would call through NULL. Only reachable from the dead tools above.
+            // FIXED (R-HLT-11): delete failed CSprite and shrink array so no NULL slots remain.
             if (pSprite->LoadFile(szFile) == 0)
             {
+                delete pSprite;
+                m_frames.SetSize(i, 0);
                 i = 0;
                 goto done;
             }
@@ -173,14 +178,23 @@ done:
 // 0x00406610
 void CPhasedSprite::Draw(CDIB* pDst, BOOL transparent, POINT* pPos, RECT* pClip, int frame)
 {
+    int count = m_frames.GetSize();
+    if (count <= 0)
+        return;
     if (frame != -1) {
-        if (frame <= m_frames.GetSize() - 1) {
-            ((CSprite*)m_frames.GetAt(frame))->Draw(pDst, transparent, pPos, pClip);
+        if (frame >= 0 && frame < count) {
+            CSprite* pSprite = (CSprite*)m_frames.GetAt(frame);
+            if (pSprite != NULL)
+                pSprite->Draw(pDst, transparent, pPos, pClip);
         }
         return;
     }
-    ((CSprite*)m_frames.GetAt(m_phase))->Draw(pDst, transparent, pPos, pClip);
-    if (m_phase < m_frames.GetSize() - 1) {
+    if (m_phase < 0 || m_phase >= count)
+        m_phase = 0;
+    CSprite* pSprite = (CSprite*)m_frames.GetAt(m_phase);
+    if (pSprite != NULL)
+        pSprite->Draw(pDst, transparent, pPos, pClip);
+    if (m_phase < count - 1) {
         m_phase++;
         return;
     }

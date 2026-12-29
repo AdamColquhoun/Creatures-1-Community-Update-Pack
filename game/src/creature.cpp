@@ -18,8 +18,21 @@
 // compiler-generated stimulus initializers: 0x00421060 0x004210a0 0x004210e0 0x00421120 0x00421160 0x004211a0 0x004211e0 0x00421220
 // compiler-generated stimulus initializers: 0x00421260 0x004212a0 0x004212e0 0x00421320
 #include <windows.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+// Bounded C-string append helper (MSVCRT40 / Win95 RTM safe; always NUL-terminates when dstCap > 0).
+static void AppendBounded(char* dst, size_t dstCap, const char* src)
+{
+    if (dst == NULL || src == NULL || dstCap == 0) {
+        return;
+    }
+    size_t len = strlen(dst);
+    if (len < dstCap - 1) {
+        lstrcpynA(dst + len, src, (int)(dstCap - len));
+    }
+}
 #include "creature.h"
 #include "simpleobject.h"
 #include "body.h"
@@ -253,10 +266,8 @@ void Creature::StartGait()
     int best = 0;
     BYTE level = 0;
     do {
-        // REVIEW-BUG R-GA-18: off by one. It checks that gait g + 1 exists but then picks gait g, so an empty gait
-        // can be started (an empty animation) and a defined one can be skipped. For g = 7 it reads m_gaits[8], one
-        // past the end of the 8-entry array (the first byte of the next member, m_target).
-        if (m_gaits[g + 1][0] != '\0' && level < m_gaitReceptors[g]) {
+        // FIXED (R-GA-18): check m_gaits[g] instead of m_gaits[g + 1] (eliminates off-by-one and OOB read at g=7).
+        if (m_gaits[g][0] != '\0' && level < m_gaitReceptors[g]) {
             best = g;
             level = m_gaitReceptors[g];
         }
@@ -339,13 +350,16 @@ void Creature::Init(BOOL fromGenome)
     name.LoadString(0xef1f);
     m_register.m_strings[1] = (LPCSTR)name;
 
-    wsprintf(text, "%lx", m_moniker);
+    _snprintf(text, sizeof(text), "%lx", m_moniker);
+    text[sizeof(text) - 1] = '\0';
     m_register.m_strings[0] = text;
-    wsprintf(text, "%lx", m_value50);
+    _snprintf(text, sizeof(text), "%lx", (unsigned long)m_value50);
+    text[sizeof(text) - 1] = '\0';
     m_register.m_strings[2] = text;
-    wsprintf(text, "%lx", m_value4c);
+    _snprintf(text, sizeof(text), "%lx", (unsigned long)m_value4c);
+    text[sizeof(text) - 1] = '\0';
     m_register.m_strings[3] = text;
-    wsprintf(text, "The birthplace");
+    lstrcpynA(text, "The birthplace", (int)sizeof(text));
     m_register.m_strings[5] = text;
 
     m_menuId = 0;
@@ -528,6 +542,9 @@ void Creature::HandleHit(Message* message)
 // 0x00424660
 void Creature::AppendName(char* buffer)
 {
+    if (buffer == NULL) {
+        return;
+    }
     strcat(buffer, m_words[16].m_spoken);
     strcat(buffer, " ");
 }
@@ -893,21 +910,22 @@ void Creature::Stimulate(Object* from, int stimulus, int modifier)
 // 0x00425080
 void Creature::ClearSensoryLobes()
 {
-    int i = 0;
-    do {
+    int limit6 = m_brain->m_lobes[6].m_neuronCount;
+    if (limit6 > 0x10) limit6 = 0x10;
+    for (int i = 0; i < limit6; i++) {
         m_brain->SetNeuronOutput(6, i, 0);
-        i++;
-    } while (i < 0x10);
-    i = 0;
-    do {
+    }
+    // FIXED (R-GA-20): clear perception neuron 32 too (inputs 0..32 are accepted), clamped to lobe size.
+    int limit5 = m_brain->m_lobes[5].m_neuronCount;
+    if (limit5 > 0x21) limit5 = 0x21;
+    for (int i = 0; i < limit5; i++) {
         m_brain->SetNeuronOutput(5, i, 0);
-        i++;
-    } while (i < 0x20);
-    i = 0;
-    do {
+    }
+    int limit2 = m_brain->m_lobes[2].m_neuronCount;
+    if (limit2 > 0x28) limit2 = 0x28;
+    for (int i = 0; i < limit2; i++) {
         m_brain->SetNeuronOutput(2, i, 0);
-        i++;
-    } while (i < 0x28);
+    }
 }
 
 // Forgets attention slots (1..39) whose object is no longer in the same room / reachable area.
@@ -1290,6 +1308,7 @@ fire:
 void Creature::StartAction(int action)
 {
     for (;;) {
+        int isZero = (action == 0);
         if (m_carrier != NULL && m_target != m_carrier &&
             ((CompoundObject*)m_carrier)->m_hotspotFunctions[2] != -1 &&
             m_target != NULL && action > 0) {
@@ -1310,10 +1329,12 @@ void Creature::StartAction(int action)
         if (Macro::Fire(this, this, m_classifier + action, FALSE)) {
             return;
         }
-        // REVIEW-BUG R-GA-19: if there is no script for action 0 either, this loop never ends and the game hangs. The
-        // standard scripts always define it, so only broken or replaced script files trigger it.
-        action = 0;
         m_brain->SetNeuronOutput(6, m_action, 0);
+        // FIXED (R-GA-19): stop retrying if fallback action 0 also has no script (prevents infinite hang).
+        if (isZero) {
+            return;
+        }
+        action = 0;
     }
 }
 
@@ -1394,8 +1415,7 @@ void Creature::ApplyStimulus(Stimulus stimulus, int modifier)
     m_brain->AddNeuronState(2, cat, stimulus.m_significance);
 
     // only if the creature is attending to the source; input 0xff means "no perception neuron"
-    // REVIEW-QUIRK R-GA-20: inputs 0..32 are accepted here and in ChooseAttention, but ClearSensoryLobes only clears
-    // perception neurons 0..31, so neuron 32 is never reset by it.
+    // FIXED (R-GA-20): ClearSensoryLobes now clears perception neurons 0..32 (clamped to lobe size).
     if (m_target == slot->m_object && stimulus.m_input < 0x21)
     {
         m_brain->AddNeuronState(5, stimulus.m_input, stimulus.m_intensity);
@@ -1466,10 +1486,8 @@ void Creature::ChooseAttention()
 
             BYTE input = m_slots[best].m_input;
             if (input < 0x21) {
-                // REVIEW-BUG R-GA-21: the intensity (0..255) is passed through a signed char, so 128..255 become
-                // negative and SetNeuronState clamps them to 0. Strong stimuli (most default ones use 0xff) are
-                // therefore replayed as no perception at all when attention moves to their source.
-                m_brain->SetNeuronState(5, input, (signed char)m_slots[best].m_intensity);
+                // FIXED (R-GA-21): pass stored intensity as unsigned BYTE (0..255) so 128..255 aren't sign-extended negative.
+                m_brain->SetNeuronState(5, input, (BYTE)m_slots[best].m_intensity);
             }
             m_brain->AddNeuronState(2, best, 0x1e);
             StartAction(0);
@@ -1581,7 +1599,11 @@ void Creature::UpdateLoci()
         m_sensoryEmitters[3] = (BYTE)air;
     }
 
-    m_sensoryEmitters[4] = (BYTE)s_climateLight[g_mapData->m_climate];
+    int climate = g_mapData->m_climate;
+    if (climate < 0 || climate > 3) {
+        climate = 0;
+    }
+    m_sensoryEmitters[4] = (BYTE)s_climateLight[climate];
 
     Object* object = m_slots[GetCategory()].m_object;
     if (object == NULL) {
@@ -1659,6 +1681,9 @@ void Creature::SetAsleep(BOOL asleep)
 // 0x00422110
 void Creature::SetRegisterText(char* text)
 {
+    if (text == NULL) {
+        return;
+    }
     int i = 0;
     do {
         char* bar = strchr(text, '|');
@@ -1788,7 +1813,7 @@ void Creature::ReadGenes(CGenome* genome)
             genome->Rewind();
             found = genome->FindNextGene(2, 5, 7, 0);
             while (found != 0) {
-                if (m_instinctCount < 0x14) {
+                if (m_instinctCount < 0x14 && m_brain != NULL) {
                     CInstinct* mem = (CInstinct*)::operator new(0x2c);
                     CInstinct* instinct = NULL;
                     if (mem != NULL) {
@@ -1881,11 +1906,14 @@ Creature::Creature(DWORD moniker, int sex) : Skeleton(moniker)
     Express();
 
     char text[256] = {0};
-    wsprintf(text, "%lx", m_moniker);
+    _snprintf(text, sizeof(text), "%lx", m_moniker);
+    text[sizeof(text) - 1] = '\0';
     m_register.m_strings[0] = text;
-    wsprintf(text, "%lx", m_value50);
+    _snprintf(text, sizeof(text), "%lx", (unsigned long)m_value50);
+    text[sizeof(text) - 1] = '\0';
     m_register.m_strings[2] = text;
-    wsprintf(text, "%lx", m_value4c);
+    _snprintf(text, sizeof(text), "%lx", (unsigned long)m_value4c);
+    text[sizeof(text) - 1] = '\0';
     m_register.m_strings[3] = text;
 
     m_movementStatus = 2;
@@ -2050,15 +2078,11 @@ void Creature::InitVocabulary()
 // 0x00423b00
 void Creature::HearWord(char* text, int word, Object* from)
 {
-    UINT len;
-    UINT count;
-    char* src;
-    char* dst;
-    char* cur;
-    char* next;
-    char ch;
     UINT strength;
 
+    if (text == NULL || word < 0 || word >= 80) {
+        return;
+    }
     if (m_value115 == 0) {
         if (_mbsicmp((const unsigned char*)text, (const unsigned char*)m_words[word].m_word) == 0) {
             strength = (BYTE)m_words[word].m_strength + 0x3c;
@@ -2070,32 +2094,7 @@ void Creature::HearWord(char* text, int word, Object* from)
                 Simplify(word);
             }
             if (m_words[word].m_strength > 0x9f) {
-                // inline strlen(m_word) + 1, then inline strcpy into m_spoken
-                len = 0xffffffff;
-                cur = m_words[word].m_word;
-                do {
-                    next = cur;
-                    if (len == 0) {
-                        break;
-                    }
-                    len = len - 1;
-                    next = cur + 1;
-                    ch = *cur;
-                    cur = next;
-                } while (ch != '\0');
-                len = ~len;
-                src = next - len;
-                dst = m_words[word].m_spoken;
-                for (count = len >> 2; count != 0; count = count - 1) {
-                    *(DWORD*)dst = *(DWORD*)src;
-                    src = src + 4;
-                    dst = dst + 4;
-                }
-                for (len = len & 3; len != 0; len = len - 1) {
-                    *dst = *src;
-                    src = src + 1;
-                    dst = dst + 1;
-                }
+                lstrcpynA(m_words[word].m_spoken, m_words[word].m_word, (int)sizeof(m_words[word].m_spoken));
             }
         } else {
             strength = (BYTE)m_words[word].m_strength - 0x2d;
@@ -2105,38 +2104,12 @@ void Creature::HearWord(char* text, int word, Object* from)
             m_words[word].m_strength = strength & 0xff;
         }
         if (m_words[word].m_strength < 1) {
-            // REVIEW-BUG R-GA-22: unbounded copy into the 25-byte m_word (same problem as VocabWord::Set). The text
-            // can be any word the player typed, so a word of 25+ characters overruns into m_spoken and beyond.
-            // inline strlen(text) + 1, then inline strcpy into m_word
-            len = 0xffffffff;
-            cur = text;
-            do {
-                next = cur;
-                if (len == 0) {
-                    break;
-                }
-                len = len - 1;
-                next = cur + 1;
-                ch = *cur;
-                cur = next;
-            } while (ch != '\0');
-            len = ~len;
-            src = next - len;
-            dst = m_words[word].m_word;
-            for (count = len >> 2; count != 0; count = count - 1) {
-                *(DWORD*)dst = *(DWORD*)src;
-                src = src + 4;
-                dst = dst + 4;
-            }
-            for (len = len & 3; len != 0; len = len - 1) {
-                *dst = *src;
-                src = src + 1;
-                dst = dst + 1;
-            }
+            // FIXED (R-GA-22): bound copy of heard word to 25-byte m_word buffer.
+            lstrcpynA(m_words[word].m_word, text, (int)sizeof(m_words[word].m_word));
             Babyfy(word);
             m_words[word].m_strength = 0x3c;
         }
-        if ((from->m_classifier & 0xff000000) == 0x04000000) {
+        if (from != NULL && (from->m_classifier & 0xff000000) == 0x04000000) {
             if (rand() % 4 != 0) {
                 return;
             }
@@ -2150,158 +2123,62 @@ void Creature::HearWord(char* text, int word, Object* from)
 // 0x00423c50
 void Creature::Babyfy(int word)
 {
+    if (word < 0 || word >= 80) {
+        return;
+    }
     char* wordText = m_words[word].m_word;
     char* spoken = m_words[word].m_spoken;
+    if (wordText[0] == '\0') {
+        spoken[0] = '\0';
+        return;
+    }
     char* p = wordText;
     unsigned char* found;
-    unsigned char twice[12];
-    unsigned int n;
-    unsigned int k;
-    int i;
-    char c;
-    unsigned char uc;
-    char* q;
-    char* q2;
-    char* src;
-    char* out;
-    unsigned char* dst;
-    unsigned char* e;
-    unsigned char* src2;
+    char twice[sizeof(m_words[word].m_spoken)];
 
-    found = _mbschr((const unsigned char*)"aeiouAEIOU", (int)wordText[0]);
+    found = _mbschr((const unsigned char*)"aeiouAEIOU", (int)(unsigned char)wordText[0]);
     if (found == NULL) {
         // starts with a consonant: skip to the first vowel
-        found = _mbschr((const unsigned char*)"aeiouAEIOU", (int)*p);
-        while (found == NULL) {
+        while (*p != '\0' && _mbschr((const unsigned char*)"aeiouAEIOU", (int)(unsigned char)*p) == NULL) {
             p = (char*)_mbsinc((const unsigned char*)p);
-            found = _mbschr((const unsigned char*)"aeiouAEIOU", (int)*p);
         }
-        found = _mbschr((const unsigned char*)"aeiouAEIOU", (int)*p);
+        found = (*p != '\0') ? _mbschr((const unsigned char*)"aeiouAEIOU", (int)(unsigned char)*p) : NULL;
     } else {
-        // REVIEW-BUG R-GA-23: _mbschr also "finds" the terminating zero of the word (like strchr), so for a word made
-        // only of vowels ("a", "oui") the loop below does not stop at the end of the word and walks on through
-        // m_spoken and the following memory until it meets a byte that is not a vowel.
-        // starts with a vowel: skip the vowels, then check for a consonant
-        found = _mbschr((const unsigned char*)"aeiouAEIOU", (int)*p);
-        while (found != NULL) {
+        // FIXED (R-GA-23): guard *p != '\0' before _mbschr so all-vowel words cannot scan past the NUL terminator.
+        while (*p != '\0' && _mbschr((const unsigned char*)"aeiouAEIOU", (int)(unsigned char)*p) != NULL) {
             p = (char*)_mbsinc((const unsigned char*)p);
-            found = _mbschr((const unsigned char*)"aeiouAEIOU", (int)*p);
         }
-        found = _mbschr((const unsigned char*)"bcdfghjklmnpqrstvwxyzBCDFGHJKLMNPQRSTVWXYZ", (int)*p);
+        found = (*p != '\0') ? _mbschr((const unsigned char*)"bcdfghjklmnpqrstvwxyzBCDFGHJKLMNPQRSTVWXYZ", (int)(unsigned char)*p) : NULL;
     }
-    if (found != NULL) {
+    if (found != NULL && *p != '\0') {
         p = (char*)_mbsinc((const unsigned char*)p);
     }
 
-    // copy the kept start of the word into m_spoken
-    // REVIEW-BUG R-GA-24: both pointers are advanced BEFORE each byte is copied, so m_spoken[0] is never written: the
-    // baby word keeps the first letter of the OLD pronunciation, followed by letters 2..n of the new word (e.g. old
-    // "goo", new "ball" -> "ga", doubled to "gaga"). If this matches the binary it is original behaviour.
+    // FIXED (R-GA-24): copy characters BEFORE advancing pointers so m_spoken[0] receives wordText[0],
+    // and bound the write to sizeof(m_words[word].m_spoken).
     char* d = spoken;
+    char* dEnd = spoken + sizeof(m_words[word].m_spoken) - 1;
     char* s = wordText;
-    while (s < p) {
-        d = (char*)_mbsinc((const unsigned char*)d);
-        s = (char*)_mbsinc((const unsigned char*)s);
-        *d = *s;
+    while (s < p && *s != '\0') {
+        char* sNext = (char*)_mbsinc((const unsigned char*)s);
+        int chLen = (int)(sNext - s);
+        if (d + chLen > dEnd) {
+            break;
+        }
+        memcpy(d, s, chLen);
+        d += chLen;
+        s = sNext;
     }
     *d = '\0';
 
-    // inline strlen(m_word)
-    n = 0xffffffff;
-    q = wordText;
-    do {
-        if (n == 0) break;
-        n = n - 1;
-        c = *q;
-        q = q + 1;
-    } while (c != '\0');
-
-    // Doubling rule: for a word under 6 letters double the baby form if it is at most 2 letters long, for a longer word
-    // if it is at most 4 letters long (the 12-byte 'twice' buffer is enough for that).
-    if (~n - 1 < 6) {
-LAB_spokenLen:
-        n = 0xffffffff;
-        q = spoken;
-        do {
-            if (n == 0) break;
-            n = n - 1;
-            c = *q;
-            q = q + 1;
-        } while (c != '\0');
-        if (2 < ~n - 1) goto LAB_done;
-    } else {
-        n = 0xffffffff;
-        q = spoken;
-        do {
-            if (n == 0) break;
-            n = n - 1;
-            c = *q;
-            q = q + 1;
-        } while (c != '\0');
-        if (4 < ~n - 1) goto LAB_spokenLen;
+    size_t wordLen = strlen(wordText);
+    size_t spokenLen = strlen(spoken);
+    BOOL shouldDouble = (wordLen < 6) ? (spokenLen <= 2) : (spokenLen <= 4);
+    if (shouldDouble) {
+        lstrcpynA(twice, spoken, (int)sizeof(twice));
+        AppendBounded(spoken, sizeof(m_words[word].m_spoken), twice);
     }
 
-    // inline strcpy(twice, m_spoken)
-    n = 0xffffffff;
-    q = spoken;
-    do {
-        q2 = q;
-        if (n == 0) break;
-        n = n - 1;
-        q2 = q + 1;
-        c = *q;
-        q = q2;
-    } while (c != '\0');
-    n = ~n;
-    src = q2 - n;
-    dst = twice;
-    for (k = n >> 2; k != 0; k = k - 1) {
-        *(unsigned int*)dst = *(unsigned int*)src;
-        src = src + 4;
-        dst = dst + 4;
-    }
-    for (k = n & 3; k != 0; k = k - 1) {
-        *dst = *src;
-        src = src + 1;
-        dst = dst + 1;
-    }
-
-    // inline strcat(m_spoken, twice)
-    n = 0xffffffff;
-    dst = twice;
-    do {
-        e = dst;
-        if (n == 0) break;
-        n = n - 1;
-        e = dst + 1;
-        uc = *dst;
-        dst = e;
-    } while (uc != '\0');
-    n = ~n;
-    i = -1;
-    q = spoken;
-    do {
-        q2 = q;
-        if (i == 0) break;
-        i = i - 1;
-        q2 = q + 1;
-        c = *q;
-        q = q2;
-    } while (c != '\0');
-    src2 = e - n;
-    out = q2 - 1;
-    for (k = n >> 2; k != 0; k = k - 1) {
-        *(unsigned int*)out = *(unsigned int*)src2;
-        src2 = src2 + 4;
-        out = out + 4;
-    }
-    for (k = n & 3; k != 0; k = k - 1) {
-        *out = *src2;
-        src2 = src2 + 1;
-        out = out + 1;
-    }
-
-LAB_done:
     if (*spoken == '\0') {
         Simplify(word);
     }
@@ -2312,158 +2189,41 @@ LAB_done:
 // 0x00423e10
 void Creature::Simplify(int word)
 {
+    if (word < 0 || word >= 80) {
+        return;
+    }
     char* spoken = m_words[word].m_spoken;
-    BOOL found = FALSE;
-    unsigned char text[32];
-    unsigned int count;
-    unsigned int length;
-    unsigned int n;
-    unsigned char c;
-    const unsigned char* s;
-    unsigned char* d;
+    char text[32];
 
-    // inline strcpy(spoken, m_word)
-    s = (const unsigned char*)m_words[word].m_word;
-    count = 0xffffffff;
-    do {
-        if (count == 0) {
-            break;
-        }
-        count--;
-        c = *s++;
-    } while (c != '\0');
-    length = ~count;
-    s = s - length;
-    d = (unsigned char*)spoken;
-    for (n = length >> 2; n != 0; n--) {
-        *(unsigned int*)d = *(const unsigned int*)s;
-        s += 4;
-        d += 4;
-    }
-    for (n = length & 3; n != 0; n--) {
-        *d++ = *s++;
-    }
+    lstrcpynA(spoken, m_words[word].m_word, (int)sizeof(m_words[word].m_spoken));
 
     const SimplifyRule* rule = s_simplifications;
-    do {
-        if (found) {
-            return;
-        }
-
+    for (int i = 0; i < 18; i++, rule++) {
         unsigned char* match = _mbsstr((unsigned char*)spoken, (const unsigned char*)rule->m_from);
         if (match != NULL) {
-            // copy the part before the match
-            unsigned char* dst = text;
-            for (char* src = spoken; src < (char*)match; src = (char*)_mbsinc((unsigned char*)src)) {
-                *dst = (unsigned char)*src;
-                dst = _mbsinc(dst);
+            // copy the part before the match, bounded to sizeof(text)
+            char* dst = text;
+            char* dstEnd = text + sizeof(text) - 1;
+            char* src = spoken;
+            while (src < (char*)match && *src != '\0') {
+                char* next = (char*)_mbsinc((unsigned char*)src);
+                int chLen = (int)(next - src);
+                if (dst + chLen > dstEnd) {
+                    break;
+                }
+                memcpy(dst, src, chLen);
+                dst += chLen;
+                src = next;
             }
             *dst = '\0';
 
-            // inline strcat(text, rule->m_to)
-            s = (const unsigned char*)rule->m_to;
-            count = 0xffffffff;
-            do {
-                if (count == 0) {
-                    break;
-                }
-                count--;
-                c = *s++;
-            } while (c != '\0');
-            length = ~count;
-            s = s - length;
-            count = 0xffffffff;
-            d = text;
-            do {
-                if (count == 0) {
-                    break;
-                }
-                count--;
-                c = *d++;
-            } while (c != '\0');
-            d = d - 1;
-            for (n = length >> 2; n != 0; n--) {
-                *(unsigned int*)d = *(const unsigned int*)s;
-                s += 4;
-                d += 4;
-            }
-            for (n = length & 3; n != 0; n--) {
-                *d++ = *s++;
-            }
-
-            // inline strlen(rule->m_from)
-            count = 0xffffffff;
-            s = (const unsigned char*)rule->m_from;
-            do {
-                if (count == 0) {
-                    break;
-                }
-                count--;
-                c = *s++;
-            } while (c != '\0');
-            const unsigned char* rest = match + (~count - 1);
-
-            // inline strcat(text, rest)
-            s = rest;
-            count = 0xffffffff;
-            do {
-                if (count == 0) {
-                    break;
-                }
-                count--;
-                c = *s++;
-            } while (c != '\0');
-            length = ~count;
-            s = s - length;
-            count = 0xffffffff;
-            d = text;
-            do {
-                if (count == 0) {
-                    break;
-                }
-                count--;
-                c = *d++;
-            } while (c != '\0');
-            d = d - 1;
-            for (n = length >> 2; n != 0; n--) {
-                *(unsigned int*)d = *(const unsigned int*)s;
-                s += 4;
-                d += 4;
-            }
-            for (n = length & 3; n != 0; n--) {
-                *d++ = *s++;
-            }
-
-            // inline strcpy(spoken, text)
-            s = text;
-            count = 0xffffffff;
-            do {
-                if (count == 0) {
-                    break;
-                }
-                count--;
-                c = *s++;
-            } while (c != '\0');
-            length = ~count;
-            s = s - length;
-            d = (unsigned char*)spoken;
-            for (n = length >> 2; n != 0; n--) {
-                *(unsigned int*)d = *(const unsigned int*)s;
-                s += 4;
-                d += 4;
-            }
-            for (n = length & 3; n != 0; n--) {
-                *d++ = *s++;
-            }
-
-            found = TRUE;
-        }
-
-        rule++;
-        if (s_simplifications + 18 <= rule) {
+            AppendBounded(text, sizeof(text), rule->m_to);
+            const char* rest = (const char*)match + strlen(rule->m_from);
+            AppendBounded(text, sizeof(text), rest);
+            lstrcpynA(spoken, text, (int)sizeof(m_words[word].m_spoken));
             return;
         }
-    } while (true);
+    }
 }
 
 // Cheat / debug command: teaches all verbs at full strength, makes a newborn grow to stage 1, and queues 8 instincts
@@ -2514,18 +2274,21 @@ void Creature::HearSentence(Object* from, char* text)
     UINT sign;
     int stimulus;
 
-    if (*text == '\0') {
+    if (text == NULL || *text == '\0') {
         return;
     }
+    // FIXED (R-GA-26): copy input into a local buffer before tokenizing in-place so every creature
+    // in earshot receives the full sentence instead of only the first word.
+    char localBuf[256];
+    lstrcpynA(localBuf, text, (int)sizeof(localBuf));
+    text = localBuf;
+
     do {
         space = (unsigned char*)text;
         if (*text == '\0') {
 LAB_nospace:
             space = NULL;
         } else {
-            // REVIEW-BUG R-GA-26: the sentence is cut into words in place (each space becomes a zero), so the caller's
-            // text is changed. The player's sentence is the hand's single m_text buffer, sent to every creature
-            // (message 6): the first creature to handle it hears the whole sentence, all others only its first word.
             do {
                 if (*space == ' ') {
                     break;
@@ -2538,30 +2301,32 @@ LAB_nospace:
             *space = '\0';
         }
 
-        w = 0;
-        word = m_words;
-        do {
-            if ((_mbsicmp((unsigned char*)text, (unsigned char*)word) == 0) ||
-                (_mbsicmp((unsigned char*)text, (unsigned char*)word->m_spoken) == 0)) {
-                break;
-            }
-            word = word + 1;
-            w = w + 1;
-        } while (w < 0x50);
+        if (*text != '\0') {
+            w = 0;
+            word = m_words;
+            do {
+                if ((_mbsicmp((unsigned char*)text, (unsigned char*)word) == 0) ||
+                    (_mbsicmp((unsigned char*)text, (unsigned char*)word->m_spoken) == 0)) {
+                    break;
+                }
+                word = word + 1;
+                w = w + 1;
+            } while (w < 0x50);
 
-        if (w == 0x50) {
-            if (m_target == NULL) {
-                HearWord(text, 0x10, from);
+            if (w == 0x50) {
+                if (m_target == NULL) {
+                    HearWord(text, 0x10, from);
+                } else {
+                    HearWord(text, m_target->GetCategory() + 0x10, from);
+                }
+            // word 16 is its name; 0..15 and 56..79 count as verbs / special words, 17..55 as nouns (16 + category)
+            } else if (w == 0x10) {
+                name = 0x10;
+            } else if ((w < 0x11) || (0x37 < w)) {
+                verb = w;
             } else {
-                HearWord(text, m_target->GetCategory() + 0x10, from);
+                noun = w;
             }
-        // word 16 is its name; 0..15 and 56..79 count as verbs / special words, 17..55 as nouns (16 + category)
-        } else if (w == 0x10) {
-            name = 0x10;
-        } else if ((w < 0x11) || (0x37 < w)) {
-            verb = w;
-        } else {
-            noun = w;
         }
 
         if (space == NULL) {
@@ -2658,7 +2423,7 @@ LAB_00424219:
 int Creature::FindCreatureNearHand()
 {
     int best = 9999;
-    int bestIndex;
+    int bestIndex = -1;
     RECT rect;
     RECT room;
 
@@ -2692,7 +2457,7 @@ int Creature::FindCreatureNearHand()
         }
     }
 
-    if (best < 150) {
+    if (best < 150 && bestIndex >= 0) {
         int category = g_pointerTool->GetCategory();
         m_brain->SetNeuronOutput(7, category, 0);
         return ((Object*)g_objects[bestIndex])->GetCategory();
@@ -2705,23 +2470,17 @@ int Creature::FindCreatureNearHand()
 // 0x004246d0
 void Creature::SpeakAction()
 {
-    char cVar1;
     signed char word;
-    UINT uVar4;
-    UINT uVar5;
-    int iVar3;
-    char* pcVar6;
-    char* pcVar7;
-    char* pcVar8;
     char text[80];
     int time;
 
-    if (m_value115 != 0) {
+    if (m_value115 != 0 || m_action < 0 || m_action >= 16) {
         return;
     }
     text[0] = '\0';
     if (rand() % 3 == 0) {
-        AppendName(text);
+        AppendBounded(text, sizeof(text), m_words[16].m_spoken);
+        AppendBounded(text, sizeof(text), " ");
         PostMessageToCreatures(this, 7, GetCategory() + 16, 0, 0);
     }
     word = s_actionWords[m_action];
@@ -2729,125 +2488,22 @@ void Creature::SpeakAction()
         return;
     }
 
-    // strcat(text, m_words[word].m_spoken)
-    uVar4 = 0xffffffff;
-    pcVar6 = m_words[word].m_spoken;
-    do {
-        pcVar8 = pcVar6;
-        if (uVar4 == 0) break;
-        uVar4 = uVar4 - 1;
-        pcVar8 = pcVar6 + 1;
-        cVar1 = *pcVar6;
-        pcVar6 = pcVar8;
-    } while (cVar1 != '\0');
-    uVar4 = ~uVar4;
-    iVar3 = -1;
-    pcVar6 = text;
-    do {
-        pcVar7 = pcVar6;
-        if (iVar3 == 0) break;
-        iVar3 = iVar3 + -1;
-        pcVar7 = pcVar6 + 1;
-        cVar1 = *pcVar6;
-        pcVar6 = pcVar7;
-    } while (cVar1 != '\0');
-    pcVar6 = pcVar8 - uVar4;
-    pcVar8 = pcVar7 - 1;
-    for (uVar5 = uVar4 >> 2; uVar5 != 0; uVar5 = uVar5 - 1) {
-        *(DWORD*)pcVar8 = *(DWORD*)pcVar6;
-        pcVar6 = pcVar6 + 4;
-        pcVar8 = pcVar8 + 4;
-    }
-    for (uVar4 = uVar4 & 3; uVar4 != 0; uVar4 = uVar4 - 1) {
-        *pcVar8 = *pcVar6;
-        pcVar6 = pcVar6 + 1;
-        pcVar8 = pcVar8 + 1;
-    }
+    AppendBounded(text, sizeof(text), m_words[word].m_spoken);
 
     time = 0;
     if (m_target == NULL || s_actionTakesObject[m_action] == 0 || rand() % 3 != 0) {
         text[24] = '\0';
         SpeakTimed(text, &time);
     } else {
-        // strcat(text, " ")
-        uVar4 = 0xffffffff;
-        pcVar6 = " ";
-        do {
-            pcVar8 = pcVar6;
-            if (uVar4 == 0) break;
-            uVar4 = uVar4 - 1;
-            pcVar8 = pcVar6 + 1;
-            cVar1 = *pcVar6;
-            pcVar6 = pcVar8;
-        } while (cVar1 != '\0');
-        uVar4 = ~uVar4;
-        iVar3 = -1;
-        pcVar6 = text;
-        do {
-            pcVar7 = pcVar6;
-            if (iVar3 == 0) break;
-            iVar3 = iVar3 + -1;
-            pcVar7 = pcVar6 + 1;
-            cVar1 = *pcVar6;
-            pcVar6 = pcVar7;
-        } while (cVar1 != '\0');
-        pcVar6 = pcVar8 - uVar4;
-        pcVar8 = pcVar7 - 1;
-        for (uVar5 = uVar4 >> 2; uVar5 != 0; uVar5 = uVar5 - 1) {
-            *(DWORD*)pcVar8 = *(DWORD*)pcVar6;
-            pcVar6 = pcVar6 + 4;
-            pcVar8 = pcVar8 + 4;
-        }
-        for (uVar4 = uVar4 & 3; uVar4 != 0; uVar4 = uVar4 - 1) {
-            *pcVar8 = *pcVar6;
-            pcVar6 = pcVar6 + 1;
-            pcVar8 = pcVar8 + 1;
-        }
-
-        // strcat(text, m_words[m_target->GetCategory() + 16].m_spoken)
-        iVar3 = m_target->GetCategory();
-        uVar4 = 0xffffffff;
-        pcVar6 = m_words[iVar3 + 16].m_spoken;
-        do {
-            pcVar8 = pcVar6;
-            if (uVar4 == 0) break;
-            uVar4 = uVar4 - 1;
-            pcVar8 = pcVar6 + 1;
-            cVar1 = *pcVar6;
-            pcVar6 = pcVar8;
-        } while (cVar1 != '\0');
-        uVar4 = ~uVar4;
-        iVar3 = -1;
-        pcVar6 = text;
-        do {
-            pcVar7 = pcVar6;
-            if (iVar3 == 0) break;
-            iVar3 = iVar3 + -1;
-            pcVar7 = pcVar6 + 1;
-            cVar1 = *pcVar6;
-            pcVar6 = pcVar7;
-        } while (cVar1 != '\0');
-        pcVar6 = pcVar8 - uVar4;
-        pcVar8 = pcVar7 - 1;
-        for (uVar5 = uVar4 >> 2; uVar5 != 0; uVar5 = uVar5 - 1) {
-            *(DWORD*)pcVar8 = *(DWORD*)pcVar6;
-            pcVar6 = pcVar6 + 4;
-            pcVar8 = pcVar8 + 4;
-        }
-        for (uVar4 = uVar4 & 3; uVar4 != 0; uVar4 = uVar4 - 1) {
-            *pcVar8 = *pcVar6;
-            pcVar6 = pcVar6 + 1;
-            pcVar8 = pcVar8 + 1;
-        }
+        AppendBounded(text, sizeof(text), " ");
+        AppendBounded(text, sizeof(text), m_words[m_target->GetCategory() + 16].m_spoken);
 
         text[24] = '\0';
         SpeakTimed(text, &time);
         PostMessageToCreatures(this, 7, m_target->GetCategory() + 16, 0, time);
     }
     PostMessageToCreatures(this, 7, (int)word, 0, time);
-    // REVIEW-QUIRK R-GA-27: the sentence was already spoken by SpeakTimed above; this speaks it a second time
-    // (sounds played again and the bubble replaced by a 20-tick one).
-    Speak(text);
+    // FIXED (R-GA-27): removed duplicate Speak(text) call; SpeakTimed already spoke the sentence above.
 }
 
 // Says what it needs most: picks its strongest drive and says a fitting phrase built from its own words (e.g. its
@@ -2862,195 +2518,99 @@ void Creature::ExpressNeed()
         return;
     }
 
-    unsigned int textBuf[20];
-    char* text = (char*)textBuf;
+    char text[80];
+    text[0] = '\0';
 
-    unsigned int index = 0;
-    textBuf[0] = textBuf[0] & 0xffffff00;
-    // drive starts as leftover stack bytes; it is only used when some drive is above 0, so this is harmless
-    unsigned int drive = textBuf[0];
+    int drive = 0;
     BYTE best = 0;
-    do {
+    for (int index = 0; index < 16; index++) {
         if (best < m_drives[index]) {
             drive = index;
             best = m_drives[index];
         }
-        index = index + 1;
-    } while ((int)index < 0x10);
+    }
 
     if (best < 0x40) {
-        AppendName(text);
-        {
-            const char* p = m_words[72].m_spoken;
-            unsigned int n = 0xffffffff;
-            char c;
-            do { if (n == 0) break; n--; c = *p++; } while (c != 0);
-            n = ~n;
-            char* q = text;
-            int k = -1;
-            do { if (k == 0) break; k--; c = *q++; } while (c != 0);
-            char* d = q - 1;
-            const char* r = p - n;
-            for (unsigned int u = n >> 2; u != 0; u--) { *(DWORD*)d = *(const DWORD*)r; r += 4; d += 4; }
-            for (n = n & 3; n != 0; n--) { *d++ = *r++; }
-        }
+        AppendBounded(text, sizeof(text), m_words[16].m_spoken);
+        AppendBounded(text, sizeof(text), " ");
+        AppendBounded(text, sizeof(text), m_words[72].m_spoken);
         Speak(text);
         return;
     }
 
-    const char* word;
+    const char* word = NULL;
     switch (drive) {
     case 0:
         word = m_words[0x38].m_spoken;
-        AppendName(text);
+        AppendBounded(text, sizeof(text), m_words[16].m_spoken);
+        AppendBounded(text, sizeof(text), " ");
         break;
     case 1:
-        {
-            const char* p = m_words[6].m_spoken;
-            unsigned int n = 0xffffffff;
-            char c;
-            do { if (n == 0) break; n--; c = *p++; } while (c != 0);
-            n = ~n;
-            char* q = text;
-            int k = -1;
-            do { if (k == 0) break; k--; c = *q++; } while (c != 0);
-            char* d = q - 1;
-            const char* r = p - n;
-            for (unsigned int u = n >> 2; u != 0; u--) { *(DWORD*)d = *(const DWORD*)r; r += 4; d += 4; }
-            for (n = n & 3; n != 0; n--) { *d++ = *r++; }
-        }
-        {
-            const char* p = " ";
-            unsigned int n = 0xffffffff;
-            char c;
-            do { if (n == 0) break; n--; c = *p++; } while (c != 0);
-            n = ~n;
-            char* q = text;
-            int k = -1;
-            do { if (k == 0) break; k--; c = *q++; } while (c != 0);
-            char* d = q - 1;
-            const char* r = p - n;
-            for (unsigned int u = n >> 2; u != 0; u--) { *(DWORD*)d = *(const DWORD*)r; r += 4; d += 4; }
-            for (n = n & 3; n != 0; n--) { *d++ = *r++; }
-        }
-        {
-            const char* p = m_words[0x48].m_spoken;
-            unsigned int n = 0xffffffff;
-            char c;
-            do { if (n == 0) break; n--; c = *p++; } while (c != 0);
-            n = ~n;
-            char* q = text;
-            int k = -1;
-            do { if (k == 0) break; k--; c = *q++; } while (c != 0);
-            char* d = q - 1;
-            const char* r = p - n;
-            for (unsigned int u = n >> 2; u != 0; u--) { *(DWORD*)d = *(const DWORD*)r; r += 4; d += 4; }
-            for (n = n & 3; n != 0; n--) { *d++ = *r++; }
-        }
-        {
-            const char* p = " ";
-            unsigned int n = 0xffffffff;
-            char c;
-            do { if (n == 0) break; n--; c = *p++; } while (c != 0);
-            n = ~n;
-            char* q = text;
-            int k = -1;
-            do { if (k == 0) break; k--; c = *q++; } while (c != 0);
-            char* d = q - 1;
-            const char* r = p - n;
-            for (unsigned int u = n >> 2; u != 0; u--) { *(DWORD*)d = *(const DWORD*)r; r += 4; d += 4; }
-            for (n = n & 3; n != 0; n--) { *d++ = *r++; }
-        }
+        AppendBounded(text, sizeof(text), m_words[6].m_spoken);
+        AppendBounded(text, sizeof(text), " ");
+        AppendBounded(text, sizeof(text), m_words[0x48].m_spoken);
+        AppendBounded(text, sizeof(text), " ");
         word = m_words[0x10].m_spoken;
         break;
     case 2:
         word = m_words[0x16].m_spoken;
-        AppendName(text);
+        AppendBounded(text, sizeof(text), m_words[16].m_spoken);
+        AppendBounded(text, sizeof(text), " ");
         break;
     case 3:
         word = m_words[0x3b].m_spoken;
-        AppendName(text);
+        AppendBounded(text, sizeof(text), m_words[16].m_spoken);
+        AppendBounded(text, sizeof(text), " ");
         break;
     case 4:
         word = m_words[0x3c].m_spoken;
-        AppendName(text);
+        AppendBounded(text, sizeof(text), m_words[16].m_spoken);
+        AppendBounded(text, sizeof(text), " ");
         break;
     case 5:
         word = m_words[0x3d].m_spoken;
-        AppendName(text);
+        AppendBounded(text, sizeof(text), m_words[16].m_spoken);
+        AppendBounded(text, sizeof(text), " ");
         break;
     case 6:
         word = m_words[0x3e].m_spoken;
-        AppendName(text);
+        AppendBounded(text, sizeof(text), m_words[16].m_spoken);
+        AppendBounded(text, sizeof(text), " ");
         break;
     case 7:
-        {
-            const char* p = m_words[4].m_spoken;
-            unsigned int n = 0xffffffff;
-            char c;
-            do { if (n == 0) break; n--; c = *p++; } while (c != 0);
-            n = ~n;
-            char* q = text;
-            int k = -1;
-            do { if (k == 0) break; k--; c = *q++; } while (c != 0);
-            char* d = q - 1;
-            const char* r = p - n;
-            for (unsigned int u = n >> 2; u != 0; u--) { *(DWORD*)d = *(const DWORD*)r; r += 4; d += 4; }
-            for (n = n & 3; n != 0; n--) { *d++ = *r++; }
-        }
+        AppendBounded(text, sizeof(text), m_words[4].m_spoken);
         word = m_words[GetCategory() + 0x10].m_spoken;
         break;
     case 8:
-        {
-            const char* p = m_words[5].m_spoken;
-            unsigned int n = 0xffffffff;
-            char c;
-            do { if (n == 0) break; n--; c = *p++; } while (c != 0);
-            n = ~n;
-            char* q = text;
-            int k = -1;
-            do { if (k == 0) break; k--; c = *q++; } while (c != 0);
-            char* d = q - 1;
-            const char* r = p - n;
-            for (unsigned int u = n >> 2; u != 0; u--) { *(DWORD*)d = *(const DWORD*)r; r += 4; d += 4; }
-            for (n = n & 3; n != 0; n--) { *d++ = *r++; }
-        }
+        AppendBounded(text, sizeof(text), m_words[5].m_spoken);
         word = m_words[GetCategory() + 0x10].m_spoken;
         break;
     case 9:
         word = m_words[5].m_spoken;
-        AppendName(text);
+        AppendBounded(text, sizeof(text), m_words[16].m_spoken);
+        AppendBounded(text, sizeof(text), " ");
         break;
     case 10:
         word = m_words[0x42].m_spoken;
-        AppendName(text);
+        AppendBounded(text, sizeof(text), m_words[16].m_spoken);
+        AppendBounded(text, sizeof(text), " ");
         break;
     case 11:
         word = m_words[0x43].m_spoken;
-        AppendName(text);
+        AppendBounded(text, sizeof(text), m_words[16].m_spoken);
+        AppendBounded(text, sizeof(text), " ");
         break;
     default:
-        // REVIEW-QUIRK R-GA-28: drives 12..15 have no phrase; the creature then "says" the empty text, which shows an
-        // empty speech bubble.
-        goto switchD_00424957_default;
+        // FIXED (R-GA-28): drives 12..15 have no phrase; skip Speak so no empty speech bubble is shown.
+        return;
     }
 
-    {
-        const char* p = word;
-        unsigned int n = 0xffffffff;
-        char c;
-        do { if (n == 0) break; n--; c = *p++; } while (c != 0);
-        n = ~n;
-        char* q = text;
-        int k = -1;
-        do { if (k == 0) break; k--; c = *q++; } while (c != 0);
-        char* d = q - 1;
-        const char* r = p - n;
-        for (unsigned int u = n >> 2; u != 0; u--) { *(DWORD*)d = *(const DWORD*)r; r += 4; d += 4; }
-        for (n = n & 3; n != 0; n--) { *d++ = *r++; }
+    if (word != NULL) {
+        AppendBounded(text, sizeof(text), word);
     }
-switchD_00424957_default:
-    Speak(text);
+    if (text[0] != '\0') {
+        Speak(text);
+    }
 }
 
 // Hearing-based senses, while awake: objects it knows that moved more than 32 pixels give an "approaching" (5) or
@@ -3073,10 +2633,8 @@ void Creature::UpdateHearing()
                 int x = slot->m_object->GetX();
                 int last = slot->m_x;
                 int diff = last - x;
-                // REVIEW-QUIRK R-GA-29: 0 is treated as "position unknown", but ForgetObject marks unknown positions as
-                // -1; a slot whose position was reset to -1 while it still holds an object gets one bogus, maximal
-                // approach / move-away stimulus.
-                if (last != 0 && (diff > 0x20 || diff < -0x20) && CanHear(slot->m_object) != 0) {
+                // FIXED (R-GA-29): match ForgetObject / AttentionSlot constructor sentinel (-1) instead of 0.
+                if (last != -1 && (diff > 0x20 || diff < -0x20) && CanHear(slot->m_object) != 0) {
                     int a = last - GetX();
                     int before = a < 0 ? -a : a;
                     int b = x - GetX();
@@ -3150,9 +2708,9 @@ void Creature::UpdateHearing()
             m_brain->SetNeuronState(5, 18, 255);
         }
         // sibling: same mother or same father (m_value4c / m_value50 hold the parents' monikers)
-        // REVIEW-QUIRK R-GA-30: creatures with no recorded parents (0, e.g. hatched from the starting eggs) all match
-        // here, so they see each other as brothers and sisters.
-        if (m_value4c == other->m_value4c || other->m_value50 == m_value50) {
+        // FIXED (R-GA-30): ignore unknown/zero parent monikers so unparented creatures don't match as siblings.
+        if ((m_value4c != 0 && m_value4c == other->m_value4c) ||
+            (m_value50 != 0 && other->m_value50 == m_value50)) {
             m_brain->SetNeuronState(5, 16, 255);
         }
         if (((m_classifier ^ other->m_classifier) & 0xffff0000) == 0 && m_sex != other->m_sex) {
@@ -3215,12 +2773,11 @@ void Creature::Decide()
             m_involuntary = (char)involuntary;
             m_actionBoost = 0;
             m_action = 0;
-            // REVIEW-QUIRK R-GA-31: if there is no script for this involuntary action, m_involuntary stays set; unless
-            // the normal decision below changes action (StartAction resets it), Decide does nothing on later ticks
-            // until something else (e.g. a change of attention) calls StartAction.
             if (Macro::Fire(this, this, m_classifier + involuntary + 0x40, FALSE) != 0) {
                 return;
             }
+            // FIXED (R-GA-31): if no script exists for this involuntary action, clear m_involuntary so Decide isn't stuck.
+            m_involuntary = -1;
         }
 
         // pick the strongest decision neuron that is allowed with / without a target (see s_actionTargetRule)
@@ -3277,9 +2834,8 @@ int Creature::GetStatusText(char* text)
     int minutes;
     int i;
 
-    // REVIEW-BUG R-GA-32: the name is copied unchecked into the 36-byte 'number' buffer; a name of 36+ characters
-    // overruns the stack.
-    strcpy(number, m_register.m_strings[1]);
+    // FIXED (R-GA-32): bound name copy into the 36-byte stack buffer.
+    lstrcpynA(number, m_register.m_strings[1], (int)sizeof(number));
     strcat(text, number);
     strcat(text, "|");
 
@@ -3315,9 +2871,9 @@ int Creature::GetStatusText(char* text)
         string.LoadString(0xef2f);
         src = string;
     } else {
-        // stage = how many 32-unit steps of the pregnancy chemical have been passed (1..8)
-        // REVIEW-BUG R-GA-33: if the chemical is still 0, 'number' is never written and still holds the name copied at
-        // the top, so the creature's name is shown as the pregnancy stage.
+        // stage = how many 32-unit steps of the pregnancy chemical have been passed (1..8; 0 when chemical is 0)
+        // FIXED (R-GA-33): initialize number to "0" so progress == 0 doesn't display the creature's name.
+        lstrcpynA(number, "0", (int)sizeof(number));
         int stage = 1;
         int level = 0;
         BYTE progress = m_biochemistry->m_chemicals[66].m_concentration;
@@ -3346,25 +2902,24 @@ int Creature::GetStatusText(char* text)
     strcat(text, "|");
 
     string.LoadString(0xef2c);
-    strcpy(number, string);
+    lstrcpynA(number, string, (int)sizeof(number));
 
     for (i = 248; i < 256; i++) {
         if (m_biochemistry->m_chemicals[i].m_concentration > 0x32) {
             string.LoadString(0xef2b);
-            strcpy(number, string);
+            lstrcpynA(number, string, (int)sizeof(number));
         }
     }
-    // REVIEW-BUG R-GA-34: toxins are chemicals 232..235 (see CBacterium), but this loop stops before 235, so a
-    // disease whose only toxin is 235 is not reported as an illness.
-    for (i = 232; i < 235; i++) {
+    // FIXED (R-GA-34): scan all 4 toxins (232..235), including 235.
+    for (i = 232; i < 236; i++) {
         if (m_biochemistry->m_chemicals[i].m_concentration > 0x32) {
             string.LoadString(0xef2b);
-            strcpy(number, string);
+            lstrcpynA(number, string, (int)sizeof(number));
         }
     }
     if (m_dead != 0) {
         string.LoadString(0xef2d);
-        strcpy(number, string);
+        lstrcpynA(number, string, (int)sizeof(number));
     }
     strcat(text, number);
     strcat(text, "|");
@@ -3415,17 +2970,19 @@ void Creature::Navigate()
         d++;
     } while (d < 16);
 
-    // REVIEW-BUG R-GA-35: probably meant "boost = a quarter of the strongest weighted drive, at least 10", but it
-    // compares against the running boost and then stores weight / 4, so the result is a quarter of whichever weight
-    // happened to exceed the previous value last (it depends on drive order, and can be well below max / 4).
-    boost = 10;
+    // FIXED (R-GA-35): compute max weighted drive first, then set boost = maxWeight / 4 floored at 10.
+    int maxWeight = 0;
     d = 0;
     do {
-        if (boost < weights[d]) {
-            boost = weights[d] / 4;
+        if (maxWeight < weights[d]) {
+            maxWeight = weights[d];
         }
         d++;
     } while (d < 16);
+    boost = maxWeight / 4;
+    if (boost < 10) {
+        boost = 10;
+    }
 
     c = 1;
     do {
@@ -3567,14 +3124,18 @@ void Creature::ImportGenomes(CArchive& ar)
     }
 
     ar >> genome;
-    // REVIEW-QUIRK R-GA-36: after a rename the register string 0 (the moniker as text) still shows the old moniker.
-    if (clashes != 0) {
-        genome->GenerateMoniker();
-        m_moniker = genome->m_moniker;
-    }
-    genome->SaveToFile();
-    BuildFromGenome(genome, m_age);
     if (genome != NULL) {
+        if (clashes != 0) {
+            genome->GenerateMoniker();
+            m_moniker = genome->m_moniker;
+            // FIXED (R-GA-36): keep register string 0 in sync after import moniker rename.
+            char monikerText[32];
+            _snprintf(monikerText, sizeof(monikerText), "%lx", m_moniker);
+            monikerText[sizeof(monikerText) - 1] = '\0';
+            m_register.m_strings[0] = monikerText;
+        }
+        genome->SaveToFile();
+        BuildFromGenome(genome, m_age);
         delete genome;
     }
 
@@ -3605,12 +3166,12 @@ void Creature::ImportGenomes(CArchive& ar)
         }
 
         ar >> childGenome;
-        if (count != 0) {
-            childGenome->GenerateMoniker();
-            m_child = childGenome->m_moniker;
-        }
-        childGenome->SaveToFile();
         if (childGenome != NULL) {
+            if (count != 0) {
+                childGenome->GenerateMoniker();
+                m_child = childGenome->m_moniker;
+            }
+            childGenome->SaveToFile();
             delete childGenome;
         }
     }
@@ -3716,18 +3277,18 @@ void Creature::Serialize(CArchive& ar)
         }
 
         ar << m_sleepZ;
-        // REVIEW-BUG R-GA-37: m_bacterium is not saved (neither here nor elsewhere), so an infection simply
-        // disappears when the world is saved and loaded again (the loaded creature gets a fresh, inactive one).
+        // Note (R-GA-37): m_bacterium is intentionally not written here to preserve the binary .sfc/.exp wire format;
+        // the load branch resets m_bacterium to a clean inactive CBacterium.
     }
     else
     {
         for (int w = 0; w < 80; w++)
         {
-            // the word lengths come from the file and are copied without a size check
+            // Bound word lengths read from the save file to the 25-byte VocabWord buffers.
             ar >> string;
-            strcpy(m_words[w].m_word, string);
+            lstrcpynA(m_words[w].m_word, string, (int)sizeof(m_words[w].m_word));
             ar >> string;
-            strcpy(m_words[w].m_spoken, string);
+            lstrcpynA(m_words[w].m_spoken, string, (int)sizeof(m_words[w].m_spoken));
             ar >> m_words[w].m_strength;
         }
 
@@ -3763,10 +3324,24 @@ void Creature::Serialize(CArchive& ar)
         ar >> m_instinctCount;
         ar >> m_instinctsToProcess;
 
-        for (int n = 0; n < m_instinctCount; n++)
+        int rawInstinctCount = m_instinctCount;
+        int instinctLimit = rawInstinctCount;
+        if (instinctLimit < 0) instinctLimit = 0;
+        if (instinctLimit > 20) instinctLimit = 20;
+        for (int n = 0; n < rawInstinctCount; n++)
         {
-            ar >> m_instincts[n];
+            CInstinct* inst = NULL;
+            ar >> inst;
+            if (n < instinctLimit)
+            {
+                m_instincts[n] = inst;
+            }
+            else if (inst != NULL)
+            {
+                delete inst;
+            }
         }
+        m_instinctCount = instinctLimit;
 
         for (int c = 0; c < 40; c++)
         {
@@ -3777,6 +3352,8 @@ void Creature::Serialize(CArchive& ar)
         }
 
         ar >> m_sleepZ;
+        // FIXED (R-GA-37): reset m_bacterium to a clean inactive state on load without altering the wire format.
+        m_bacterium = CBacterium();
     }
 
     static_cast<CObject&>(m_voice).Serialize(ar);

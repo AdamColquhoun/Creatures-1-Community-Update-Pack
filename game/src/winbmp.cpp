@@ -95,11 +95,15 @@ void CWinBMP::Serialize(CArchive& ar)
 // 0x00409560
 BOOL CWinBMP::SaveBitmap(BITMAPINFOHEADER* header, BYTE* bits, RECT* rect, LPCSTR path)
 {
+    if (header == NULL || bits == NULL || rect == NULL || path == NULL)
+        return FALSE;
     if (header->biBitCount != 8)
         return FALSE;
 
     int biHeight = header->biHeight;
     int height = rect->bottom - rect->top;
+    if (height <= 0 || rect->right <= rect->left)
+        return FALSE;
     UINT widthPlus3 = (UINT)((rect->right - rect->left) + 3);
     int width = (int)(widthPlus3 & 0xfffffffc);
     int size = height * width + 12;
@@ -115,7 +119,8 @@ BOOL CWinBMP::SaveBitmap(BITMAPINFOHEADER* header, BYTE* bits, RECT* rect, LPCST
     {
         if (!error.ReportError())
             AfxMessageBox("Could not create file.", 0, 0);
-        delete data;
+        // FIXED (R-GB-24): match new BYTE[] with delete[].
+        delete[] (BYTE*)data;
         return FALSE;
     }
 
@@ -129,14 +134,11 @@ BOOL CWinBMP::SaveBitmap(BITMAPINFOHEADER* header, BYTE* bits, RECT* rect, LPCST
     BYTE* in = bits + rect->top * stride + rect->left;
     int step = stride;
     // a top-down bitmap (negative height) is read from the bottom row upwards, so the file's rows come out bottom-up
-    // REVIEW-BUG R-GB-23: the start is one row too far: it begins at row top + height (= rect->bottom, the first row
-    // below the rectangle) and ends at row top + 1, so the saved picture gains one row from below the rectangle and
-    // loses its top row. When the rectangle reaches the bottom of the bitmap the first row read lies past the end of
-    // the pixel buffer.
+    // FIXED (R-GB-23): start at row rect->top + height - 1 (= rect->bottom - 1) so rows [top, bottom) are copied.
     if (biHeight < 0)
     {
         step = -stride;
-        in += stride * height;
+        in += stride * (height - 1);
     }
 
     for (int rows = height; rows != 0; rows--)
@@ -149,21 +151,14 @@ BOOL CWinBMP::SaveBitmap(BITMAPINFOHEADER* header, BYTE* bits, RECT* rect, LPCST
             src++;
             dst++;
         }
-        // REVIEW-QUIRK R-GB-24: dead loop: width was rounded up to a multiple of 4 above, so width & 3 is always 0.
-        for (int rem = width & 3; rem != 0; rem--)
-        {
-            *(BYTE*)dst = *(BYTE*)src;
-            src = (DWORD*)((BYTE*)src + 1);
-            dst = (DWORD*)((BYTE*)dst + 1);
-        }
+        // FIXED (R-GB-24): removed dead tail loop (width is already rounded up to a multiple of 4).
         out += width;
         in += step;
     }
 
-    // (`delete data` below frees a new[] array with plain delete; harmless for a BYTE buffer with this compiler)
     file.Write(data, size);
     file.Close();
-    delete data;
+    delete[] (BYTE*)data;
     return TRUE;
 }
 

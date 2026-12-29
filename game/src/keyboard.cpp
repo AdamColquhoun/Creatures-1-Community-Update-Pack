@@ -120,12 +120,13 @@ void HandleKeyboard()
     }
 
     char key = (char)PopKey();
+    unsigned char ukey = (unsigned char)key;
 
     if (key == '\r') {
-        // REVIEW-BUG R-GC-63: g_keyboardFocus is never checked. It is NULL until the first ResetKeyboardFocus,
-        // and nothing resets it when the focus object is deleted (e.g. a blackboard killed while being edited),
-        // so a key press then calls through a NULL or dangling pointer.
-        g_keyboardFocus->SetText(g_keyboardText);
+        // FIXED (R-GC-63): check g_keyboardFocus != NULL before calling SetText / Say.
+        if (g_keyboardFocus != NULL) {
+            g_keyboardFocus->SetText(g_keyboardText);
+        }
         g_keyboardLength = 0;
         g_keyboardText[0] = 0;
         return;
@@ -134,17 +135,20 @@ void HandleKeyboard()
     if (key == '\b' && g_keyboardLength != 0) {
         g_keyboardLength--;
     } else {
-        // Only plain characters from ' ' to 'z' are accepted, so '{', '|', '}', '~' and accented characters never are.
-        // REVIEW-QUIRK R-GC-64: the pound sign (0x9c) in s_punctuation can never be typed: as a signed char it is
-        // negative, so the "key < ' '" test rejects it first.
-        if (key < ' ' || key > 'z' || g_keyboardLength >= g_keyboardMaxLength ||
-            !(((g_keyboardAllowed & 1) && _mbschr((const unsigned char*)s_letters, key)) ||
-              ((g_keyboardAllowed & 2) && key == ' ') ||
-              ((g_keyboardAllowed & 4) && key == '?') ||
-              ((g_keyboardAllowed & 8) && key == '!') ||
-              ((g_keyboardAllowed & 0x10) && _mbschr((const unsigned char*)s_punctuation, key)) ||
-              ((g_keyboardAllowed & 0x20) && _mbschr((const unsigned char*)s_digits, key)))) {
-            g_keyboardFocus->Say(g_keyboardText);
+        // Only plain characters from ' ' to 'z' (plus the pound sign 0x9c in s_punctuation) are accepted.
+        // FIXED (R-GC-64): compare as unsigned char and allow 0x9c so the pound sign in s_punctuation can be typed.
+        if (((ukey < ' ' || ukey > 'z') && ukey != 0x9c) ||
+            g_keyboardLength >= g_keyboardMaxLength ||
+            g_keyboardLength >= (int)sizeof(g_keyboardText) - 1 ||
+            !(((g_keyboardAllowed & 1) && _mbschr((const unsigned char*)s_letters, ukey)) ||
+              ((g_keyboardAllowed & 2) && ukey == ' ') ||
+              ((g_keyboardAllowed & 4) && ukey == '?') ||
+              ((g_keyboardAllowed & 8) && ukey == '!') ||
+              ((g_keyboardAllowed & 0x10) && _mbschr((const unsigned char*)s_punctuation, ukey)) ||
+              ((g_keyboardAllowed & 0x20) && _mbschr((const unsigned char*)s_digits, ukey)))) {
+            if (g_keyboardFocus != NULL) {
+                g_keyboardFocus->Say(g_keyboardText);
+            }
             return;
         }
         g_keyboardText[g_keyboardLength] = key;
@@ -152,5 +156,7 @@ void HandleKeyboard()
     }
 
     g_keyboardText[g_keyboardLength] = 0;
-    g_keyboardFocus->Say(g_keyboardText);
+    if (g_keyboardFocus != NULL) {
+        g_keyboardFocus->Say(g_keyboardText);
+    }
 }

@@ -47,6 +47,7 @@
 // Uninitialised reads: the constructor leaves m_timer, m_timerRunning (until Setup), m_interval, m_paused and the lobe tables unset; the
 // suite gives each an explicit value.
 #include <windows.h>
+#include <stdio.h>
 #include <string.h>
 #include "scannerpage.h"
 #include "healthsheet.h"
@@ -153,7 +154,20 @@ CScannerPage::CScannerPage() : CPropertyPage(CScannerPage::IDD)
     m_scriptLoaded = FALSE;
     m_pFont = NULL;
     m_savedBits = NULL;
+    m_savedSize = 0;
+    m_bitsSize = 0;
+    m_timerRunning = FALSE;
+    m_timer = 0;
+    m_interval = 1000;
+    m_paused = FALSE;
+    m_running = FALSE;
     m_nextTimerId = 1;
+    memset(m_lobePos, 0, sizeof(m_lobePos));
+    memset(m_lobeSize, 0, sizeof(m_lobeSize));
+    memset(m_lobeFlags, 0, sizeof(m_lobeFlags));
+    memset(m_lobeArea, 0, sizeof(m_lobeArea));
+    memset(m_lobeFrame, 0, sizeof(m_lobeFrame));
+    memset(m_activity, 0, sizeof(m_activity));
     m_drawPos[0].x = 18;
     m_drawPos[0].y = 6;
     m_drawPos[1].x = 172;
@@ -206,14 +220,16 @@ int CScannerPage::OnCreate(LPCREATESTRUCT lpCreateStruct)
 // 0x0040b1a0
 void CScannerPage::OnDestroy()
 {
-    if (m_timer != 0)
+    if (m_timer != 0) {
         KillTimer(m_timer);
+        m_timer = 0;
+    }
     if (m_pBits != NULL) {
-        delete m_pBits;
+        delete[] m_pBits;
         m_pBits = NULL;
     }
     if (m_savedBits != NULL) {
-        delete m_savedBits;
+        delete[] m_savedBits;
         m_savedBits = NULL;
     }
     SaveSettings();
@@ -327,7 +343,7 @@ BOOL CScannerPage::LoadLobes()
     // has at least eight lobes (all bytes are still written to the buffer; only byte count * 4 is
     // zeroed). With fewer lobes that byte falls inside the data used here: with exactly six lobes it is
     // the fifth lobe's height. No creature selected: the game's 'lobe' code uses TARG unchecked (R-HLT-05).
-    if (!m_pSheet->RequestReply(m_macro))
+    if (!m_pSheet->RequestReply(m_macro) || m_pSheet->m_reply == NULL)
         return FALSE;
 
     const BYTE* p = (const BYTE*)m_pSheet->m_reply;
@@ -338,30 +354,42 @@ BOOL CScannerPage::LoadLobes()
     if (5 < first)
         count = 6;
 
+    memset(m_lobePos, 0, sizeof(m_lobePos));
+    memset(m_lobeSize, 0, sizeof(m_lobeSize));
+    memset(m_lobeFlags, 0, sizeof(m_lobeFlags));
+    memset(m_lobeArea, 0, sizeof(m_lobeArea));
+
     if (count != 0)
     {
         p = p + 1;
-        int i = 0;
-        do
+        for (int i = 0; i < (int)count; i++)
         {
-            int next = i + 1;
-            m_lobePos[i].x = p[0];
-            m_lobePos[i].y = p[1];
-            m_lobeSize[i].cx = p[2];
-            m_lobeSize[i].cy = p[3];
+            int x = p[0];
+            int y = p[1];
+            int w = p[2];
+            int h = p[3];
+            if (x > 63) x = 63;
+            if (y > 63) y = 63;
+            if (x + w > 64) w = 64 - x;
+            if (y + h > 64) h = 64 - y;
+            m_lobePos[i].x = x;
+            m_lobePos[i].y = y;
+            m_lobeSize[i].cx = w;
+            m_lobeSize[i].cy = h;
             m_lobeFlags[i] = p[4];
-            m_lobeArea[i] = m_lobeSize[i].cx * m_lobeSize[i].cy;
+            m_lobeArea[i] = w * h;
             p += 5;
-            i = next;
-        } while (i < (int)count);
+        }
     }
 
     // mode 2: each request makes the game list the active neurons of TARG (CMacroHolder::AskBrain); TARG is
-// fixed now to the currently selected creature (see R-HLT-21 at ReadActivity)
+    // fixed to the currently selected creature (recreated in OnNewSubject for R-HLT-21)
     m_macro = m_pSheet->InitMacro(2, m_macro);
     if (m_macro == 0)
         return FALSE;
 
+    if (m_pBits != NULL)
+        return TRUE;
     return LoadSpriteFile();
 }
 
@@ -380,15 +408,25 @@ BOOL CScannerPage::LoadSpriteFile()
     }
     CArchive ar(&file, CArchive::load, 0x1000, NULL);
     WORD count;
+    DWORD size = 0;
     ar >> count;
-    ar >> m_bitsSize;
-    BYTE* pBits = new BYTE[m_bitsSize];
-    m_pBits = pBits;
+    ar >> size;
+    if (size == 0)
+        return FALSE;
+    BYTE* pBits = new BYTE[size];
     if (pBits == NULL)
         return FALSE;
+    if (m_pBits != NULL)
+        delete[] m_pBits;
+    m_bitsSize = size;
+    m_pBits = pBits;
+    DWORD remaining = size;
     for (int i = 0; i < 6; i++) {
         m_lobes[i].SerializeFrames(ar, pBits);
+        if (m_lobes[i].m_bitsSize > remaining)
+            break;
         pBits += m_lobes[i].m_bitsSize;
+        remaining -= m_lobes[i].m_bitsSize;
     }
     ar.Flush();
     file.Close();
@@ -400,10 +438,18 @@ BOOL CScannerPage::LoadSpriteFile()
 BOOL CScannerPage::SaveBackground()
 {
     CDIB* pDIB = m_picture.m_pDIB;
-    m_savedSize = pDIB->m_pBMI->bmiHeader.biSizeImage;
-    m_savedBits = new BYTE[m_savedSize];
-    if (m_savedBits == NULL)
+    if (pDIB == NULL || pDIB->m_pBMI == NULL || pDIB->m_pBits == NULL)
         return FALSE;
+    DWORD size = pDIB->m_pBMI->bmiHeader.biSizeImage;
+    if (size == 0)
+        return FALSE;
+    BYTE* pBits = new BYTE[size];
+    if (pBits == NULL)
+        return FALSE;
+    if (m_savedBits != NULL)
+        delete[] m_savedBits;
+    m_savedSize = size;
+    m_savedBits = pBits;
     memcpy(m_savedBits, pDIB->m_pBits, m_savedSize);
     return TRUE;
 }
@@ -412,25 +458,10 @@ BOOL CScannerPage::SaveBackground()
 // 0x0040b750
 BOOL CScannerPage::RestoreBackground()
 {
-    if (m_savedBits == NULL)
+    if (m_savedBits == NULL || m_picture.m_pDIB == NULL || m_picture.m_pDIB->m_pBits == NULL)
         return FALSE;
 
-    DWORD size = m_savedSize;
-    DWORD* src = (DWORD*)m_savedBits;
-    DWORD* dst = (DWORD*)m_picture.m_pDIB->m_pBits;
-
-    for (DWORD n = size >> 2; n != 0; n--)
-    {
-        *dst = *src;
-        src++;
-        dst++;
-    }
-    for (size = size & 3; size != 0; size--)
-    {
-        *(BYTE*)dst = *(BYTE*)src;
-        src = (DWORD*)((BYTE*)src + 1);
-        dst = (DWORD*)((BYTE*)dst + 1);
-    }
+    memcpy(m_picture.m_pDIB->m_pBits, m_savedBits, m_savedSize);
     return TRUE;
 }
 
@@ -448,6 +479,25 @@ void CScannerPage::TogglePause()
 {
     m_paused = !m_paused;
     m_running = !m_paused;
+}
+
+// FIXED (R-HLT-21): re-target the mode-2 brain macro holder whenever the selected creature changes.
+void CScannerPage::OnNewSubject()
+{
+    if (m_hWnd == NULL || m_pSheet == NULL || m_pSheet->m_sfc.m_lpDispatch == NULL)
+        return;
+    ClearActivity();
+    ClearPicture();
+    m_scriptLoaded = FALSE;
+    m_macro = m_pSheet->InitMacro(1, m_macro);
+    if (m_macro == 0) {
+        RedrawPicture();
+        return;
+    }
+    if (LoadLobes()) {
+        LoadLobeScript();
+    }
+    RedrawPicture();
 }
 
 // Wipes the picture (restores the clean copy).
@@ -488,64 +538,55 @@ BOOL CScannerPage::ReloadScript()
 void CScannerPage::UpdateDisplay()
 {
     if (ReadActivity() != 0) {
-        int i = 0;
-        do {
+        for (int i = 0; i < 6; i++) {
             int sum = 0;
-            int x = m_lobePos[i].x;
-            if (x < m_lobeSize[i].cx + x) {
-                int y0 = m_lobePos[i].y;
-                int rowBase = x << 6;
-                int rows = (m_lobeSize[i].cx + x) - x;
-                int y = y0;
-                do {
-                    for (; y < m_lobeSize[i].cy + y0; y = y + 1) {
-                        sum = sum + (UINT)((BYTE*)m_activity)[rowBase + y];
-                    }
-                    rowBase = rowBase + 0x40;
-                    rows = rows - 1;
-                    y = y0;
-                } while (rows != 0);
+            int x0 = m_lobePos[i].x;
+            int y0 = m_lobePos[i].y;
+            int xEnd = x0 + m_lobeSize[i].cx;
+            int yEnd = y0 + m_lobeSize[i].cy;
+            if (x0 < 0) x0 = 0;
+            if (y0 < 0) y0 = 0;
+            if (xEnd > 64) xEnd = 64;
+            if (yEnd > 64) yEnd = 64;
+            for (int x = x0; x < xEnd; x++) {
+                for (int y = y0; y < yEnd; y++) {
+                    sum += (UINT)m_activity[x][y];
+                }
             }
             if ((m_lobeFlags[i] & 1) == 0) {
-                sum = sum / m_lobeArea[i];
+                if (m_lobeArea[i] > 0)
+                    sum = sum / m_lobeArea[i];
+                else
+                    sum = 0;
             }
-            // (sum + 1) >> 1: the average state level 0..15 becomes a frame number 0..8.
-            // REVIEW-QUIRK R-HLT-10: the lobe sprites have 8 frames (0..7; the game folder's Lobes.spr has 8 per
-            // lobe), so a lobe whose neurons are all at the highest level (average 15) asks for frame 8, which
-            // CPhasedSprite::Draw silently skips: the busiest possible lobe is drawn like an idle one (no glow).
-            // With flag bit 0 set the plain sum is used and almost any activity overshoots the frame range.
-            sum = sum + 1 >> 1;
+            // FIXED (R-HLT-10): clamp to the 8 valid lobe frames (0..7) so fully active lobes glow brightly.
+            sum = (sum + 1) >> 1;
+            if (sum < 0)
+                sum = 0;
+            else if (sum > 7)
+                sum = 7;
             m_lobeFrame[i] = sum;
             m_lobes[i].Draw(m_picture.m_pDIB, TRUE, &m_drawPos[i], NULL, sum);
-            i = i + 1;
-        } while (i < 6);
+        }
         RedrawPicture();
     }
 }
 
-// Asks the game for the brain activity and fills the 64 x 64 map: the reply holds three characters per
-// active neuron, x + '0', y + '0' and its level / 16 + '0' (neurons at 0 are left out). The level is the
-// neuron's output, not its state (R-HLT-20). Characters are not range-checked: a reply character below
-// '0' or x / y of 64 or more would write outside the map, but the game's brain grid fits 64 x 64.
-// REVIEW-BUG R-HLT-21: the game answers for the holder's TARG, which it set to the creature selected at
-// the moment the holder was created (LoadLobes, the first time this tab is shown) and never updates:
-// AskBrain does not reset the macro, and nothing here recreates the holder when the player selects
-// another creature (CHealthSheet::OnNewSubject is empty). So after a change of creature the brain shown
-// is still the first creature's, under the new creature's name. If that first creature is later removed
-// from the world, the game reads its brain through a stale pointer and may crash.
+// Asks the game for the brain activity and fills the 64 x 64 map.
 // 0x0040b910
 BOOL CScannerPage::ReadActivity()
 {
-    if (m_scriptLoaded == 0 || !m_pSheet->RequestReply(m_macro))
+    if (m_scriptLoaded == 0 || m_macro == 0 || m_pSheet == NULL || !m_pSheet->RequestReply(m_macro) || m_pSheet->m_reply == NULL)
         return FALSE;
     ClearActivity();
     ClearPicture();
     const char* p = (const char*)m_pSheet->m_reply;
-    while (*p != '\0') {
+    while (p[0] != '\0' && p[1] != '\0' && p[2] != '\0') {
         BYTE x = (BYTE)(p[0] - '0');
         BYTE y = (BYTE)(p[1] - '0');
         BYTE v = (BYTE)(p[2] - '0');
-        ((BYTE*)m_activity)[x * 64 + y] = v;
+        if (x < 64 && y < 64)
+            m_activity[x][y] = v;
         p += 3;
     }
     return TRUE;
@@ -575,12 +616,13 @@ BOOL CScannerPage::LoadLobeScript()
         m_scriptLoaded = FALSE;
         return FALSE;
     }
-    char line[0x60] = {0};
-    char script[0x1000] = {0};
-    wsprintf(script, "inst,");
-    wsprintf(line, "setv var0 %d,", 1);
-    strcat(script, line);
-    strcat(script, "endm");
+    char script[0x100];
+    int n = _snprintf(script, sizeof(script), "inst,setv var0 %d,endm", 1);
+    if (n < 0 || n >= (int)sizeof(script)) {
+        m_scriptLoaded = FALSE;
+        return FALSE;
+    }
+    script[sizeof(script) - 1] = '\0';
     m_scriptLoaded = m_pSheet->LoadScript(m_macro, script);
     return m_scriptLoaded;
 }
@@ -651,7 +693,8 @@ BOOL CScannerPage::LoadLobeSprites()
 
     m_bitsSize = 0;
     for (int i = 0; i < 6; i++) {
-        wsprintf(name, "Lobe_%d.spr", i);
+        _snprintf(name, sizeof(name), "Lobe_%d.spr", i);
+        name[sizeof(name) - 1] = '\0';
         if (!file.Open(name, CFile::modeRead, &e)) {
             if (!e.ReportError(MB_OK, 0))
                 AfxMessageBox("Can not create data file.", MB_OK, 0);
@@ -676,7 +719,8 @@ void CScannerPage::SaveLobeSprites()
     int i = 0;
 
     do {
-        wsprintf(name, "Lobe_%d.spr", i);
+        _snprintf(name, sizeof(name), "Lobe_%d.spr", i);
+        name[sizeof(name) - 1] = '\0';
         if (!file.Open(name, CFile::modeCreate | CFile::modeWrite, &e)) {
             if (!e.ReportError(MB_OK, 0))
                 AfxMessageBox("Can not create data file.", MB_OK, 0);
@@ -704,8 +748,8 @@ void CScannerPage::SaveSpriteFile()
     if (!file.Open(name, CFile::modeCreate | CFile::modeWrite, &e)) {
         if (!e.ReportError(0, 0))
             AfxMessageBox("Can not create data file.", 0, 0);
+        return;
     }
-    // ORIGINAL BUG: a failed Open is reported, then the archive is written anyway.
 
     CArchive ar(&file, CArchive::store, 0x1000, NULL);
 

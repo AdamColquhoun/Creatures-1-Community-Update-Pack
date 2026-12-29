@@ -169,7 +169,10 @@ BOOL CSprite::Load(LPCSTR pszFileName)
         return FALSE;
     }
 
-    if (file.Read(&bfh, sizeof(BITMAPFILEHEADER)) != sizeof(BITMAPFILEHEADER)) {
+    if (file.Read(&bfh, sizeof(BITMAPFILEHEADER)) != sizeof(BITMAPFILEHEADER) ||
+        bfh.bfType != 0x4d42 ||
+        bfh.bfOffBits < sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER) + 0x400 ||
+        bfh.bfSize <= bfh.bfOffBits) {
         AfxMessageBox("Failed to read file.", 0, 0);
         return FALSE;
     }
@@ -194,21 +197,26 @@ BOOL CSprite::Load(LPCSTR pszFileName)
         return FALSE;
     }
 
+    if (bfh.bfOffBits != sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER) + 0x400)
+        file.Seek(bfh.bfOffBits, CFile::begin);
+
     // Pixel byte count from the file header (file size minus pixel offset).
     UINT size = bfh.bfSize - bfh.bfOffBits;
 
     if (m_pBits != NULL && m_bMyBits != 0) {
-        delete m_pBits;
+        delete[] m_pBits;
         m_pBits = NULL;
     }
     m_bMyBits = TRUE;
 
-    m_pBits = (BYTE*)operator new(size);
+    m_pBits = new BYTE[size];
     if (m_pBits == NULL) {
         return FALSE;
     }
 
     if (file.Read(m_pBits, size) != size) {
+        delete[] m_pBits;
+        m_pBits = NULL;
         AfxMessageBox("Failed to read file", 0, 0);
         return FALSE;
     }
@@ -243,79 +251,95 @@ BOOL CSprite::LoadSerialized(LPCSTR pszFileName)
 // 0x00405820
 BYTE* CSprite::GetPixelAddress(int x, int y)
 {
-    if (x < m_width) {
-        if (y < m_height) {
-            return m_pBits + x + ((m_height - y) - 1) * m_stride;
-        }
+    if (m_pBits != NULL && x >= 0 && x < m_width && y >= 0 && y < m_height) {
+        return m_pBits + x + ((m_height - y) - 1) * m_stride;
     }
     return NULL;
 }
 
-// Copies the sprite into pDst with its top-left corner at *pPos. If pClip is given, only that
-// rectangle of pDst (in pDst's coordinates) is drawn. With "transparent", pixels of colour 0 are
-// skipped so the background shows through. Nothing checks that the area fits inside either
-// picture: callers must make sure of that.
+// Copies the sprite into pDst with its top-left corner at *pPos, clipped to pClip (if given),
+// the sprite bounds, and the destination DIB bounds. With "transparent", pixels of colour 0 are
+// skipped so the background shows through.
 // 0x00405850
 void CSprite::Draw(CDIB* pDst, BOOL transparent, POINT* pPos, RECT* pClip)
 {
-    int srcX = 0;
-    if (pDst != NULL) {
-        int srcY = 0;
-        UINT width = m_width;
-        int dstX = pPos->x;
-        int dstY = pPos->y;
-        int rows = m_height;
-        if (pClip != NULL) {
-            dstX = pClip->left;
-            dstY = pClip->top;
-            srcY = pClip->top - pPos->y;
-            width = pClip->right - dstX;
-            srcX = dstX - pPos->x;
-            rows = pClip->bottom - pClip->top;
+    if (pDst == NULL || pPos == NULL || m_pBits == NULL || pDst->m_pBMI == NULL || pDst->m_pBits == NULL)
+        return;
+
+    int dstWidth = pDst->m_pBMI->bmiHeader.biWidth;
+    int dstHeight = pDst->m_pBMI->bmiHeader.biHeight;
+    if (m_width <= 0 || m_height <= 0 || dstWidth <= 0 || dstHeight <= 0)
+        return;
+
+    // Start with the destination rectangle where the sprite lands.
+    int left = pPos->x;
+    int top = pPos->y;
+    int right = left + m_width;
+    int bottom = top + m_height;
+
+    if (pClip != NULL) {
+        if (pClip->left > left) left = pClip->left;
+        if (pClip->top > top) top = pClip->top;
+        if (pClip->right < right) right = pClip->right;
+        if (pClip->bottom < bottom) bottom = pClip->bottom;
+    }
+
+    // Clip to destination DIB bounds.
+    if (left < 0) left = 0;
+    if (top < 0) top = 0;
+    if (right > dstWidth) right = dstWidth;
+    if (bottom > dstHeight) bottom = dstHeight;
+
+    int srcX = left - pPos->x;
+    int srcY = top - pPos->y;
+    int width = right - left;
+    int rows = bottom - top;
+
+    if (srcX < 0) {
+        left -= srcX;
+        width += srcX;
+        srcX = 0;
+    }
+    if (srcY < 0) {
+        top -= srcY;
+        rows += srcY;
+        srcY = 0;
+    }
+    if (srcX + width > m_width)
+        width = m_width - srcX;
+    if (srcY + rows > m_height)
+        rows = m_height - srcY;
+
+    if (width <= 0 || rows <= 0)
+        return;
+
+    // Start at the bottom row of the area in both pictures (rows are stored bottom-up), and walk
+    // forward in memory, which is upwards in the picture.
+    BYTE* pSrc = GetPixelAddress(srcX, srcY + rows - 1);
+    BYTE* pDest = pDst->GetPixelAddress(left, top + rows - 1);
+    if (pSrc == NULL || pDest == NULL)
+        return;
+
+    int srcStride = m_stride;
+    UINT dstStride = (dstWidth + 3U) & 0xfffffffc;
+    if (transparent == 0) {
+        while (rows-- != 0) {
+            memcpy(pDest, pSrc, (size_t)width);
+            pSrc += srcStride;
+            pDest += dstStride;
         }
-        // Start at the bottom row of the area in both pictures (rows are stored bottom-up), and walk
-        // forward in memory, which is upwards in the picture.
-        BYTE* pSrc = GetPixelAddress(srcX, rows + srcY - 1);
-        BYTE* pDest = pDst->GetPixelAddress(dstX, dstY + rows - 1);
-        int srcStride = m_stride;
-        UINT dstStride = (pDst->m_pBMI->bmiHeader.biWidth + 3U) & 0xfffffffc;
-        if (transparent == 0) {
-            while (rows != 0) {
-                rows = rows - 1;
-                BYTE* s = pSrc;
-                BYTE* d = pDest;
-                // Four bytes at a time, then the 0..3 leftover bytes.
-                for (UINT n = width >> 2; n != 0; n = n - 1) {
-                    *(DWORD*)d = *(DWORD*)s;
-                    s = s + 4;
-                    d = d + 4;
-                }
-                for (UINT n = width & 3; n != 0; n = n - 1) {
-                    *d = *s;
-                    s = s + 1;
-                    d = d + 1;
-                }
-                pSrc = pSrc + srcStride;
-                pDest = pDest + dstStride;
+    } else {
+        while (rows-- != 0) {
+            BYTE* s = pSrc;
+            BYTE* d = pDest;
+            for (int n = width; n != 0; n--) {
+                BYTE pixel = *s++;
+                if (pixel != 0)
+                    *d = pixel;
+                d++;
             }
-        } else if (rows != 0) {
-            do {
-                rows = rows - 1;
-                UINT n = width;
-                while (n != 0) {
-                    n = n - 1;
-                    BYTE pixel = *pSrc;
-                    pSrc = pSrc + 1;
-                    if (pixel != 0) {
-                        *pDest = pixel;
-                    }
-                    pDest = pDest + 1;
-                }
-                pSrc = pSrc + (srcStride - width);
-                // Move to the start of the next row: skip the rest of the destination row.
-                pDest = pDest + (dstStride - srcStride) + (srcStride - width);
-            } while (rows != 0);
-            return;
+            pSrc += srcStride;
+            pDest += dstStride;
         }
     }
 }

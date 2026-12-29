@@ -34,6 +34,7 @@
 // OnInitDialog clamps the saved position only from above (OnDestroy clamps both ways); OnDestroy frees m_buffer without clearing it;
 // WindowProc tests WM_CONTEXTMENU twice.
 #include <windows.h>
+#include <stdio.h>
 #include <string.h>
 #include "propsheet.h"
 #include "soundmanager.h"
@@ -200,8 +201,18 @@ void CPropSheet::Init(CFont* font)
     m_psh.hIcon = AfxGetApp()->LoadIcon(128);
     m_onTop = FALSE;
     m_buffer = NULL;
+    m_reply = NULL;
+    m_macro = 0;
     m_quitCode = 0;
     m_unlinked = 1;
+    m_timerId = 0;
+    m_unknown220 = 0;
+    m_timer = 0;
+    m_paused = FALSE;
+    m_autoPaused = FALSE;
+    m_activatePaused = FALSE;
+    m_ignoreActivate = FALSE;
+    m_closing = FALSE;
     m_font = font;
     m_name.Empty();
 }
@@ -264,13 +275,18 @@ void CPropSheet::OnDestroy()
 
     m_name.Empty();
     // m_buffer was allocated with SysAllocStringByteLen in OpenLink, so it is freed the same way.
-    SysFreeString((BSTR)m_buffer);
+    if (m_buffer != NULL) {
+        SysFreeString((BSTR)m_buffer);
+        m_buffer = NULL;
+    }
+    m_reply = NULL;
 
-    // REVIEW-BUG R-OWN-01 (second half): this kills the timer id m_timerId holds NOW, one more than
-    // the id OnInitDialog actually started. The real 90 ms timer is never killed here (Windows removes
-    // it anyway when the window goes away, so the effect is nil).
-    if (m_timerId != 0)
+    // Kill the actual timer started in OnInitDialog (m_timerId holds its real id now).
+    if (m_timerId != 0) {
         KillTimer(m_timerId);
+        m_timerId = 0;
+        m_timer = 0;
+    }
 
     Default();
 }
@@ -286,8 +302,11 @@ void CPropSheet::OnClose()
         // go, APP: QUIT <n> tells the game to close applet number n (the number the game gave us in
         // event 1 / 3, see OnEvent1), ENDM ends the script. The game then releases our OLE object.
         char macro[96];
-        wsprintf(macro, "inst,app: quit %d,endm", m_quitCode);
-        SendMacro(macro);
+        int n = _snprintf(macro, sizeof(macro), "inst,app: quit %d,endm", (int)m_quitCode);
+        if (n >= 0 && n < (int)sizeof(macro)) {
+            macro[sizeof(macro) - 1] = '\0';
+            SendMacro(macro);
+        }
     } else {
         // No game: close help and post the "exit application" command to ourselves.
         WinHelp(0, HELP_QUIT);
@@ -331,22 +350,27 @@ BOOL CPropSheet::OnInitDialog()
     else
         after = &wndTopMost;
 
-    // Only pushed back from the right / bottom edge; a negative saved position is not corrected
-    // (an ORIGINAL QUIRK, see the file header).
-    if (maxX < pos.x)
+    // Clamp saved position to stay on screen (both edges).
+    if (maxX < 0)
+        maxX = 0;
+    if (maxY < 0)
+        maxY = 0;
+    if (pos.x < 0)
+        pos.x = 0;
+    else if (maxX < pos.x)
         pos.x = maxX;
-    if (maxY < pos.y)
+    if (pos.y < 0)
+        pos.y = 0;
+    else if (maxY < pos.y)
         pos.y = maxY;
 
     SetWindowPos(after, pos.x, pos.y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
 
-    // REVIEW-BUG R-OWN-01: the timer is started with the OLD value of m_timerId (post-increment), but
-    // OnTimer and OnDestroy compare / kill the NEW value. The ids never match, so OnTimer never calls
-    // g_soundManager->Update(): delayed sounds would never start, fades would never progress and
-    // finished one-off sounds would never free their slots. In this kit the only sound is the looping
-    // music, played with Play and stopped without a fade, so nothing audible is lost; the shared code
-    // is broken all the same. (m_timerId is also never initialised: see the header.)
-    m_timer = SetTimer(m_timerId++, 90, NULL);
+    // Fix R-OWN-01: use timer id 2 (so COwnerSheet's startup timer id 1 does not collide) and
+    // store the actual returned timer id in both m_timer and m_timerId.
+    UINT tid = SetTimer(2, 90, NULL);
+    m_timer = tid;
+    m_timerId = tid;
     return FALSE;
 }
 
@@ -358,11 +382,11 @@ void CPropSheet::OnPaint()
 }
 
 // WM_TIMER: on our own timer, let the sound manager do its periodic work (queued sounds, fades,
-// freeing finished sounds). See R-OWN-01: in practice the ids never match.
+// freeing finished sounds).
 // 0x00406130
 void CPropSheet::OnTimer(UINT nIDEvent)
 {
-    if (nIDEvent == m_timerId)
+    if (m_timerId != 0 && nIDEvent == m_timerId && g_soundManager != NULL)
         g_soundManager->Update();
     Default();
 }
@@ -445,20 +469,22 @@ void CPropSheet::QueryName()
 CString CPropSheet::GetMainDirectory()
 {
     CRegistryHandler registry;
-    char path[96];
-    const char* lpsz;
+    char path[MAX_PATH];
+    memset(path, 0, sizeof(path));
+    const char* lpsz = "C:\\";
 
-    if (!registry.Open("Gameware Development", "Creatures 1", "1.0"))
+    if (registry.Open("Gameware Development", "Creatures 1", "1.0"))
     {
-        lpsz = "";
-    }
-    else
-    {
-        // (An empty string written in an odd way: the first byte is the terminator of "".)
-        path[0] = ""[0];
-        memset(&path[1], 0, sizeof(path) - 1);
-        registry.GetString(TRUE, "Main Directory", path, sizeof(path), "C:\\");
-        lpsz = path;
+        if (registry.Query(TRUE, "Main Directory", (BYTE*)path, sizeof(path) - 1) && path[0] != '\0')
+        {
+            path[sizeof(path) - 1] = '\0';
+            lpsz = path;
+        }
+        else if (registry.Query(FALSE, "Main Directory", (BYTE*)path, sizeof(path) - 1) && path[0] != '\0')
+        {
+            path[sizeof(path) - 1] = '\0';
+            lpsz = path;
+        }
     }
     return CString(lpsz);
 }
@@ -534,9 +560,12 @@ void CPropSheet::EnableAutoPause(BOOL enable)
 // 0x004065c0
 BOOL CPropSheet::LoadScript(LONG macro, LPCSTR text)
 {
-    // No length check: fine for the short constant scripts used, a long one would overflow the
-    // 4 KB buffer.
-    strcpy(m_buffer, text);
+    if (m_buffer == NULL || text == NULL)
+        return FALSE;
+    size_t len = strlen(text);
+    if (len >= 0x1000)
+        return FALSE;
+    memcpy(m_buffer, text, len + 1);
 
     VARIANT macroVar;
     VARIANT scriptVar;
@@ -558,43 +587,17 @@ BOOL CPropSheet::LoadScript(LONG macro, LPCSTR text)
 // 0x00406650
 BOOL CPropSheet::SendMacro(LPCSTR script)
 {
+    if (m_buffer == NULL || script == NULL)
+        return FALSE;
+    size_t len = strlen(script);
+    if (len >= 0x1000)
+        return FALSE;
+
     LONG macro = InitMacro(0, 0);
     if (macro == 0)
         return FALSE;
 
-    // The loops below are an inlined strlen + memcpy, as the compiler wrote them: the first loop
-    // counts down from 0xffffffff while scanning to the terminator, so ~count is the length
-    // including the '\0'; then the bytes are copied four at a time, and the 0..3 leftovers one by one.
-    const char* scan = script;
-    const char* end;
-    UINT count = 0xffffffff;
-    char ch;
-    do
-    {
-        end = scan;
-        if (count == 0)
-            break;
-        count--;
-        end = scan + 1;
-        ch = *scan;
-        scan = end;
-    } while (ch != '\0');
-
-    count = ~count;
-    const char* src = end - count;
-    char* dst = m_buffer;
-    for (UINT words = count >> 2; words != 0; words--)
-    {
-        *(DWORD*)dst = *(const DWORD*)src;
-        src += 4;
-        dst += 4;
-    }
-    for (count = count & 3; count != 0; count--)
-    {
-        *dst = *src;
-        src++;
-        dst++;
-    }
+    memcpy(m_buffer, script, len + 1);
 
     VARIANT macroVar;
     VARIANT scriptVar;
@@ -704,25 +707,18 @@ BOOL CPropSheet::OnEvent2(BYTE* data, VARIANT* argument)
             return TRUE;
         if (m_paused == 0)
         {
-            // REVIEW-BUG R-OWN-09: the music is only stopped (OnPause) when the window is not
-            // minimized, but on un-pause it is always restarted (OnResume) if the window is visible
-            // then. If the game is paused while the kit is minimized and un-paused after the kit was
-            // restored, PlayMusic starts a second copy of the looping music while the first is still
-            // playing; m_music then only remembers the second, so the first copy can never be
-            // stopped (it plays on, layered, until the kit closes).
-            if (!::IsIconic(m_hWnd))
-            {
-                OnPauseChange();
-                OnPause();
-            }
+            // Fix R-OWN-09: always pause the pages and stop the music even when minimized so
+            // un-pausing after restoring cannot start a duplicate layered looping music track.
+            OnPauseChange();
+            OnPause();
             ShowPausedTitle();
             m_paused = TRUE;
             return TRUE;
         }
+        OnPauseChange();
+        OnResume();
         if (!::IsIconic(m_hWnd))
         {
-            OnPauseChange();
-            OnResume();
             ShowTitle();
         }
         m_paused = FALSE;
@@ -754,9 +750,8 @@ LRESULT CPropSheet::WindowProc(UINT message, WPARAM wParam, LPARAM lParam)
                 m_ignoreActivate = FALSE;
             }
         }
-        // (WM_CONTEXTMENU is tested twice: an ORIGINAL QUIRK, see the file header.)
         if ((message == WM_LBUTTONDOWN || message == WM_CONTEXTMENU || message == WM_SYSCOMMAND ||
-             message == WM_MOUSEACTIVATE || message == WM_CONTEXTMENU ||
+             message == WM_MOUSEACTIVATE ||
              (message == WM_ACTIVATE && wParam == WA_CLICKACTIVE) || message == WM_MOUSEMOVE) &&
             m_activatePaused)
         {

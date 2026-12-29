@@ -137,18 +137,26 @@ HDDEDATA DdeServer::Callback(UINT type, UINT format, HCONV hconv, HSZ hsz1, HSZ 
     case XTYP_DISCONNECT:
         Disconnect(hconv);
         return NULL;
-    case XTYP_REQUEST:  // hsz2 the item
-        return FindConversation(hconv)->Request(hsz2);
+    case XTYP_REQUEST: {  // hsz2 the item
+        DdeConversation* conv = FindConversation(hconv);
+        return (conv != NULL) ? conv->Request(hsz2) : NULL;
+    }
     // F14 (2026-12-20, xpvalidate NOTES.md): the hook names Poke / Execute are the other way round from the DDE
     // transactions. The original sends XTYP_POKE (0x4090) to 0x0042f590 (sets the script only: a later XTYP_REQUEST
     // runs it into a buffer) and XTYP_EXECUTE (0x4050) to 0x0042f560 (sets and starts it as a running macro):
     // 0x0042efda-0x0042efeb `call 0x42f560` for 0x4050, 0x0042eff8-0x0042f009 `call 0x42f590` for 0x4090.
-    case XTYP_POKE:
-        FindConversation(hconv)->Execute(data);
+    case XTYP_POKE: {
+        DdeConversation* conv = FindConversation(hconv);
+        if (conv != NULL)
+            conv->Execute(data);
         return (HDDEDATA)DDE_FACK;
-    case XTYP_EXECUTE:
-        FindConversation(hconv)->Poke(data);
+    }
+    case XTYP_EXECUTE: {
+        DdeConversation* conv = FindConversation(hconv);
+        if (conv != NULL)
+            conv->Poke(data);
         return (HDDEDATA)DDE_FACK;
+    }
     case XTYP_ADVSTART:
     case XTYP_ADVREQ:
     case XTYP_ADVDATA:
@@ -278,12 +286,16 @@ HDDEDATA DdeTopic::RunMacro(Macro* macro)
 // "BrainActivity" item: asks the brain of the script's target creature (TARG) for
 // a text dump, with the script variables VAR0 and VAR1 as parameters (which part of
 // the brain; used by the Science kit's brain views). Up to 9000 bytes.
-// REVIEW-BUG R-GE-21: m_targ is not checked. If the stored script left TARG unset
-// (NULL) or pointing at an object that is not a creature, m_brain is read from the
-// wrong place and the game crashes.
+// FIXED (R-GE-21): verify macro, m_targ, creature family (0x04000000), and m_brain
+// before querying brain activity.
 // 0x0042f370
 HDDEDATA DdeTopic::BrainActivity(Macro* macro)
 {
+    if (macro == NULL || macro->m_targ == NULL ||
+        (macro->m_targ->m_classifier & 0xff000000) != 0x04000000 ||
+        ((Creature*)macro->m_targ)->m_brain == NULL) {
+        return MakeData((BYTE*)"", 1);
+    }
     char text[0x2328];
     int length = ((Creature*)macro->m_targ)->m_brain->Query(text, macro->m_vars[0], macro->m_vars[1]);
     return MakeData((BYTE*)text, length);
@@ -301,38 +313,39 @@ HDDEDATA DdeTopic::BrainWiring(Macro* macro)
 // bytes, rooms, climate, the selected creature's current action, its action boost,
 // its target object (as a raw address), and the smoothed idle count (a CPU speed
 // measure).
-// REVIEW-BUG R-GE-20: g_pointer (the selected creature) is not checked. With no
-// creature selected, the three creature fields read through a NULL pointer and the
-// game crashes when a program asks for SysInfo.
+// FIXED (R-GE-20): guard g_pointer (and g_mapData) against NULL before reading fields,
+// and use bounded _snprintf instead of sprintf.
 // 0x0042f3d0
 HDDEDATA DdeTopic::SysInfo(Macro* macro)
 {
-    // The call to FUN_00431710 at 0x42f3d5 is the compiler's __chkstk stack
-    // probe, emitted because text[] is 0x1000 bytes. It is generated, so no
-    // explicit call is written here.
     char text[0x1000];
     Creature* creature = (Creature*)g_pointer;
 
-    // GetSize() inlines to a load of m_nSize (+8 of each array global):
-    // g_objects 0x43aab8 -> 0x43aac0, g_entityList 0x43b068 -> 0x43b070,
-    // g_creatures 0x43b088 -> 0x43b090, g_galleries 0x43c310 -> 0x43c318.
-    // m_action (+0x833) is signed char (sign-extended in the binary);
-    // m_actionBoost (+0x834) and m_target (+0x7e6) follow the packed layout.
-    int length = sprintf(text, "%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|",
-                         g_objects.GetSize(),
-                         g_entityList.GetSize(),
-                         g_creatures.GetSize(),
-                         g_scriptCount,
-                         g_macroCount,
-                         g_galleries.GetSize(),
-                         g_cachedImages,
-                         g_cachedBytes,
-                         g_mapData->m_roomCount,
-                         g_mapData->m_climate,
-                         (int)(signed char)creature->m_action,
-                         (int)(signed char)creature->m_actionBoost,
-                         (int)(INT_PTR)creature->m_target,
-                         g_idleAverage);
+    int roomCount = (g_mapData != NULL) ? g_mapData->m_roomCount : 0;
+    int climate = (g_mapData != NULL) ? g_mapData->m_climate : 0;
+    int action = (creature != NULL) ? (int)(signed char)creature->m_action : 0;
+    int actionBoost = (creature != NULL) ? (int)(signed char)creature->m_actionBoost : 0;
+    int target = (creature != NULL) ? (int)(INT_PTR)creature->m_target : 0;
+
+    int length = _snprintf(text, sizeof(text), "%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|",
+                           g_objects.GetSize(),
+                           g_entityList.GetSize(),
+                           g_creatures.GetSize(),
+                           g_scriptCount,
+                           g_macroCount,
+                           g_galleries.GetSize(),
+                           (int)g_cachedImages,
+                           (int)g_cachedBytes,
+                           roomCount,
+                           climate,
+                           action,
+                           actionBoost,
+                           target,
+                           g_idleAverage);
+    if (length < 0 || length >= (int)sizeof(text)) {
+        text[sizeof(text) - 1] = '\0';
+        length = (int)strlen(text);
+    }
     return MakeData((BYTE*)text, length + 1);
 }
 
@@ -366,8 +379,10 @@ DdeConversation::~DdeConversation()
 void DdeConversation::Poke(HDDEDATA data)
 {
     char* text = (char*)DdeAccessData(data, NULL);
-    m_macro->SetScript(text);
-    m_macro->Start();
+    if (text != NULL) {
+        m_macro->SetScript(text);
+        m_macro->Start();
+    }
     DdeUnaccessData(data);
 }
 
@@ -377,18 +392,19 @@ void DdeConversation::Poke(HDDEDATA data)
 void DdeConversation::Execute(HDDEDATA data)
 {
     char* text = (char*)DdeAccessData(data, NULL);
-    m_macro->SetScript(text);
+    if (text != NULL)
+        m_macro->SetScript(text);
     DdeUnaccessData(data);
 }
 
 // Answers a request by calling the handler of the requested item.
-// REVIEW-BUG R-GE-19: FindTopic returns NULL for an item name that is not one of the
-// four, and the handler is then called through a NULL object. Any program that
-// requests an unknown item crashes the game.
+// FIXED (R-GE-19): return NULL if FindTopic finds no matching item.
 // 0x0042f5c0
 HDDEDATA DdeConversation::Request(HSZ item)
 {
     Macro* macro = m_macro;
     DdeTopic* topic = g_ddeServer.FindTopic(item);
+    if (topic == NULL)
+        return NULL;
     return (topic->*topic->m_handler)(macro);
 }

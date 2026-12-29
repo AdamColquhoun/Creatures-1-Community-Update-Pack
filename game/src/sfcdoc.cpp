@@ -402,10 +402,12 @@ SFCDoc::~SFCDoc()
 BOOL SFCDoc::SaveObjectPicture(BYTE width, BYTE height, Object* object, LPCSTR path)
 {
     CWinBMP bitmap;
-    // REVIEW-BUG R-GD-01: if object is NULL and no creature is selected (g_pointer NULL), the next
-    // line calls GetRect through a NULL pointer and the game crashes.
+    // FIXED (R-GD-01): guard against NULL object / g_pointer / view.
     if (object == NULL) {
         object = g_pointer;
+    }
+    if (object == NULL || g_view == NULL || g_view->m_worldWnd == NULL) {
+        return FALSE;
     }
     RECT rect;
     object->GetRect(&rect);
@@ -432,9 +434,10 @@ BOOL SFCDoc::SaveObjectPicture(BYTE width, BYTE height, Object* object, LPCSTR p
 // 0x004037b0
 void SFCDoc::SelectPopulation(int index)
 {
-    // REVIEW-BUG R-GD-02: no check that index < g_population.GetSize(). UpdatePopulation (below)
-    // returns early for such an index without disabling the menu item, so a menu slot that is still
-    // shown after the population shrank could read past the end of the array.
+    // FIXED (R-GD-02): bounds-check index against g_population before indexing m_pData.
+    if (index < 0 || index >= g_population.GetSize()) {
+        return;
+    }
     SelectCreature((Object*)g_population.m_pData[index], TRUE);
     g_view->FollowSelection();
 }
@@ -444,7 +447,10 @@ void SFCDoc::SelectPopulation(int index)
 // 0x004037e0
 void SFCDoc::UpdatePopulation(CCmdUI* pCmdUI, int index)
 {
-    if (index >= g_population.GetSize()) {
+    // FIXED (R-GD-02): disable and uncheck out-of-range menu entries.
+    if (index < 0 || index >= g_population.GetSize()) {
+        pCmdUI->Enable(FALSE);
+        pCmdUI->SetCheck(FALSE);
         return;
     }
     Object* creature = (Object*)g_population[index];
@@ -624,6 +630,8 @@ void SFCDoc::OnUpdateCreature12(CCmdUI* pCmdUI)
 // 0x004042e0
 void SFCDoc::GoToFavourite(int index)
 {
+    if (index < 0 || index >= m_favouriteCount)
+        return;
     g_view->SuspendFollowing(TRUE);
     g_view->m_worldWnd->ScrollTo(m_favourites[index].m_x, m_favourites[index].m_y);
 }
@@ -794,9 +802,7 @@ void SFCDoc::OnUpdate59395(CCmdUI* pCmdUI)
 // 0x00404520
 void SFCDoc::OnUpdateImport(CCmdUI* pCmdUI)
 {
-    // REVIEW-QUIRK R-GD-03: the limit here is 8 creatures (size <= 7), but the Creatures menu has
-    // 13 slots and nothing else stops the population from growing past 8 by breeding or hatching.
-    // ImportCreature itself does not re-check the limit.
+    // KEPT (R-GD-03): intentionally matches the Hatchery applet limit (0x8086: g_population.m_nSize <= 7).
     pCmdUI->Enable(!g_0043a15c && g_population.m_nSize <= 7);
 }
 
@@ -895,8 +901,9 @@ void SFCDoc::OnUpdateRemoveFavourite(CCmdUI* pCmdUI)
 // 0x00402ef0
 void SFCDoc::OnWhichNorn(UINT nID)
 {
-    // REVIEW-QUIRK R-GD-04: no check that a creature is selected; with none, the script is fired
-    // with a NULL owner (OnUpdateWhichNorn only checks the pause flag). Macro::Fire then decides.
+    // FIXED (R-GD-04): do not fire the script with a NULL owner when no creature is selected.
+    if (g_pointer == NULL)
+        return;
     Macro::Fire((Object*)g_pointer, (Object*)g_pointer, nID + 0xff8f, TRUE);
 }
 
@@ -938,8 +945,9 @@ void SFCDoc::OnEuthanasia()
 void SFCDoc::OnInfect()
 {
     Creature* creature = (Creature*)g_pointer;
-    // REVIEW-BUG R-GD-05: g_pointer is not checked; with no creature selected, Infect reads
-    // creature->m_bacterium through a NULL pointer. OnUpdateInfect only checks the pause flag.
+    // FIXED (R-GD-05): guard g_pointer and g_mapData against NULL.
+    if (creature == NULL || g_mapData == NULL)
+        return;
     g_mapData->m_bacteria[rand() % 100].Infect(creature);
 }
 
@@ -1050,16 +1058,19 @@ BOOL SFCDoc::AddFavourite(LPCSTR name, int x, int y)
     UINT ids[12] = { 0x8053, 0x8054, 0x8055, 0x8056, 0x8057, 0x8058,
                      0x8059, 0x805a, 0x805b, 0x805c, 0x805d, 0x805e };
 
-    if (m_favouriteCount == 6)
+    if (m_favouriteCount < 0 || m_favouriteCount >= 6)
+        return FALSE;
+
+    // FIXED (R-GD-06): guard GetFavouriteMenu() against NULL.
+    CMenu* menu = GetFavouriteMenu();
+    if (menu == NULL)
         return FALSE;
 
     m_favourites[m_favouriteCount].m_name = name;
     m_favourites[m_favouriteCount].m_x = (WORD)x;
     m_favourites[m_favouriteCount].m_y = (WORD)y;
 
-    // REVIEW-BUG R-GD-06: GetFavouriteMenu() can return NULL (menu not found), and its m_hMenu is
-    // then read through a NULL pointer. The same applies in RemoveFavourite below.
-    if (!::AppendMenuA(GetFavouriteMenu()->m_hMenu, MF_STRING, ids[m_favouriteCount], name))
+    if (!::AppendMenuA(menu->m_hMenu, MF_STRING, ids[m_favouriteCount], name))
     {
         m_favourites[m_favouriteCount].m_name = "";
         return FALSE;
@@ -1077,7 +1088,12 @@ void SFCDoc::RemoveFavourite(int index)
     UINT ids[12] = { 0x8053, 0x8054, 0x8055, 0x8056, 0x8057, 0x8058,
                      0x8059, 0x805a, 0x805b, 0x805c, 0x805d, 0x805e };
 
+    // FIXED (R-GD-06): guard GetFavouriteMenu() and index bounds.
+    if (index < 0 || index >= m_favouriteCount)
+        return;
     CMenu* menu = GetFavouriteMenu();
+    if (menu == NULL)
+        return;
     m_favouriteCount--;
 
     if (index < m_favouriteCount)
@@ -1117,12 +1133,15 @@ void SFCDoc::BuildFavouriteMenu()
                      0x8059, 0x805a, 0x805b, 0x805c, 0x805d, 0x805e };
 
     CMenu* menu = GetFavouriteMenu();
-    if (menu == NULL && m_favouriteCount > 0)
+    if (menu == NULL)
     {
-        AfxMessageBox("Creatures cannot locate the FavouritePlaces menu.\n", MB_ICONEXCLAMATION, 0);
-        // REVIEW-QUIRK R-GD-07: in the original exit() never returned. In this reconstruction the call
-        // is an empty stub, so execution carries on and the loop below uses the NULL menu pointer.
-        Exit_004ead0c(1);
+        if (m_favouriteCount > 0)
+        {
+            AfxMessageBox("Creatures cannot locate the FavouritePlaces menu.\n", MB_ICONEXCLAMATION, 0);
+            // FIXED (R-GD-07): return if Exit_004ead0c returns so the NULL menu is not dereferenced.
+            Exit_004ead0c(1);
+        }
+        return;
     }
 
     int i = 0;
@@ -1360,11 +1379,9 @@ void SFCDoc::RunBrains()
         } while (i < g_creatures.m_nSize);
     }
 
-    // REVIEW-BUG R-GD-08: the slot counts 0,1,2,3,4 and only then wraps (5 values) while the stride
-    // is 4. Slot 4 repeats creatures 4, 8, 12, ... which slot 0 already ran, so over each 5-tick cycle
-    // the creatures at index 4, 8, 12 think twice, the others once, and creature 0 once. Brain speed
-    // therefore depends on a creature's position in g_creatures. (The intended wrap was probably 3.)
-    bool wrap = g_brainSlot == 4;
+    // FIXED (R-GD-08): wrap g_brainSlot at 3 (cycle 0,1,2,3) to match the stride of 4, so every
+    // creature runs its brain exactly once per 4 ticks regardless of its index in g_creatures.
+    bool wrap = g_brainSlot >= 3;
     g_brainSlot = g_brainSlot + 1;
     if (wrap)
         g_brainSlot = 0;
@@ -1646,10 +1663,9 @@ void SFCDoc::On59394()
     {
         CString text;
         g_toolBar->GetSpeechText(text);
-        // REVIEW-BUG R-GD-09: the speech combo box has no length limit, and wsprintf copies the whole
-        // text into a 128-byte buffer. Typing more than 127 characters overflows the stack buffer.
+        // FIXED (R-GD-09): bound speech text copy to the 128-byte buffer (always NUL-terminated).
         char buf[128];
-        wsprintf(buf, "%s", (LPCSTR)text);
+        lstrcpynA(buf, (LPCSTR)text, sizeof(buf));
         g_pointerTool->SetTextNoHistory(buf);
         g_nextStatusTick = g_tickCount + 10;
     }
@@ -1710,21 +1726,15 @@ void SFCDoc::CopyFiles(LPCSTR from, LPCSTR to, LPCSTR pattern)
         CString target(to);
         target += found.cFileName;
 
-        TRY
-        // REVIEW-QUIRK R-GD-10: ::CopyFile is a plain Windows call and never throws a CFileException,
-        // so this CATCH block is dead code: a failed copy (full disk, missing folder) goes unnoticed.
+        // FIXED (R-GD-10): check ::CopyFile's BOOL return value directly (it never throws).
+        if (!::CopyFile(source, target, FALSE))
         {
-            ::CopyFile(source, target, FALSE);
-        }
-        CATCH(CFileException, e)
-        {
-            CString message("Copying");
+            CString message("Copying ");
             message += source;
             message += " to ";
             message += target;
             AfxMessageBox(message, 0, 0);
         }
-        END_CATCH
     } while (::FindNextFile(find, &found));
 
     ::FindClose(find);
@@ -1785,7 +1795,8 @@ void SFCDoc::RotateBackup()
 // 0x00404b80
 void SFCDoc::AutoSave()
 {
-    if (g_app->m_privileges)
+    // Skip auto-save only in blank-world authoring mode (2); keep active in Developer Mode 1.
+    if (g_app->m_privileges == 2)
         return;
 
     NotifyApplets(2, 9, 0, 0);
@@ -1803,9 +1814,7 @@ void SFCDoc::AutoSave()
 
     ((CWinApp*)g_app)->DoWaitCursor(1);
 
-    // REVIEW-QUIRK R-GD-11: OnSaveDocument (below) also calls RotateBackup, so the rotation is done
-    // twice in a row here; the second copy is redundant but harmless.
-    RotateBackup();
+    // FIXED (R-GD-11): removed redundant RotateBackup() call (OnSaveDocument already calls it).
     if (OnSaveDocument(g_app->m_worldPath))
         SaveTempBackup();
 
@@ -1828,120 +1837,39 @@ void SFCDoc::OnWeb()
     char message[1024];
     char url[1024];
     char directory[264];
-    char c;
-    char* dst;
-    const char* src;
-    const char* scan;
-    const char* end;
-    unsigned int count;
-    unsigned int n;
-    int icount;
 
     // HKEY_..\Software\Gameware Development\Creatures 1\1.0, value "Main Directory".
     CRegistry registry("Gameware Development", "Creatures 1", "1.0");
-
+    directory[0] = '\0';
     registry.GetString(TRUE, "Main Directory", directory, 260, "");
+    directory[260] = '\0';
 
-    // The three blocks below are strcpy, strcat and strlen as the compiler expanded them inline.
-    // The count = 0xffffffff / ~count pattern is the "repne scasb" string-length idiom.
-    // strcpy(url, directory)
-    count = 0xffffffff;
-    scan = directory;
-    do {
-        end = scan;
-        if (count == 0) break;
-        count = count - 1;
-        end = scan + 1;
-        c = *scan;
-        scan = end;
-    } while (c != '\0');
-    count = ~count;
-    src = end - count;
-    dst = url;
-    for (n = count >> 2; n != 0; n = n - 1) {
-        *(DWORD*)dst = *(const DWORD*)src;
-        src = src + 4;
-        dst = dst + 4;
+    // FIXED (R-GD-12): strip trailing backslash only if present and build url with bounded _snprintf.
+    size_t len = strlen(directory);
+    if (len > 0 && directory[len - 1] == '\\') {
+        directory[--len] = '\0';
     }
-    for (n = count & 3; n != 0; n = n - 1) {
-        *dst = *src;
-        src = src + 1;
-        dst = dst + 1;
-    }
+    if (len == 0)
+        return;
 
-    // strcat(url, "\\webpage.url")
-    count = 0xffffffff;
-    scan = "\\webpage.url";
-    do {
-        end = scan;
-        if (count == 0) break;
-        count = count - 1;
-        end = scan + 1;
-        c = *scan;
-        scan = end;
-    } while (c != '\0');
-    count = ~count;
-    icount = -1;
-    scan = url;
-    const char* urlEnd;
-    do {
-        urlEnd = scan;
-        if (icount == 0) break;
-        icount = icount - 1;
-        urlEnd = scan + 1;
-        c = *scan;
-        scan = urlEnd;
-    } while (c != '\0');
-    src = end - count;
-    dst = (char*)(urlEnd - 1);
-    for (n = count >> 2; n != 0; n = n - 1) {
-        *(DWORD*)dst = *(const DWORD*)src;
-        src = src + 4;
-        dst = dst + 4;
-    }
-    for (n = count & 3; n != 0; n = n - 1) {
-        *dst = *src;
-        src = src + 1;
-        dst = dst + 1;
-    }
+    int nUrl = _snprintf(url, sizeof(url), "%s\\webpage.url", directory);
+    if (nUrl < 0 || nUrl >= (int)sizeof(url))
+        return;
+    url[sizeof(url) - 1] = '\0';
 
-    // strlen(directory)
-    count = 0xffffffff;
-    scan = directory;
-    do {
-        if (count == 0) break;
-        count = count - 1;
-        c = *scan;
-        scan = scan + 1;
-    } while (c != '\0');
-
-    // Drop the last character of the folder (expected to be a trailing backslash) to give the
-    // working directory. ShellExecute returns a value of 32 or less on failure (0x21 = 33).
-    // REVIEW-QUIRK R-GD-12: the last character is cut off whether or not it is a backslash, so a
-    // registry value without a trailing backslash gives a wrong working folder (and url then holds
-    // "folder\webpage.url" while a value with the backslash gives "folder\\webpage.url"; Windows
-    // accepts both).
-    if (0 < (int)(~count - 1))
+    if ((int)(INT_PTR)::ShellExecute(NULL, "open", url, NULL, directory, SW_SHOWNORMAL) < 0x21)
     {
-        directory[~count - 2] = '\0';
-        if ((int)(INT_PTR)::ShellExecute(NULL, "open", url, NULL, directory, SW_SHOWNORMAL) < 0x21)
-        {
-            sprintf(message, "%s", url);
-            ::MessageBox(NULL, message, "Oops", MB_OK);
-        }
+        _snprintf(message, sizeof(message), "%s", url);
+        message[sizeof(message) - 1] = '\0';
+        ::MessageBox(NULL, message, "Oops", MB_OK);
     }
 }
 
 // ---- stage C1a: the CDocument overrides ----
 
 // Empties the world before a new one is created or loaded: closes the creature dialog, deletes
-// every object and every piece of scenery, the map, the sprite galleries and all scripts, and
-// clears the global lists and pointers.
-// QUIRK-7 (candidate, not reproduced; xpvalidate NOTES-data.md): the message queues (g_messages /
-// g_delayedMessages) are NOT emptied here, and deleting an object does not purge its messages (only
-// Creature::Kill calls PurgeMessages). A message queued for a non-creature object can therefore survive a
-// world switch and be delivered to freed memory: the original crashed once this way on real XP (access
-// violation in Object::HandleMessage under CMainFrame::OnTimer, a few seconds after File > Open).
+// every object and every piece of scenery, the map, the sprite galleries and all scripts, clears
+// the message / delayed-message / stimulus queues (QUIRK-7), and clears the global lists and pointers.
 // 0x00401f60
 void SFCDoc::DeleteContents()
 {
@@ -1954,23 +1882,36 @@ void SFCDoc::DeleteContents()
 
     // Deleting an object removes it from g_objects (its destructor does that), so element 0 is
     // always a new object until the list is empty.
-    // REVIEW-QUIRK R-GD-13: if an entry were ever NULL, it is never removed and this loop (and the
-    // scenery loop below) would spin for ever.
+    // FIXED (R-GD-13): remove NULL entries instead of spinning forever.
     while (g_objects.m_nSize != 0) {
         if (g_objects.m_pData[0] != NULL)
             delete g_objects.m_pData[0];
+        else
+            g_objects.RemoveAt(0, 1);
     }
 
     while (g_sceneryList.m_nSize != 0) {
         if (g_sceneryList.m_pData[0] != NULL)
             delete g_sceneryList.m_pData[0];
+        else
+            g_sceneryList.RemoveAt(0, 1);
     }
 
-    // REVIEW-QUIRK R-GD-14: g_mapData is deleted but not set to NULL here; it dangles until the next
-    // OnNewDocument / Serialize replaces it. Anything touching the map in between would use freed
-    // memory.
-    if (g_mapData != NULL)
+    // FIXED (R-GD-14): clear g_mapData after deletion so it cannot dangle.
+    if (g_mapData != NULL) {
         delete g_mapData;
+        g_mapData = NULL;
+    }
+
+    // FIXED (QUIRK-7): empty message, delayed-message, and stimulus queues so queued entries for
+    // non-creature objects cannot survive a world switch and hit freed memory.
+    g_messageHead = g_messages;
+    g_messageTail = g_messages;
+    g_delayedMessageCount = 0;
+    for (int i = 0; i < 40; i++)
+        g_delayedMessages[i].m_delay = 0;
+    g_stimulusHead = g_stimulusQueue;
+    g_stimulusTail = g_stimulusQueue;
 
     CGallery::FreeAll();
     Macro::KillAll();
@@ -2003,10 +1944,9 @@ void SFCDoc::OnCloseDocument()
         g_creatureDialog = NULL;
     }
 
-    if (g_app->m_privileges == 0)
+    // Save world on close except in blank-world authoring mode (2); keep active in Developer Mode 1.
+    if (g_app->m_privileges != 2)
     {
-        // Because OnSaveDocument returns TRUE even when the save failed (see R-GD-15), this error
-        // message never actually appears.
         if (!OnSaveDocument(g_app->m_worldPath))
             AfxMessageBox(0xef24, MB_OK, (UINT)-1);
     }
@@ -2043,23 +1983,33 @@ BOOL SFCDoc::OnOpenDocument(LPCSTR path)
     StopWorldTimer();
     g_view->m_worldWnd->m_ready = FALSE;
 
-    // REVIEW-QUIRK R-GD-16: on either failure the function returns with the world timer stopped and
-    // m_ready still FALSE, i.e. it does not undo its own set-up. Harmless in practice: File / Open
-    // (SFCApp::OnFileOpen) restarts the timer, the next repaint sets m_ready again, and a failure at
-    // start-up ends the program anyway.
-    if (!CDocument::OnOpenDocument(path))
+    // KEPT (R-GD-16): on failure the timer remains stopped and m_ready stays FALSE so Tick() does
+    // not touch a half-loaded world or NULL g_mapData. Synchronize g_0043a15c so pause state matches.
+    if (!CDocument::OnOpenDocument(path)) {
+        g_0043a15c = 1;
+        if (g_toolBar != NULL)
+            InvalidateRect(g_toolBar->m_hWnd, NULL, FALSE);
         return FALSE;
+    }
 
-    if (!LoadPalettes())
+    if (!LoadPalettes()) {
+        g_0043a15c = 1;
+        if (g_toolBar != NULL)
+            InvalidateRect(g_toolBar->m_hWnd, NULL, FALSE);
         return FALSE;
+    }
 
     SaveTempBackup();
     CGallery::InitAll();
     g_eventBar->UpdatePanes();
     g_eventBar->UpdateFigures();
+    // FIXED (QUIRK-8): clear paused flag when starting the timer for the newly loaded world.
+    g_0043a15c = 0;
     StartWorldTimer();
     g_view->m_worldWnd->m_ready = TRUE;
     g_mainFrame->UpdateTitle();
+    if (g_toolBar != NULL)
+        InvalidateRect(g_toolBar->m_hWnd, NULL, FALSE);
     return TRUE;
 }
 
@@ -2121,28 +2071,33 @@ BOOL SFCDoc::OnSaveDocument(LPCSTR path)
         g_deadObjects.RemoveAt(i, 1);
     }
     END_CATCH
-    if (g_app->m_privileges) {
+    // Blank tick clock and favourites 1..5 only in authoring mode (2); keep them in Developer Mode 1.
+    if (g_app->m_privileges == 2) {
         g_tickCount = 0;
-        // REVIEW-QUIRK R-GD-17: the names are blanked but m_favouriteCount and the Favourite Places
-        // menu are not updated, so in the current session the menu still lists the places.
-        for (int k = 1; k < 6; k++)
+        // FIXED (R-GD-17): reset m_favouriteCount and remove cleared entries from the favourites menu.
+        CMenu* favMenu = GetFavouriteMenu();
+        const UINT ids[6] = { 0x8053, 0x8054, 0x8055, 0x8056, 0x8057, 0x8058 };
+        for (int k = 1; k < 6; k++) {
             m_favourites[k].m_name = "";
+            if (favMenu != NULL)
+                ::RemoveMenu(favMenu->m_hMenu, ids[k], MF_BYCOMMAND);
+        }
+        if (m_favouriteCount > 1)
+            m_favouriteCount = 1;
     }
     RotateBackup();
+    BOOL saved = FALSE;
     TRY
     {
-        // REVIEW-BUG R-GD-15: CDocument::OnSaveDocument catches its own exceptions and reports a
-        // failure by returning FALSE, but its result is ignored and TRUE is returned. A failed save
-        // (disk full, read-only file) is therefore reported as a success: OnCloseDocument shows no
-        // error and AutoSave copies the damaged file into TempBu\.
-        CDocument::OnSaveDocument(path);
+        // FIXED (R-GD-15): propagate the actual BOOL result of CDocument::OnSaveDocument(path).
+        saved = CDocument::OnSaveDocument(path);
     }
     CATCH(CException, e)
     {
         return FALSE;
     }
     END_CATCH
-    return TRUE;
+    return saved;
 }
 
 // ---- stage C2: a new world, saving and loading the world ----
@@ -2213,7 +2168,11 @@ BOOL SFCDoc::OnNewDocument()
             Macro::AddScript(0x4000032, "anim [232323230],sndv [Tckl]");
             Macro::AddScript(0x4000034, "anim [1710],sndv [Spnk]");
 
+            // FIXED (QUIRK-8): clear paused flag when starting the timer for the new world.
+            g_0043a15c = 0;
             StartWorldTimer();
+            if (g_toolBar != NULL)
+                InvalidateRect(g_toolBar->m_hWnd, NULL, FALSE);
             return TRUE;
         }
     }
@@ -2279,9 +2238,8 @@ void SFCDoc::Serialize(CArchive& ar)
     g_view->SuspendFollowing(TRUE);
     g_view->m_worldWnd->ScrollTo(x, y);
     // m_favouriteCount becomes 1 + the last slot with a name.
-    // REVIEW-QUIRK R-GD-18: m_favouriteCount is only ever raised here, never reset first (nor by
-    // DeleteContents), so loading a world with fewer favourites than the previous one in the same
-    // session keeps the larger count.
+    // FIXED (R-GD-18): reset m_favouriteCount before loading so it does not carry over.
+    m_favouriteCount = 0;
     for (int i = 0; i < 6; i++) {
         m_favourites[i].Serialize(ar);
         if (m_favourites[i].m_name != "")
@@ -2292,18 +2250,25 @@ void SFCDoc::Serialize(CArchive& ar)
     m_favourites[0].m_name.LoadString(0xef31);
     g_toolBar->Serialize(ar);
     ar >> count;
-    // REVIEW-BUG R-GD-19: count comes from the file and is not checked against the 320 slots of
-    // g_macros; a damaged world file writes past the end of the array. The same applies below to
-    // m_count94 and the 16-entry m_list54.
-    for (int i = count; i > 0; i--)
-        ar >> g_macros[g_macroCount++];
+    // FIXED (R-GD-19): bounds-check macro count against the 320 slots of g_macros.
+    if (count < 0)
+        count = 0;
+    for (int i = count; i > 0; i--) {
+        Macro* loaded = NULL;
+        ar >> loaded;
+        if (g_macroCount < 320 && loaded != NULL)
+            g_macros[g_macroCount++] = loaded;
+        else if (loaded != NULL)
+            delete loaded;
+    }
     UINT dead;
     ar >> dead;
     g_deadObjects.SetSize(dead);
     for (UINT i = 0; i < dead; i++) {
         ar >> (Object*&)g_deadObjects[i];
         // Dead objects are kept (other things may still refer to them) but never updated.
-        ((Object*)g_deadObjects[i])->m_alive = FALSE;
+        if (g_deadObjects[i] != NULL)
+            ((Object*)g_deadObjects[i])->m_alive = FALSE;
     }
     g_eventBar->Serialize(ar);
     // Now that everything is loaded and references are resolved, each object finishes setting up.
@@ -2311,9 +2276,18 @@ void SFCDoc::Serialize(CArchive& ar)
         ((Object*)g_objects[i])->HandleInitialise();
     m_score.Serialize(ar);
     ar >> g_tickCount;
-    ar >> m_count94;
-    for (int i = 0; i < m_count94; i++)
-        ar >> (DWORD&)m_list54[i];
+    // FIXED (R-GD-19): bounds-check queued applet notification count against m_list54[16].
+    int savedCount = 0;
+    ar >> savedCount;
+    if (savedCount < 0)
+        savedCount = 0;
+    m_count94 = 0;
+    for (int i = 0; i < savedCount; i++) {
+        DWORD item = 0;
+        ar >> item;
+        if (m_count94 < 16)
+            m_list54[m_count94++] = (void*)(DWORD_PTR)item;
+    }
     // m_movementStatus 1 means "carried by the mouse". If no object is in that state, send the
     // hand a pick-up message (type 4), which makes the hand itself follow the mouse again.
     BOOL held = FALSE;  // an object the mouse drives

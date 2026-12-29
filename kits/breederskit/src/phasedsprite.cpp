@@ -9,6 +9,7 @@
 // ~CObArray / ~CObject 0x00401300), 0x004074d7 / 0x004074ec (destructor: ~CObArray / ~CObject), 0x004077a6 (SerializeFrames: CObject::
 // operator delete on the new CSprite). The last function of this span, 0x0040c230 (a decimal-prefix parser), is Breeder's Kit CSprite's.
 #include <windows.h>
+#include <stdio.h>
 #include "phasedsprite.h"
 #include "sprite.h"
 
@@ -102,18 +103,32 @@ void CPhasedSprite::SerializeFrames(CArchive& ar, BYTE* pBits)
         {
             do
             {
-                ((CSprite*)m_frames[i])->SerializeBits(ar, NULL);
+                if (m_frames[i] != NULL)
+                    ((CSprite*)m_frames[i])->SerializeBits(ar, NULL);
                 i++;
             } while (i < m_frames.GetSize());
         }
     }
     else
     {
+        // Free any previously loaded frames before replacing the array.
+        for (int j = 0; j < m_frames.GetSize(); ++j)
+        {
+            CSprite* oldFrame = (CSprite*)m_frames[j];
+            if (oldFrame != NULL)
+            {
+                delete oldFrame;
+                m_frames[j] = NULL;
+            }
+        }
+
         if (ar.m_lpBufMax < ar.m_lpBufCur + sizeof(WORD))
             ar.FillBuffer((UINT)((ar.m_lpBufCur - ar.m_lpBufMax) + sizeof(WORD)));
         WORD count = *(WORD*)ar.m_lpBufCur;
         ar.m_lpBufCur += sizeof(WORD);
         m_frames.SetSize(count, 0);
+        for (int j = 0; j < count; ++j)
+            m_frames[j] = NULL;
 
         if (ar.m_lpBufMax < ar.m_lpBufCur + sizeof(DWORD))
             ar.FillBuffer((UINT)((ar.m_lpBufCur - ar.m_lpBufMax) + sizeof(DWORD)));
@@ -123,6 +138,7 @@ void CPhasedSprite::SerializeFrames(CArchive& ar, BYTE* pBits)
         if (m_pBits != NULL && m_bMyBits)
         {
             delete m_pBits;
+            m_pBits = NULL;
         }
 
         if (pBits == NULL)
@@ -140,19 +156,52 @@ void CPhasedSprite::SerializeFrames(CArchive& ar, BYTE* pBits)
 
         int i = 0;
         BYTE* p = m_pBits;
+        DWORD remaining = m_bitsSize;
         if (0 < m_frames.GetSize())
         {
             do
             {
-                // REVIEW-QUIRK R-BRK-20: the frames' total size read from the archive is trusted: nothing checks
-                // that the frames really fit in the m_bitsSize-byte block they are read into.
                 CSprite* pFrame = new CSprite;
                 if (pFrame == NULL)
                     break;
-                pFrame->SerializeBits(ar, p);
+
+                int hdr[2];
+                if (ar.Read(hdr, 2 * sizeof(int)) != 2 * sizeof(int))
+                {
+                    delete pFrame;
+                    break;
+                }
+                if (ar.m_lpBufMax < ar.m_lpBufCur + sizeof(WORD))
+                    ar.FillBuffer((UINT)((ar.m_lpBufCur - ar.m_lpBufMax) + sizeof(WORD)));
+                if (ar.m_lpBufMax < ar.m_lpBufCur + sizeof(WORD))
+                {
+                    delete pFrame;
+                    break;
+                }
+                WORD width = *(WORD*)ar.m_lpBufCur;
+                ar.m_lpBufCur += sizeof(WORD);
+
+                if (hdr[0] < 0 || hdr[1] < 0 ||
+                    (hdr[0] > 0 && (DWORD)hdr[1] > remaining / (DWORD)hdr[0]))
+                {
+                    delete pFrame;
+                    break;
+                }
+                DWORD frameBytes = (DWORD)hdr[0] * (DWORD)hdr[1];
+                pFrame->m_stride = hdr[0];
+                pFrame->m_height = hdr[1];
+                pFrame->m_width = width;
+                if (pFrame->m_pBits != NULL && pFrame->m_bMyBits)
+                    delete pFrame->m_pBits;
+                pFrame->m_bMyBits = FALSE;
+                pFrame->m_pBits = p;
+                if (frameBytes > 0)
+                    ar.Read(p, frameBytes);
+
                 m_frames[i] = pFrame;
                 i++;
-                p += pFrame->m_stride * pFrame->m_height;
+                p += frameBytes;
+                remaining -= frameBytes;
             } while (i < m_frames.GetSize());
         }
     }
@@ -163,19 +212,34 @@ void CPhasedSprite::SerializeFrames(CArchive& ar, BYTE* pBits)
 // 0x004076e0
 BOOL CPhasedSprite::LoadFrames(LPCSTR pszBase, int count)
 {
+    if (pszBase == NULL || count < 0)
+        return FALSE;
+
+    for (int j = 0; j < m_frames.GetSize(); ++j) {
+        CSprite* oldFrame = (CSprite*)m_frames[j];
+        if (oldFrame != NULL) {
+            delete oldFrame;
+            m_frames[j] = NULL;
+        }
+    }
+
     m_bitsSize = 0;
     m_frames.SetSize(count, 0);
+    for (int j = 0; j < count; ++j)
+        m_frames[j] = NULL;
+
     for (int i = 0; i < count; ++i) {
-        char filename[128];
-        wsprintfA(filename, "%s_%d.bmp", pszBase, i);
+        char filename[MAX_PATH];
+        int n = _snprintf(filename, sizeof(filename), "%s_%d.bmp", pszBase, i);
+        if (n < 0 || n >= (int)sizeof(filename)) {
+            return FALSE;
+        }
         CSprite* sprite = new CSprite;
         if (sprite == NULL) {
             return FALSE;
         }
-        // REVIEW-BUG R-BRK-21: on failure the new sprite is neither stored nor deleted (a small leak), and the
-        // remaining list slots stay NULL. A later Draw of such a frame (including Draw(-1) cycling onto it)
-        // calls through a NULL pointer and crashes, unless the caller gives up on the animation.
         if (!sprite->LoadFile(filename)) {
+            delete sprite;
             return FALSE;
         }
         m_frames[i] = sprite;
@@ -185,21 +249,31 @@ BOOL CPhasedSprite::LoadFrames(LPCSTR pszBase, int count)
 }
 
 // Draws one frame: frame = -1 means "the current frame, then advance (wrapping to 0)"; otherwise the
-// given frame number, silently ignored if too big.
+// given frame number, silently ignored if out of bounds.
 // 0x004077d0
 void CPhasedSprite::Draw(CDIB* pDst, BOOL transparent, POINT* pPos, RECT* pClip, int frame)
 {
+    int count = m_frames.GetSize();
+    if (pDst == NULL || count <= 0) {
+        return;
+    }
     if (frame != -1) {
-        // REVIEW-QUIRK R-BRK-22: only the upper bound is checked; a negative frame number other than -1 would
-        // index before the start of the list. Draw(-1) on an empty animation also reads m_frames[0], which
-        // does not exist.
-        if (frame <= m_frames.GetSize() - 1) {
-            ((CSprite*)m_frames[frame])->Draw(pDst, transparent, pPos, pClip);
+        if (frame >= 0 && frame < count) {
+            CSprite* pFrame = (CSprite*)m_frames[frame];
+            if (pFrame != NULL) {
+                pFrame->Draw(pDst, transparent, pPos, pClip);
+            }
         }
         return;
     }
-    ((CSprite*)m_frames[m_phase])->Draw(pDst, transparent, pPos, pClip);
-    if (m_phase < m_frames.GetSize() - 1) {
+    if (m_phase < 0 || m_phase >= count) {
+        m_phase = 0;
+    }
+    CSprite* pFrame = (CSprite*)m_frames[m_phase];
+    if (pFrame != NULL) {
+        pFrame->Draw(pDst, transparent, pPos, pClip);
+    }
+    if (m_phase < count - 1) {
         m_phase++;
         return;
     }

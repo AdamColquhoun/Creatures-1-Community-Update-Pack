@@ -72,14 +72,15 @@ CItem::~CItem()
 void CItem::Serialize(CArchive& ar)
 {
     if (ar.IsStoring()) {
-        m_pSprite->SerializeBits(ar, NULL);
+        if (m_pSprite != NULL)
+            m_pSprite->SerializeBits(ar, NULL);
         ar << m_name;
         ar << m_description;
     } else {
-        // (As noted at the top of item.cpp: with m_pCanvas unset, an existing picture is simply forgotten,
-        // i.e. leaked, when an item is loaded twice. Each item is loaded once here, so it does not happen.)
-        if (m_pCanvas != NULL && m_pSprite != NULL)
+        if (m_pSprite != NULL) {
             delete m_pSprite;
+            m_pSprite = NULL;
+        }
         CSprite* pSprite = new CSprite;
         m_pSprite = pSprite;
         if (pSprite != NULL) {
@@ -94,5 +95,6 @@ void CItem::Serialize(CArchive& ar)
 // 0x0040b760
 void CItem::Draw(CDIB* pDst, POINT* pPos, BOOL transparent)
 {
-    m_pSprite->Draw(pDst, transparent, pPos, NULL);
+    if (m_pSprite != NULL && pDst != NULL)
+        m_pSprite->Draw(pDst, transparent, pPos, NULL);
 }

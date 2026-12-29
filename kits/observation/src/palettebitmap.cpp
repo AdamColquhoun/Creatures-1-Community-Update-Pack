@@ -24,64 +24,62 @@
 // 0x00402800
 CPaletteBitmap::CPaletteBitmap(UINT nIDResource)
 {
-    m_bitmap.Attach(::LoadImage(::GetModuleHandle(NULL), MAKEINTRESOURCE(nIDResource), IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION));
-    m_hasPalette = FALSE;
+    m_unknown08 = 0;
+    m_hDib = NULL;
+    m_pDib = NULL;
+    m_dibSize = 0;
     m_palette = NULL;
+    m_hasPalette = FALSE;
+    m_width = 0;
+    m_height = 0;
+
+    HANDLE hImg = ::LoadImage(::GetModuleHandle(NULL), MAKEINTRESOURCE(nIDResource), IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION);
+    if (hImg != NULL)
+        m_bitmap.Attach(hImg);
 
     HRSRC hRes = ::FindResource(NULL, MAKEINTRESOURCE(nIDResource), RT_BITMAP);
     if (hRes != NULL) {
-        BITMAPINFOHEADER* lpbi = (BITMAPINFOHEADER*)::LockResource(::LoadResource(NULL, hRes));
-        // Only bitmaps with a colour table (8 bits per pixel or less) get a palette and a size. Otherwise
-        // m_width / m_height / m_hDib stay uninitialised, and the painting code would use garbage sizes
-        // (the destructor would free a garbage m_hDib). All the kit's own bitmaps are 8-bit.
+        HGLOBAL hResData = ::LoadResource(NULL, hRes);
+        BITMAPINFOHEADER* lpbi = (hResData != NULL) ? (BITMAPINFOHEADER*)::LockResource(hResData) : NULL;
         if (lpbi != NULL && lpbi->biSize >= sizeof(BITMAPINFOHEADER) && lpbi->biBitCount <= 8) {
             RGBQUAD* pRgb = (RGBQUAD*)((BYTE*)lpbi + lpbi->biSize);
-            int nColors = lpbi->biClrUsed;
+            int nColors = (int)lpbi->biClrUsed;
             if (nColors == 0)
                 nColors = 1 << lpbi->biBitCount;
-            m_width = lpbi->biWidth;
-            m_height = lpbi->biHeight;
-            // sizeof(BITMAPINFO) already holds one colour, so one colour (4 bytes) more than needed is copied.
-            m_dibSize = sizeof(BITMAPINFO) + nColors * sizeof(RGBQUAD);
-            m_hDib = ::GlobalAlloc(GHND, m_dibSize);
-            if (m_hDib != NULL) {
-                m_pDib = ::GlobalLock(m_hDib);
-                if (m_pDib != NULL) {
-                    DWORD* pDst = (DWORD*)m_pDib;
-                    DWORD* pSrc = (DWORD*)lpbi;
-                    DWORD nBytes = m_dibSize;
-                    for (DWORD nDwords = nBytes >> 2; nDwords != 0; nDwords--) {
-                        *pDst = *pSrc;
-                        pSrc++;
-                        pDst++;
-                    }
-                    BYTE* pDstB = (BYTE*)pDst;
-                    BYTE* pSrcB = (BYTE*)pSrc;
-                    for (nBytes = nBytes & 3; nBytes != 0; nBytes--) {
-                        *pDstB = *pSrcB;
-                        pSrcB++;
-                        pDstB++;
-                    }
-                    HGLOBAL hPal = ::GlobalAlloc(GHND, sizeof(LOGPALETTE) + nColors * sizeof(PALETTEENTRY));
-                    if (hPal != NULL) {
-                        LOGPALETTE* pPal = (LOGPALETTE*)::GlobalLock(hPal);
-                        pPal->palVersion = 0x300;
-                        pPal->palNumEntries = (WORD)nColors;
-                        if (0 < nColors) {
-                            int i = 0;
-                            do {
-                                pPal->palPalEntry[i].peRed = pRgb[i].rgbRed;
-                                pPal->palPalEntry[i].peGreen = pRgb[i].rgbGreen;
-                                pPal->palPalEntry[i].peBlue = pRgb[i].rgbBlue;
-                                pPal->palPalEntry[i].peFlags = 0;
-                                i++;
-                            } while (i < nColors);
+            if (nColors > 0 && nColors <= 256) {
+                m_width = lpbi->biWidth;
+                m_height = lpbi->biHeight;
+                m_dibSize = lpbi->biSize + (DWORD)nColors * sizeof(RGBQUAD);
+                m_hDib = ::GlobalAlloc(GHND, m_dibSize);
+                if (m_hDib != NULL) {
+                    m_pDib = ::GlobalLock(m_hDib);
+                    if (m_pDib != NULL) {
+                        memcpy(m_pDib, lpbi, m_dibSize);
+                        HGLOBAL hPal = ::GlobalAlloc(GHND, sizeof(LOGPALETTE) + (DWORD)nColors * sizeof(PALETTEENTRY));
+                        if (hPal != NULL) {
+                            LOGPALETTE* pPal = (LOGPALETTE*)::GlobalLock(hPal);
+                            if (pPal != NULL) {
+                                pPal->palVersion = 0x300;
+                                pPal->palNumEntries = (WORD)nColors;
+                                for (int i = 0; i < nColors; i++) {
+                                    pPal->palPalEntry[i].peRed = pRgb[i].rgbRed;
+                                    pPal->palPalEntry[i].peGreen = pRgb[i].rgbGreen;
+                                    pPal->palPalEntry[i].peBlue = pRgb[i].rgbBlue;
+                                    pPal->palPalEntry[i].peFlags = 0;
+                                }
+                                m_palette = new CPalette;
+                                if (m_palette != NULL) {
+                                    if (m_palette->CreatePalette(pPal)) {
+                                        m_hasPalette = TRUE;
+                                    } else {
+                                        delete m_palette;
+                                        m_palette = NULL;
+                                    }
+                                }
+                                ::GlobalUnlock(hPal);
+                            }
+                            ::GlobalFree(hPal);
                         }
-                        m_palette = new CPalette;
-                        m_palette->CreatePalette(pPal);
-                        ::GlobalUnlock(hPal);
-                        ::GlobalFree(hPal);
-                        m_hasPalette = TRUE;
                     }
                 }
             }

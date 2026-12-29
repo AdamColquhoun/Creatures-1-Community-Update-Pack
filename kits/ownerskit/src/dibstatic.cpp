@@ -194,7 +194,7 @@ void CDIBStatic::OnPaletteChanged(CWnd* pFocusWnd)
 {
     CWnd* pMainWnd = AfxGetModuleState()->m_pCurrentWinApp->m_pMainWnd;
     HWND hMainWnd = (pMainWnd != NULL) ? pMainWnd->m_hWnd : NULL;
-    if (pFocusWnd->m_hWnd != hMainWnd) {
+    if (pFocusWnd != NULL && pFocusWnd->m_hWnd != hMainWnd) {
         OnQueryNewPalette();
     }
 }
@@ -303,10 +303,13 @@ BOOL CDIBStatic::CreateDIB()
 // 0x0040ac80
 BOOL CDIBStatic::MakeBitmap()
 {
-    if (m_pDIB == NULL)
+    if (m_pDIB == NULL || m_pDIB->m_pBMI == NULL || m_pDIB->m_pBits == NULL)
+        return FALSE;
+    BITMAPINFOHEADER* bi = &m_pDIB->m_pBMI->bmiHeader;
+    if (bi->biWidth <= 0 || bi->biHeight <= 0)
         return FALSE;
     if (m_pBMI != NULL) {
-        delete m_pBMI;
+        delete[] (BYTE*)m_pBMI;
         m_pBMI = NULL;
     }
     // The section's BITMAPINFO uses DIB_PAL_COLORS: instead of 256 RGB colours it holds 256 WORD
@@ -319,28 +322,45 @@ BOOL CDIBStatic::MakeBitmap()
     WORD* pIndex = (WORD*)m_pBMI->bmiColors;
     for (int i = 0; i < 256; i++)
         *pIndex++ = (WORD)i;
-    if (m_pPal != NULL)
+    if (m_pPal != NULL) {
         delete m_pPal;
+        m_pPal = NULL;
+    }
     m_pPal = new CDIBPal;
-    if (m_pPal == NULL)
+    if (m_pPal == NULL) {
+        delete[] (BYTE*)m_pBMI;
+        m_pBMI = NULL;
         return FALSE;
+    }
     CClientDC dc(this);
     if (!m_pPal->Create(m_pDIB)) {
         delete m_pPal;
         m_pPal = NULL;
+        delete[] (BYTE*)m_pBMI;
+        m_pBMI = NULL;
         return FALSE;
     }
-    if (m_hBitmap != NULL)
+    if (m_hBitmap != NULL) {
         ::DeleteObject(m_hBitmap);
+        m_hBitmap = NULL;
+    }
     CPalette* pOldPal = dc.SelectPalette(m_pPal, FALSE);
     dc.RealizePalette();
     void* pBits = NULL;
-    // REVIEW-BUG R-OWN-08: the result of CreateDIBSection is not checked. If it fails (for example
-    // when Windows runs short of GDI memory), pBits stays NULL and the memcpy below writes through a
-    // NULL pointer, crashing the kit.
+    // Fix R-OWN-08: check CreateDIBSection result and pBits before memcpy.
     m_hBitmap = ::CreateDIBSection(dc.m_hDC, m_pBMI, DIB_PAL_COLORS, &pBits, NULL, 0);
     dc.SelectPalette(pOldPal, FALSE);
-    BITMAPINFOHEADER* bi = &m_pDIB->m_pBMI->bmiHeader;
+    if (m_hBitmap == NULL || pBits == NULL) {
+        if (m_hBitmap != NULL) {
+            ::DeleteObject(m_hBitmap);
+            m_hBitmap = NULL;
+        }
+        delete m_pPal;
+        m_pPal = NULL;
+        delete[] (BYTE*)m_pBMI;
+        m_pBMI = NULL;
+        return FALSE;
+    }
     memcpy(pBits, m_pDIB->m_pBits, ((bi->biWidth + 3) & ~3) * bi->biHeight);
     m_pDIB->FreeBits();
     m_pDIB->m_pBits = (BYTE*)pBits;
@@ -353,7 +373,7 @@ BOOL CDIBStatic::MakeBitmap()
 // 0x0040ae70
 void CDIBStatic::Draw(RECT* pRect, int x, int y)
 {
-    if (m_pDIB == NULL)
+    if (m_pDIB == NULL || m_hBitmap == NULL)
         return;
 
     CClientDC dc(this);
@@ -372,11 +392,13 @@ void CDIBStatic::Draw(RECT* pRect, int x, int y)
         pOldPal = dc.SelectPalette(m_pPal, FALSE);
 
     HDC hMemDC = ::CreateCompatibleDC(dc.m_hDC);
-    HGDIOBJ hOld = ::SelectObject(hMemDC, m_hBitmap);
-    ::BitBlt(dc.m_hDC, m_x + rc.left, m_y + rc.top, rc.right - rc.left, rc.bottom - rc.top,
-             hMemDC, x + rc.left, y + rc.top, SRCCOPY);
-    ::SelectObject(hMemDC, hOld);
-    ::DeleteDC(hMemDC);
+    if (hMemDC != NULL) {
+        HGDIOBJ hOld = ::SelectObject(hMemDC, m_hBitmap);
+        ::BitBlt(dc.m_hDC, m_x + rc.left, m_y + rc.top, rc.right - rc.left, rc.bottom - rc.top,
+                 hMemDC, x + rc.left, y + rc.top, SRCCOPY);
+        ::SelectObject(hMemDC, hOld);
+        ::DeleteDC(hMemDC);
+    }
 
     if (pOldPal != NULL)
         dc.SelectPalette(pOldPal, FALSE);

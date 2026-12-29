@@ -43,10 +43,9 @@ CWeightFont::~CWeightFont()
 // Creates the Windows font: the given height, half as wide, weight m_weights[weight], italic /
 // underline / strike-out from style bits 2 / 4 / 8, TrueType preferred, the given face (NULL: any).
 // The extra 4 in the pitch-and-family byte has no defined meaning there.
-// REVIEW-QUIRK R-SCO-22: weight is not range-checked; a value above 4 reads past the table. The only
-// caller passes 4.
-// 0x004059e0
 BOOL CWeightFont::Create(int height, BYTE weight, BYTE style, BYTE pitch, BYTE family, LPCSTR face)
 {
+    if (weight >= 5)
+        return FALSE;
     return Attach(::CreateFont(height, height >> 1, 0, 0, m_weights[weight], (BYTE)(style & 2), (BYTE)(style & 4), (BYTE)(style & 8), ANSI_CHARSET, OUT_TT_PRECIS, CLIP_TT_ALWAYS, PROOF_QUALITY, (BYTE)((family | pitch) | 4), face));
 }

@@ -61,13 +61,11 @@ BOOL CAboutDlg::OnInitDialog()
 {
     CDialog::OnInitDialog();
 
-    char version[0x80] = "";
-    strcat(version, "Version ");
+    char version[0x80];
+    int n = _snprintf(version, sizeof(version), "Version %s.%s   (%s)", "1.0", "4", "Release");
+    if (n < 0 || n >= (int)sizeof(version))
+        version[sizeof(version) - 1] = '\0';
 
-    char build[0x80];
-    sprintf(build, "%s.%s   (%s)", "1.0", "4", "Release");
-
-    strcat(version, build);
     m_text = version;
     UpdateData(FALSE);  // FALSE = copy member variables into the controls
     return TRUE;

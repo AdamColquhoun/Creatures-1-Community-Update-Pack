@@ -126,10 +126,10 @@ BOOL IsFileLocal(DWORD moniker, const char* ext, int dir, BOOL flag);   // 0x004
                                                                        // opens in directory `dir` (only probed when flag)
 extern char g_localFileName[];  // 0x00439180 "####.SPR": IsFileLocal's file name (moniker bytes, '.', extension)
 extern char g_fileName[];       // 0x00439190 "####.SPR": MakeFilePath's
-extern char g_filePath[128];    // 0x0043bf10 MakeFilePath's result
-extern char g_localFilePath[128];  // 0x0043bf90 IsFileLocal's path (only the directory when it returns TRUE)
+extern char g_filePath[260];    // 0x0043bf10 MakeFilePath's result (widened to MAX_PATH to match filepaths.cpp)
+extern char g_localFilePath[260];  // 0x0043bf90 IsFileLocal's path (widened to MAX_PATH to match filepaths.cpp)
 extern char g_localTestPath[260];  // 0x0043c010 IsFileLocal's probe
-extern char g_locatedPath[128];    // 0x0043c130 LocateFile's result (data audit D14: 0x80 bytes)
+extern char g_locatedPath[260];    // 0x0043c130 LocateFile's result (widened to MAX_PATH to match filepaths.cpp)
 // --- palettes (palette.cpp): the 236 game colours, per-norn tint tables and the Windows palette ---
 struct TintPalette {  // 0x0043b0c0 the RGB triples of the game palette's colors 10..245 (src/palette.cpp)
     BYTE rgb[236][3];

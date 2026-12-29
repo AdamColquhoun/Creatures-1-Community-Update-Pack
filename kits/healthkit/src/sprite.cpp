@@ -73,6 +73,9 @@ CArchive& AFXAPI operator>>(CArchive& ar, CSprite*& pOb)
 // 0x0040e530
 CSprite::CSprite()
 {
+    m_width = 0;
+    m_height = 0;
+    m_stride = 0;
     m_pBits = NULL;
     m_bMyBits = TRUE;
 }
@@ -93,7 +96,7 @@ CSprite::CSprite(int width, int height, BYTE* pBits)
 CSprite::~CSprite()
 {
     if (m_bMyBits != 0 && m_pBits != NULL) {
-        delete m_pBits;
+        delete[] m_pBits;
         m_pBits = NULL;
     }
 }
@@ -128,11 +131,15 @@ void CSprite::SerializeBits(CArchive& ar, BYTE* pBits)
         m_width = width;
         if (m_pBits != NULL && m_bMyBits)
         {
-            delete m_pBits;
+            delete[] m_pBits;
+            m_pBits = NULL;
         }
         if (pBits == NULL)
         {
-            m_pBits = new BYTE[m_height * m_stride];
+            UINT byteCount = (UINT)(m_height * m_stride);
+            if (byteCount == 0)
+                return;
+            m_pBits = new BYTE[byteCount];
             if (m_pBits == NULL)
             {
                 return;
@@ -152,19 +159,22 @@ void CSprite::SerializeBits(CArchive& ar, BYTE* pBits)
 // 0x0040e7c0
 BOOL CSprite::CreateFromBits(int width, int height, const BYTE* pBits)
 {
+    if (width <= 0 || height <= 0 || pBits == NULL)
+        return FALSE;
     m_width = width;
     m_stride = (width + 3) & ~3;
     m_height = height;
     if (m_pBits != NULL && m_bMyBits) {
-        delete m_pBits;
+        delete[] m_pBits;
         m_pBits = NULL;
     }
     m_bMyBits = TRUE;
-    m_pBits = new BYTE[m_stride * m_height];
+    UINT byteCount = (UINT)(m_stride * m_height);
+    m_pBits = new BYTE[byteCount];
     if (m_pBits == NULL) {
         return FALSE;
     }
-    memcpy(m_pBits, pBits, m_stride * m_height);
+    memcpy(m_pBits, pBits, byteCount);
     return TRUE;
 }
 
@@ -172,11 +182,20 @@ BOOL CSprite::CreateFromBits(int width, int height, const BYTE* pBits)
 // 0x0040e850
 void CSprite::Create(int width, int height)
 {
+    if (width <= 0 || height <= 0) {
+        if (m_pBits != NULL && m_bMyBits)
+            delete[] m_pBits;
+        m_pBits = NULL;
+        m_width = 0;
+        m_height = 0;
+        m_stride = 0;
+        return;
+    }
     m_width = width;
     m_height = height;
     m_stride = (width + 3) & ~3;
     if (m_pBits != NULL && m_bMyBits) {
-        delete m_pBits;
+        delete[] m_pBits;
         m_pBits = NULL;
     }
     m_bMyBits = TRUE;
@@ -187,21 +206,22 @@ void CSprite::Create(int width, int height)
 // 0x0040e8b0
 BOOL CSprite::LoadFile(LPCSTR pszFileName)
 {
-    const char* pszExt = strchr(pszFileName, '.');
+    if (pszFileName == NULL)
+        return FALSE;
+    const char* pszExt = strrchr(pszFileName, '.');
     if (pszExt == NULL) {
         return FALSE;
     }
-    if (strcmp(pszExt, ".bmp") == 0) {
+    if (_stricmp(pszExt, ".bmp") == 0) {
         return Load(pszFileName);
     }
-    if (strcmp(pszExt, ".spr") == 0) {
+    if (_stricmp(pszExt, ".spr") == 0) {
         return LoadSerialized(pszFileName);
     }
     return FALSE;
 }
 
-// Loads an 8-bit .bmp as a sprite (the colour table is read and thrown away). Same 256-colour
-// assumption as CDIB::Load (R-HLT-14).
+// Loads an 8-bit .bmp as a sprite (respects bfOffBits / biClrUsed per R-HLT-14).
 // 0x0040e960
 BOOL CSprite::Load(LPCSTR pszFileName)
 {
@@ -209,12 +229,13 @@ BOOL CSprite::Load(LPCSTR pszFileName)
     CFileException e;
     BITMAPFILEHEADER bfh;
     BITMAPINFOHEADER bih;
-    RGBQUAD palette[256];
     LPCSTR pszMessage = NULL;
     BOOL result = FALSE;
 
+    if (pszFileName == NULL) {
+        return FALSE;
+    }
     if (!file.Open(pszFileName, CFile::modeRead | CFile::shareDenyWrite, &e)) {
-        // ReportError nonzero: the error was already shown, skip AfxMessageBox
         if (!e.ReportError(0, 0)) {
             pszMessage = "Failed to open file.";
         }
@@ -225,34 +246,43 @@ BOOL CSprite::Load(LPCSTR pszFileName)
     else if (file.Read(&bih, sizeof(BITMAPINFOHEADER)) != sizeof(BITMAPINFOHEADER)) {
         pszMessage = "Failed to read file.";
     }
+    else if (bfh.bfType != 0x4d42 || bih.biSize < sizeof(BITMAPINFOHEADER)) {
+        pszMessage = "Failed to read file.";
+    }
     else if (bih.biBitCount != 8) {
         pszMessage = "256 colour bit map required.";
     }
+    else if (bih.biWidth <= 0 || bih.biHeight <= 0 || bfh.bfOffBits >= bfh.bfSize) {
+        pszMessage = "Failed to read file.";
+    }
     else {
+        UINT stride = (bih.biWidth + 3U) & 0xfffffffc;
+        UINT expectedSize = stride * (UINT)bih.biHeight;
+        UINT fileDataSize = bfh.bfSize - bfh.bfOffBits;
+        UINT readSize = (fileDataSize < expectedSize) ? fileDataSize : expectedSize;
+        // FIXED (R-HLT-14): seek directly to bfOffBits instead of assuming a 256-entry colour table.
+        file.Seek(bfh.bfOffBits, CFile::begin);
+        if (m_pBits != NULL && m_bMyBits) {
+            delete[] m_pBits;
+            m_pBits = NULL;
+        }
         m_width = bih.biWidth;
         m_height = bih.biHeight;
-        m_stride = (bih.biWidth + 3U) & 0xfffffffc;
-        if (file.Read(palette, sizeof(palette)) != sizeof(palette)) {
-            pszMessage = "Failed to read file.";
-        }
-        else {
-            UINT size = bfh.bfSize - bfh.bfOffBits;
-            if (m_pBits != NULL && m_bMyBits) {
-                delete m_pBits;
+        m_stride = stride;
+        m_bMyBits = TRUE;
+        m_pBits = new BYTE[expectedSize];
+        if (m_pBits != NULL) {
+            if (readSize < expectedSize)
+                memset(m_pBits, 0, expectedSize);
+            if (file.Read(m_pBits, readSize) == readSize) {
+                file.Close();
+                result = TRUE;
+            }
+            else {
+                delete[] m_pBits;
                 m_pBits = NULL;
+                pszMessage = "Failed to read file";
             }
-            m_bMyBits = TRUE;
-            m_pBits = (BYTE*)operator new(size);
-            if (m_pBits != NULL) {
-                if (file.Read(m_pBits, size) == size) {
-                    file.Close();
-                    result = TRUE;
-                }
-                else {
-                    pszMessage = "Failed to read file";
-                }
-            }
-            // allocation failure: return FALSE without a message
         }
     }
 
@@ -288,10 +318,8 @@ BOOL CSprite::LoadSerialized(LPCSTR pszFileName)
 // 0x0040ecb0
 BYTE* CSprite::GetPixelAddress(int x, int y)
 {
-    if (x < m_width) {
-        if (y < m_height) {
-            return m_pBits + x + ((m_height - y) - 1) * m_stride;
-        }
+    if (m_pBits != NULL && x >= 0 && x < m_width && y >= 0 && y < m_height) {
+        return m_pBits + x + ((m_height - y) - 1) * m_stride;
     }
     return NULL;
 }
@@ -301,9 +329,11 @@ BYTE* CSprite::GetPixelAddress(int x, int y)
 // 0x0040ece0
 BOOL CSprite::FlipVertical()
 {
+    if (m_pBits == NULL || m_height <= 0 || m_stride == 0)
+        return FALSE;
     int rows = m_height;
     UINT stride = m_stride;
-    UINT size = (WORD)((short)stride * (short)rows);
+    UINT size = stride * (UINT)rows;
     BYTE* pNew = new BYTE[size];
     if (pNew == NULL) {
         return FALSE;
@@ -312,96 +342,47 @@ BOOL CSprite::FlipVertical()
     BYTE* dst = pNew;
     while (rows != 0) {
         rows--;
-        BYTE* s = src;
-        BYTE* d = dst;
-        for (UINT n = stride >> 2; n != 0; n--) {
-            *(DWORD*)d = *(DWORD*)s;
-            s += 4;
-            d += 4;
-        }
-        for (UINT n = stride & 3; n != 0; n--) {
-            *d = *s;
-            s++;
-            d++;
-        }
+        memcpy(dst, src, stride);
         dst += stride;
         src -= stride;
     }
     if (m_bMyBits == 0) {
-        rows = m_height;
-        BYTE* d = m_pBits;
-        BYTE* s = pNew;
-        while (rows != 0) {
-            rows--;
-            BYTE* dNext = d + stride;
-            BYTE* sNext = s + stride;
-            for (UINT n = stride >> 2; n != 0; n--) {
-                *(DWORD*)d = *(DWORD*)s;
-                s += 4;
-                d += 4;
-            }
-            for (UINT n = stride & 3; n != 0; n--) {
-                *d = *s;
-                s++;
-                d++;
-            }
-            d = dNext;
-            s = sNext;
-        }
-        operator delete(pNew);
+        memcpy(m_pBits, pNew, size);
+        delete[] pNew;
     } else {
-        operator delete(m_pBits);
+        delete[] m_pBits;
         m_pBits = pNew;
     }
     return TRUE;
 }
 
-// Mirrors the sprite left to right. Dead code (see the ORIGINAL BUG note in the header).
+// Mirrors the sprite left to right. Dead code.
 // 0x0040edc0
 BOOL CSprite::Mirror()
 {
+    if (m_pBits == NULL || m_height <= 0 || m_stride == 0)
+        return FALSE;
     UINT stride = m_stride;
     int rows = m_height;
-    BYTE* pNew = (BYTE*)::operator new((UINT)(WORD)(stride * rows));
+    UINT size = stride * (UINT)rows;
+    BYTE* pNew = new BYTE[size];
     if (pNew == NULL) {
         return FALSE;
     }
-    BYTE* src = m_pBits + stride;
+    BYTE* src = m_pBits;
     BYTE* dst = pNew;
-    while (rows != 0) {
-        rows--;
-        BYTE* s = src;
-        BYTE* d = dst;
-        for (; stride != 0; stride--) {
-            *d++ = *s--;
+    for (int r = 0; r < rows; r++) {
+        for (int x = 0; x < m_width; x++) {
+            dst[x] = src[m_width - 1 - x];
         }
-        stride = m_stride;
         src += stride;
         dst += stride;
     }
     if (m_bMyBits == 0) {
-        rows = m_height;
-        BYTE* to = m_pBits;
-        BYTE* from = pNew;
-        while (rows != 0) {
-            rows--;
-            BYTE* toNext = to + stride;
-            BYTE* fromNext = from + stride;
-            UINT n;
-            for (n = stride >> 2; n != 0; n--) {
-                *(DWORD*)to = *(DWORD*)from;
-                from += 4;
-                to += 4;
-            }
-            for (n = stride & 3; n != 0; n--) {
-                *to++ = *from++;
-            }
-            to = toNext;
-            from = fromNext;
-        }
-        ::operator delete(pNew);
+        memcpy(m_pBits, pNew, size);
+        delete[] pNew;
     } else {
-        ::operator delete(m_pBits);
+        delete[] m_pBits;
         m_pBits = pNew;
     }
     return TRUE;
@@ -410,68 +391,82 @@ BOOL CSprite::Mirror()
 // Draws the sprite into a picture with its top-left corner at *pPos; with pClip, only that rectangle
 // of the destination is drawn. transparent: colour 0 pixels are skipped. Rows are copied from the
 // bottom row upwards (both pictures are stored bottom-up).
+// FIXED (R-HLT-13): clip strictly against both source sprite and destination DIB bounds.
 // 0x0040eea0
 void CSprite::Draw(CDIB* pDst, BOOL transparent, POINT* pPos, RECT* pClip)
 {
-    int srcX = 0;
-    if (pDst != NULL) {
-        int srcY = 0;
-        UINT width = m_width;
-        int dstX = pPos->x;
-        int dstY = pPos->y;
-        int height = m_height;
-        if (pClip != NULL) {
-            dstX = pClip->left;
-            dstY = pClip->top;
-            srcY = pClip->top - pPos->y;
-            width = pClip->right - dstX;
-            srcX = dstX - pPos->x;
-            height = pClip->bottom - pClip->top;
+    if (pDst == NULL || pPos == NULL || m_pBits == NULL || pDst->m_pBMI == NULL || pDst->m_pBits == NULL)
+        return;
+
+    int dibWidth = pDst->m_pBMI->bmiHeader.biWidth;
+    int dibHeight = pDst->m_pBMI->bmiHeader.biHeight;
+    if (dibWidth <= 0 || dibHeight <= 0 || m_width <= 0 || m_height <= 0)
+        return;
+
+    int dstLeft = pPos->x;
+    int dstTop = pPos->y;
+    int dstRight = dstLeft + m_width;
+    int dstBottom = dstTop + m_height;
+
+    if (pClip != NULL) {
+        if (pClip->left > dstLeft) dstLeft = pClip->left;
+        if (pClip->top > dstTop) dstTop = pClip->top;
+        if (pClip->right < dstRight) dstRight = pClip->right;
+        if (pClip->bottom < dstBottom) dstBottom = pClip->bottom;
+    }
+
+    if (dstLeft < 0) dstLeft = 0;
+    if (dstTop < 0) dstTop = 0;
+    if (dstRight > dibWidth) dstRight = dibWidth;
+    if (dstBottom > dibHeight) dstBottom = dibHeight;
+
+    int srcX = dstLeft - pPos->x;
+    int srcY = dstTop - pPos->y;
+    int width = dstRight - dstLeft;
+    int height = dstBottom - dstTop;
+
+    if (srcX < 0) {
+        width += srcX;
+        dstLeft -= srcX;
+        srcX = 0;
+    }
+    if (srcY < 0) {
+        height += srcY;
+        dstTop -= srcY;
+        srcY = 0;
+    }
+    if (srcX + width > m_width)
+        width = m_width - srcX;
+    if (srcY + height > m_height)
+        height = m_height - srcY;
+
+    if (width <= 0 || height <= 0)
+        return;
+
+    BYTE* pSrc = GetPixelAddress(srcX, srcY + height - 1);
+    BYTE* pDstBits = pDst->GetPixelAddress(dstLeft, dstTop + height - 1);
+    if (pSrc == NULL || pDstBits == NULL)
+        return;
+
+    int srcStride = m_stride;
+    int dstStride = (dibWidth + 3) & ~3;
+    if (!transparent) {
+        for (int row = 0; row < height; row++) {
+            memcpy(pDstBits, pSrc, (size_t)width);
+            pSrc += srcStride;
+            pDstBits += dstStride;
         }
-        BYTE* pSrc = GetPixelAddress(srcX, height + srcY - 1);
-        // REVIEW-BUG R-HLT-13: nothing checks that the sprite fits inside the destination picture: CDIB's
-        // GetPixelAddress has no range check, so a sprite placed partly outside (negative position, or past
-        // the right / bottom edge) writes outside the picture's pixel block. The Health Kit's fixed positions
-        // fit its shipped pictures; a shop item picture larger than the item window (from a modified "Health"
-        // file) would not, since DrawItem centres it and can give a negative position.
-        BYTE* pDstBits = pDst->GetPixelAddress(dstX, dstY + height - 1);
-        int srcStride = m_stride;
-        UINT dstStride = (pDst->m_pBMI->bmiHeader.biWidth + 3) & ~3;
-        if (transparent == 0) {
-            while (height != 0) {
-                height--;
-                BYTE* s = pSrc;
-                BYTE* d = pDstBits;
-                for (UINT n = width >> 2; n != 0; n--) {
-                    *(DWORD*)d = *(DWORD*)s;
-                    s += 4;
-                    d += 4;
-                }
-                for (UINT n = width & 3; n != 0; n--) {
-                    *d = *s;
-                    s++;
-                    d++;
-                }
-                pSrc += srcStride;
-                pDstBits += dstStride;
+    } else {
+        for (int row = 0; row < height; row++) {
+            const BYTE* s = pSrc;
+            BYTE* d = pDstBits;
+            for (int col = 0; col < width; col++) {
+                BYTE pixel = s[col];
+                if (pixel != 0)
+                    d[col] = pixel;
             }
-        } else if (height != 0) {
-            do {
-                height--;
-                UINT count = width;
-                while (count != 0) {
-                    count--;
-                    BYTE pixel = *pSrc;
-                    pSrc++;
-                    if (pixel != 0) {
-                        *pDstBits = pixel;
-                    }
-                    pDstBits++;
-                }
-                pSrc += (srcStride - width);
-                pDstBits += (dstStride - srcStride) + (srcStride - width);
-            } while (height != 0);
-            return;
+            pSrc += srcStride;
+            pDstBits += dstStride;
         }
     }
 }

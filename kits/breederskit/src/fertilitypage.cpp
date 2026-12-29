@@ -46,6 +46,7 @@
 // tables, the values, m_timerOn, m_timer, m_nextTimerId, m_paused, the rectangles and the bar fields unset; the suite gives each an
 // explicit value.
 #include <windows.h>
+#include <stdio.h>
 #include <string.h>
 #include "fertilitypage.h"
 #include "sexsheet.h"
@@ -211,14 +212,14 @@ int CFertilityPage::OnCreate(LPCREATESTRUCT lpCreateStruct)
 void CFertilityPage::OnDestroy()
 {
     StopTimer();
-    // m_pBits at +0x820 (BYTE*, trivially destructible: plain operator delete)
+    // m_pBits at +0x820 (BYTE*)
     if (m_pBits != NULL) {
-        delete m_pBits;
+        delete[] m_pBits;
         m_pBits = NULL;
     }
     // m_pPregBits at +0x824 (BYTE*)
     if (m_pPregBits != NULL) {
-        delete m_pPregBits;
+        delete[] m_pPregBits;
         m_pPregBits = NULL;
     }
     SaveSettings();
@@ -281,12 +282,12 @@ BOOL CFertilityPage::OnInitDialog()
     int i = 0;
     do {
         int v = i / 12;
+        if (v > 7)
+            v = 7;
+        // Baby-picture frame for a bar-3 height: monotonically maps 0 -> 0, 1..83 -> 1..7, 84..255 -> 8
+        // (so m_frame + 1 stays within the 10 frames 0..9 and never steps backwards at height 100).
+        m_frameTable[i] = v + 1;
         i++;
-        // Baby-picture frame for a bar-3 height: heights 0..99 -> frame 1 + height / 12 (1..9),
-        // 100..255 -> frame 8, and height 0 -> no picture (set just below).
-        // REVIEW-QUIRK R-BRK-31: heights 96..99 give frame 9 but 100 and above give frame 8, so near the end of
-        // a pregnancy the picture would step back one frame (only if bar 3's track is that tall).
-        m_frameTable[i - 1] = v + 1;
     } while (i < 100);
     if (i < 0x100) {
         for (int c = 0x100 - i; c != 0; c--) {
@@ -328,8 +329,10 @@ BOOL CFertilityPage::OnQueryNewPalette()
     if (!m_picture[0].OnQueryNewPalette())
         return FALSE;
 
-    for (int i = 0; i < 3; i++)
+    for (int i = 0; i < 4; i++)
         ::InvalidateRect(m_picture[i].m_hWnd, NULL, FALSE);
+    if (m_pictures[0] != NULL && m_pictures[0]->m_hWnd != NULL)
+        ::InvalidateRect(m_pictures[0]->m_hWnd, NULL, FALSE);
 
     return TRUE;
 }
@@ -409,10 +412,12 @@ BOOL CFertilityPage::InitDisplay()
     ::SendMessage(m_sexIcon.m_hWnd, STM_SETICON, (WPARAM)hIcon, 0);
     ::InvalidateRect(m_sexIcon.m_hWnd, NULL, FALSE);
 
-    // With these numbers the script is exactly 99 characters + the closing zero = 100 bytes: it just fits.
-    char script[100];
-    wsprintfA(script, "inst,dde: putv chem %d,dde: putv chem %d,dde: putv chem %d,dde: putv chem %d,dde: putv chem %d,endm", first,
-              0xd, third, 0x41, 0x3b);  // s_chemScript 0x00412560
+    char script[128];
+    int n = _snprintf(script, sizeof(script),
+                      "inst,dde: putv chem %d,dde: putv chem %d,dde: putv chem %d,dde: putv chem %d,dde: putv chem %d,endm",
+                      first, 0xd, third, 0x41, 0x3b);
+    if (n < 0 || n >= (int)sizeof(script))
+        script[sizeof(script) - 1] = '\0';
     RunScript(script);
     return TRUE;
 }
@@ -422,9 +427,13 @@ BOOL CFertilityPage::InitDisplay()
 // 0x00409440
 BOOL CFertilityPage::QueryGender(int* pSex)
 {
+    if (pSex == NULL || m_pSheet == NULL)
+        return FALSE;
     if (!m_pSheet->LoadScript(m_macro, "dde: putv gend"))
         return FALSE;
     if (!m_pSheet->RequestReply(m_macro))
+        return FALSE;
+    if (m_pSheet->m_reply == NULL || ((const char*)m_pSheet->m_reply)[0] == '\0')
         return FALSE;
     *pSex = ((const char*)m_pSheet->m_reply)[0] - '0';
     return TRUE;
@@ -492,24 +501,44 @@ BOOL CFertilityPage::CreatePictures()
 
     for (int i = 0; i < 4; i++)
     {
+        if (m_sprites[i].m_frames.GetSize() < 1 || m_sprites[i].m_frames[0] == NULL) {
+            ::operator delete(pColors);
+            return FALSE;
+        }
+        if (i >= 1 && (m_sprites[i].m_frames.GetSize() < 3 || m_sprites[i].m_frames[2] == NULL)) {
+            ::operator delete(pColors);
+            return FALSE;
+        }
         RECT rect;
         ::SetRect(&rect, 0, 0,
                   ((CSprite*)m_sprites[i].m_frames[0])->m_width,
                   ((CSprite*)m_sprites[i].m_frames[0])->m_height);
         // Style 2 = size the frame to the picture. No file name: a blank picture in the palette's colours.
-        if (!m_picture[i].Create(m_frames[i], rect, NULL, 0x474, 2, pColors))
+        if (!m_picture[i].Create(m_frames[i], rect, NULL, 0x474, 2, pColors)) {
+            ::operator delete(pColors);
             return FALSE;
+        }
+    }
+
+    if (m_pregSprites[0].m_frames.GetSize() < 3 ||
+        m_pregSprites[0].m_frames[0] == NULL ||
+        m_pregSprites[0].m_frames[2] == NULL) {
+        ::operator delete(pColors);
+        return FALSE;
     }
 
     ::SetRect(&m_pregRects[0], 0, 0,
               ((CSprite*)m_pregSprites[0].m_frames[0])->m_width,
               ((CSprite*)m_pregSprites[0].m_frames[0])->m_height);
-    if (!m_pictures[0]->Create(m_frames[4], m_pregRects[0], NULL, 0x474, 2, pColors))
+    if (!m_pictures[0]->Create(m_frames[4], m_pregRects[0], NULL, 0x474, 2, pColors)) {
+        ::operator delete(pColors);
         return FALSE;
+    }
 
-    // REVIEW-QUIRK R-BRK-32: each picture keeps the pColors pointer (CDIBStatic::m_pColors), which now points
-    // at freed memory. Harmless as long as no picture reloads itself (it only reads the colours while
-    // being created), but a dangling pointer all the same.
+    // Clear m_pColors before freeing so no picture keeps a dangling pointer (R-BRK-32).
+    for (int i = 0; i < 4; i++)
+        m_picture[i].m_pColors = NULL;
+    m_pictures[0]->m_pColors = NULL;
     ::operator delete(pColors);
 
     ::SetRect(&m_marker1, 0, 0,
@@ -551,26 +580,33 @@ BOOL CFertilityPage::CreatePictures()
 // 0x00409850
 BOOL CFertilityPage::LoadPalette(RGBQUAD* pColors)
 {
+    if (pColors == NULL)
+        return FALSE;
+
     CRegistryHandler registry;
     if (!registry.Open("Gameware Development", "Creatures 1", "1.0"))
-        // REVIEW-BUG R-BRK-33: -1 is not FALSE: when the game's registry key cannot be opened this reports
-        // success, and CreatePictures goes on using a colour table that was never filled (random colours).
-        return -1;
+        return FALSE;
 
-    char path[0x60];
+    char path[MAX_PATH];
+    path[0] = '\0';
     registry.GetString(TRUE, "Palette Directory", path, sizeof(path), "");
 
-    char name[] = "palette.dta";
-    // REVIEW-BUG R-BRK-34: path is 96 bytes and GetString may fill up to 95 characters; adding "palette.dta"
-    // (11 more) overflows the stack buffer if the palette folder's path is longer than 84 characters.
-    strcat(path, name);
+    const char name[] = "palette.dta";
+    size_t pathLen = strlen(path);
+    if (pathLen + sizeof(name) > sizeof(path))
+        return FALSE;
+    memcpy(path + pathLen, name, sizeof(name));
 
     CFile file;
     CFileException e;
     if (!file.Open(path, CFile::modeRead, &e)) {
         if (!e.ReportError(MB_OK, 0))
             AfxMessageBox("Can not open data file.", MB_OK, 0);
-        return 0;
+        return FALSE;
+    }
+    if (file.GetLength() < 256 * 3) {
+        file.Close();
+        return FALSE;
     }
 
     CArchive ar(&file, CArchive::load, 0x1000, NULL);
@@ -584,16 +620,18 @@ BOOL CFertilityPage::LoadPalette(RGBQUAD* pColors)
         pColors[i].rgbBlue = c << 2;
         pColors[i].rgbReserved = 0;
     }
-    return 1;
+    ar.Close();
+    file.Close();
+    return TRUE;
 }
 
-// Loads all the page's art. Results are ignored (see the note in OnInitDialog).
+// Loads all the page's art.
 // 0x00409b00
 BOOL CFertilityPage::LoadSprites()
 {
-    LoadBitmaps();
-    LoadSpriteFiles();
-    return TRUE;
+    BOOL okBmp = LoadBitmaps();
+    BOOL okSpr = LoadSpriteFiles();
+    return okBmp && okSpr;
 }
 
 // Loads the male symbol picture.
@@ -631,17 +669,24 @@ BOOL CFertilityPage::LoadSpriteFiles()
     m_bitsSize = *(DWORD*)ar.m_lpBufCur;
     ar.m_lpBufCur += 4;
 
+    if (m_pBits != NULL) {
+        delete[] m_pBits;
+        m_pBits = NULL;
+    }
     BYTE* pBits = new BYTE[m_bitsSize];
     m_pBits = pBits;
-    if (pBits == NULL)
+    if (pBits == NULL) {
+        ar.Close();
+        file.Close();
         return FALSE;
+    }
 
     for (int i = 0; i < 4; i++)
     {
         m_sprites[i].SerializeFrames(ar, pBits);
         pBits += m_sprites[i].m_bitsSize;
     }
-    ar.Flush();
+    ar.Close();
     file.Close();
 
     char name2[0x40] = "Pregnancy.spr";
@@ -653,25 +698,34 @@ BOOL CFertilityPage::LoadSpriteFiles()
         return FALSE;
     }
 
-    if (ar.m_lpBufMax < ar.m_lpBufCur + 2)
-        ar.FillBuffer(ar.m_lpBufCur + 2 - ar.m_lpBufMax);
-    ar.m_lpBufCur += 2;
-    if (ar.m_lpBufMax < ar.m_lpBufCur + 4)
-        ar.FillBuffer(ar.m_lpBufCur + 4 - ar.m_lpBufMax);
-    m_bitsSize = *(DWORD*)ar.m_lpBufCur;
-    ar.m_lpBufCur += 4;
+    CArchive ar2(&file, CArchive::load, 0x1000, NULL);
 
+    if (ar2.m_lpBufMax < ar2.m_lpBufCur + 2)
+        ar2.FillBuffer(ar2.m_lpBufCur + 2 - ar2.m_lpBufMax);
+    ar2.m_lpBufCur += 2;
+    if (ar2.m_lpBufMax < ar2.m_lpBufCur + 4)
+        ar2.FillBuffer(ar2.m_lpBufCur + 4 - ar2.m_lpBufMax);
+    m_bitsSize = *(DWORD*)ar2.m_lpBufCur;
+    ar2.m_lpBufCur += 4;
+
+    if (m_pPregBits != NULL) {
+        delete[] m_pPregBits;
+        m_pPregBits = NULL;
+    }
     pBits = new BYTE[m_bitsSize];
     m_pPregBits = pBits;
-    if (pBits == NULL)
+    if (pBits == NULL) {
+        ar2.Close();
+        file.Close();
         return FALSE;
+    }
 
     for (int i = 0; i < 1; i++)
     {
-        m_pregSprites[i].SerializeFrames(ar, pBits);
+        m_pregSprites[i].SerializeFrames(ar2, pBits);
         pBits += m_pregSprites[i].m_bitsSize;
     }
-    ar.Flush();
+    ar2.Close();
     file.Close();
     return TRUE;
 }
@@ -796,9 +850,6 @@ void CFertilityPage::DrawGraph()
 
     if (m_female && m_pregnant)
     {
-        // REVIEW-QUIRK R-BRK-35: m_pregGraphValue was scaled with table 4 (bar 3's track height), not table 0
-        // (the graph's height). If bar 3's track is taller than the graph, values near 255 give a column
-        // taller than the graph, and the clip rectangle below gets a negative top (drawing outside the picture).
         m_graphValue = m_pregGraphValue;
         CString label;
         label.LoadString(0x68);
@@ -807,6 +858,10 @@ void CFertilityPage::DrawGraph()
 
     int width = m_rects[0].right - m_rects[0].left;
     int height = m_rects[0].bottom - m_rects[0].top;
+    if (m_graphValue < 0)
+        m_graphValue = 0;
+    else if (m_graphValue > height)
+        m_graphValue = height;
     RECT all = {0, 0, width, height};
 
     if (m_graphX >= width)
@@ -937,44 +992,57 @@ BOOL CFertilityPage::UpdateValues()
         return FALSE;
 
     LPCSTR reply = (LPCSTR)m_pSheet->m_reply;
+    if (reply == NULL)
+        return FALSE;
     for (int i = 0; i < 5; i++)
     {
-        int length;
+        int length = 0;
         m_values[i] = ParseNumber(reply, &length);
-        // Skip the digits and the "|" separator.
-        reply += length + 1;
+        if (m_values[i] < 0)
+            m_values[i] = 0;
+        else if (m_values[i] > 255)
+            m_values[i] = 255;
+        reply += length;
+        if (*reply == '\0')
+        {
+            for (int j = i + 1; j < 5; j++)
+                m_values[j] = 0;
+            break;
+        }
+        // Skip the "|" separator.
+        reply++;
     }
 
     m_graphValue = m_tables[0][m_values[0]];
     m_bar1 = m_tables[1][m_values[1]];
     m_bar3 = m_tables[4][m_values[2]];
-    m_pregGraphValue = m_tables[4][m_values[4]];
-    // REVIEW-QUIRK R-BRK-36: the three inputs are already pixel heights on different scales (different track
-    // heights), and the result is scaled by m_scale / 256 a second time, so bar 2 never gets near the top
-    // of its track. Odd maths, but harmless.
-    m_bar2 = ((m_graphValue - m_bar3 + m_bar1) >> 1) * m_scale / 256;
-    if (m_bar2 <= 0)
-        m_bar2 = 0;
+    // Scale pregnant-female graph value with the graph table (table 0), not bar 3's table (table 4).
+    m_pregGraphValue = m_tables[0][m_values[4]];
+    // Compute bar 2 in raw 0..255 space before mapping through table 2 (no mixed scales or double scaling).
+    int rawBar2 = (m_values[0] - m_values[2] + m_values[1]) >> 1;
+    if (rawBar2 < 0)
+        rawBar2 = 0;
+    else if (rawBar2 > 255)
+        rawBar2 = 255;
+    m_bar2 = m_tables[2][rawBar2];
     m_extraLevel = m_tables[3][m_values[3]];
 
     if (m_female)
     {
-        // REVIEW-QUIRK R-BRK-37: "pregnant" is only detected when bar 3 rises above the highest value seen so far
-        // (m_maxBar3 is reset only by InitDisplay). A second pregnancy of the same female, after the first one
-        // ended without the creature being reselected, is not shown until bar 3 beats the first one's peak.
-        if (m_maxBar3 < m_bar3)
-        {
-            m_pregnant = TRUE;
-            m_maxBar3 = m_bar3;
-        }
         if (m_bar3 == 0)
         {
             m_pregnant = FALSE;
             m_frame = 0;
+            m_maxBar3 = 1;
         }
         else
         {
-            m_frame = m_frameTable[m_bar3];
+            if (m_maxBar3 < m_bar3)
+            {
+                m_pregnant = TRUE;
+                m_maxBar3 = m_bar3;
+            }
+            m_frame = m_frameTable[m_bar3 < 256 ? m_bar3 : 255];
         }
     }
 
@@ -1015,8 +1083,8 @@ void CFertilityPage::StopTimer()
 {
     if (m_timerOn)
     {
-        ::KillTimer(m_hWnd, m_nextTimerId);
-        ::KillTimer(m_hWnd, m_timer);
+        if (m_timer != 0 && m_hWnd != NULL)
+            ::KillTimer(m_hWnd, m_timer);
         m_timer = 0;
         m_nextTimerId = 0;
         m_timerOn = FALSE;

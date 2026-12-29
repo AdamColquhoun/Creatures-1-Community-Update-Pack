@@ -14,14 +14,16 @@
 // RE_HOOK(Rewire, 0x0042a7a0)
 // RE_HOOK(DendriteKey, 0x0042aa40)
 
-// Starts a neuron with no dendrites and both flags clear.
-// REVIEW-BUG R-GB-03: m_state and m_output are not set here (and the array is allocated as raw memory in
-// Lobe::CreateNeurons), so a newly built brain starts with heap garbage as neuron activity until
-// CBrain::ClearActivity runs, which only instinct processing does. The first brain ticks of a newborn can fire
-// random neurons. (Loading a saved creature is fine: both values are read from the file.)
+// Starts a neuron with no dendrites, zero activity and both flags clear.
+// FIXED (R-GB-03): initialise m_state and m_output (and m_x / m_y) so a newly built brain does not start with
+// heap garbage as neuron activity.
 // 0x00427cf0
 Neuron::Neuron()
 {
+    m_x = 0;
+    m_y = 0;
+    m_output = 0;
+    m_state = 0;
     m_dendrites[1] = NULL;
     m_dendrites[0] = NULL;
     m_dendriteCount[1] = 0;
@@ -37,7 +39,14 @@ Neuron::Neuron()
 // 0x0042a6b0
 void Neuron::GrowDendrite(CBrain* brain, Lobe* lobe, int type)
 {
-    Lobe* sourceLobe = &brain->m_lobes[lobe->m_dendriteGenes[type].m_sourceLobe];
+    if (brain == NULL || lobe == NULL || type < 0 || type > 1)
+        return;
+    int srcLobeIdx = lobe->m_dendriteGenes[type].m_sourceLobe;
+    if (srcLobeIdx < 0 || srcLobeIdx >= brain->m_lobeCount)
+        return;
+    Lobe* sourceLobe = &brain->m_lobes[srcLobeIdx];
+    if (m_dendrites[type] == NULL || sourceLobe->m_firing == NULL)
+        return;
     if (m_output != 0)
     {
         int firingCount = sourceLobe->m_firingCount;
@@ -85,28 +94,33 @@ void Neuron::GrowDendrite(CBrain* brain, Lobe* lobe, int type)
 // neurons that are firing right now, so the neuron comes to represent "this combination of things happening
 // together". It shuffles the source lobe's firing list, then slides a window of `count` neurons along it and
 // accepts the first window that (a) has no two neurons copied from the same "perceptible 2" lobe and (b) gives a
-// combination no other firing neuron of this lobe already has. If no window works, the old sources are restored.
+// combination no other firing neuron of this lobe already has. If no window works, the old dendrites are restored.
 // 0x0042a7a0
 void Neuron::Rewire(CBrain* brain, Lobe* lobe, int type)
 {
-    // the old sources, so they can be put back if no new group is found (count is a BYTE, so 256 is always enough)
-    Neuron* saved[256];
-    Lobe* sourceLobe = &brain->m_lobes[lobe->m_dendriteGenes[type].m_sourceLobe];
+    if (brain == NULL || lobe == NULL || type < 0 || type > 1)
+        return;
+    int srcLobeIdx = lobe->m_dendriteGenes[type].m_sourceLobe;
+    if (srcLobeIdx < 0 || srcLobeIdx >= brain->m_lobeCount)
+        return;
+    // the old dendrites, so they can be restored intact if no new group is found (count is a BYTE, so 256 is always enough)
+    Dendrite saved[256];
+    Lobe* sourceLobe = &brain->m_lobes[srcLobeIdx];
     int firingCount = sourceLobe->m_firingCount;
     int count = m_dendriteCount[type];
 
     // not enough firing source neurons to give every dendrite a different one
-    if (count > firingCount)
+    if (count > firingCount || m_dendrites[type] == NULL || sourceLobe->m_firing == NULL || lobe->m_firing == NULL)
         return;
 
     Dendrite* dendrite = m_dendrites[type];
     if (count != 0)
     {
         int n = count;
-        Neuron** out = saved;
+        Dendrite* out = saved;
         do
         {
-            *out = dendrite->m_source;
+            *out = *dendrite;
             dendrite++;
             n--;
             out++;
@@ -177,18 +191,17 @@ void Neuron::Rewire(CBrain* brain, Lobe* lobe, int type)
                     } while (n != 0);
                 }
 
-                // is there already a firing neuron in this lobe wired to exactly the same sources? If not, accept.
-                // REVIEW-BUG R-GB-04: the search runs over lobe->m_firing, which still lists this neuron itself if it fired this
-                // tick (Lobe::Update adds a neuron to the list before it processes its dendrites, and does not take it out when a
-                // dendrite dies). In that case the neuron always matches its own new key, every window is rejected, and the rewire
-                // fails and wipes the neuron's dendrites (see below). The rewire can only succeed for a neuron that did not fire.
+                // is there already another firing neuron in this lobe wired to exactly the same sources? If not, accept.
+                // FIXED (R-GB-04): skip `this` in the duplicate-wiring scan so a neuron that fired this tick does not
+                // match its own newly wired key and reject every candidate window.
                 int k = 0;
                 DWORD key = DendriteKey(type);
                 if (0 < lobe->m_firingCount)
                 {
                     do
                     {
-                        if (lobe->m_firing[k]->m_dendriteCount[type] == count &&
+                        if (lobe->m_firing[k] != this &&
+                            lobe->m_firing[k]->m_dendriteCount[type] == count &&
                             key == lobe->m_firing[k]->DendriteKey(type))
                             break;
                         k++;
@@ -208,23 +221,19 @@ void Neuron::Rewire(CBrain* brain, Lobe* lobe, int type)
         } while (start <= sourceLobe->m_firingCount - count);
     }
 
-    // no acceptable window: put the old sources back
-    // REVIEW-QUIRK R-GB-05: the restore also sets STW, LTW and strength to 0 for every dendrite of this type, live
-    // ones included, so a failed rewire kills all of the neuron's connections of this type (and everything they had
-    // learnt), not just the dead ones that triggered it. The failed windows had also already overwritten the weights.
+    // no acceptable window: restore the previous dendrites intact
+    // FIXED (R-GB-05): restore full Dendrite state (source, coords, susceptibility, STW, LTW, strength) instead of
+    // wiping STW, LTW and strength of live dendrites on a failed rewire.
     if (count != 0)
     {
-        Neuron** in = saved;
+        Dendrite* in = saved;
         Dendrite* d = m_dendrites[type];
         int n = count;
         do
         {
-            d->m_source = *in;
+            *d = *in;
             in++;
             n--;
-            d->m_STW = 0;
-            d->m_LTW = 0;
-            d->m_strength = 0;
             d++;
         } while (n != 0);
     }

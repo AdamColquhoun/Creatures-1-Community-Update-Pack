@@ -12,25 +12,34 @@
 // RE_HOOK(Dendrite, 0x00427d10)
 // RE_HOOK(Init, 0x00427d20)
 
-// Does nothing: dendrites are created in bulk as raw memory and filled in later by Init / the save-file loader.
-// REVIEW-BUG R-GB-01: nothing here (nor in Init) sets m_susceptibility, so a freshly built brain starts with
-// leftover heap values in every dendrite's susceptibility until CBrain::ClearActivity runs (only instinct
-// processing calls it). Those random values can trigger early learning in the first ticks of a new norn's life.
+// Starts a dendrite cleanly zero-initialised before Init / the save-file loader fills it in.
+// FIXED (R-GB-01): initialise m_susceptibility (and the rest of the fields) so a newly built brain never starts
+// with heap garbage in dendrite susceptibility or weights.
 // 0x00427d10
 Dendrite::Dendrite()
 {
+    m_source = NULL;
+    m_x = 0;
+    m_y = 0;
+    m_susceptibility = 0;
+    m_STW = 0;
+    m_LTW = 0;
+    m_strength = 0;
 }
 
 // (Re)connects this dendrite to the neuron `source` and gives it fresh random weights: STW = LTW = a random value
 // in the gene's LTW range, strength = a random value in the gene's strength range. Used when the brain is first
 // wired and when a dead dendrite is re-grown or a neuron is rewired.
-// REVIEW-QUIRK R-GB-02: m_x / m_y (the source neuron's column / row) are not updated here, so after a dendrite is
-// re-grown or rewired (Neuron::GrowDendrite / Rewire) they still name the old source. They are only saved and
-// loaded, never used for the brain's maths, so the stale values are harmless apart from any tool that displays them.
+// FIXED (R-GB-01, R-GB-02): clear m_susceptibility and update m_x / m_y from the new source neuron.
 // 0x00427d20
 void Dendrite::Init(Neuron* source, Lobe* sourceLobe, Lobe* lobe, int type)
 {
     m_source = source;
+    if (source != NULL) {
+        m_x = source->m_x;
+        m_y = source->m_y;
+    }
+    m_susceptibility = 0;
     // rand() % (max - min + 1) picks uniformly in min..max (the gene reader guarantees max >= min)
     BYTE w = lobe->m_dendriteGenes[type].m_minLTW + rand() % (lobe->m_dendriteGenes[type].m_maxLTW - lobe->m_dendriteGenes[type].m_minLTW + 1);
     m_LTW = w;

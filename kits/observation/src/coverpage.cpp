@@ -71,8 +71,8 @@ CCoverPage::CCoverPage() : CPropertyPage(CCoverPage::IDD)
     m_psp.pszTitle = NULL;
     m_psp.dwFlags |= PSP_USETITLE;
     m_psp.dwFlags |= PSP_USEHICON;
-    // m_bitmap is not initialised (see R-OBS-22). The destructor deletes it anyway; safe only because
-    // the cover is the start page, so its window, and OnInitDialog, always exist.
+    // R-OBS-22: initialize m_bitmap so destruction before OnInitDialog is safe.
+    m_bitmap = NULL;
     m_psp.hIcon = AfxGetApp()->LoadIcon(0x80);
 }
 
@@ -80,7 +80,10 @@ CCoverPage::CCoverPage() : CPropertyPage(CCoverPage::IDD)
 // 0x00402d10
 CCoverPage::~CCoverPage()
 {
-    delete m_bitmap;
+    if (m_bitmap != NULL) {
+        delete m_bitmap;
+        m_bitmap = NULL;
+    }
 }
 
 // No controls to exchange.
@@ -102,42 +105,56 @@ BOOL CCoverPage::OnInitDialog()
 {
     CPropertyPage::OnInitDialog();
     m_bitmap = new CPaletteBitmap(0x88);
-    CDC* pDC = GetDC();
-    CPalette* pOld = pDC->SelectPalette(m_bitmap->m_palette, TRUE);
-    pDC->RealizePalette();
-    pDC->SelectPalette(pOld, TRUE);
-    pDC->RealizePalette();
-    ReleaseDC(pDC);
+    if (m_bitmap != NULL && m_bitmap->m_palette != NULL) {
+        CDC* pDC = GetDC();
+        if (pDC != NULL) {
+            CPalette* pOld = pDC->SelectPalette(m_bitmap->m_palette, TRUE);
+            pDC->RealizePalette();
+            if (pOld != NULL) {
+                pDC->SelectPalette(pOld, TRUE);
+                pDC->RealizePalette();
+            }
+            ReleaseDC(pDC);
+        }
+    }
     return TRUE;
 }
 
-// WM_PAINT: copies the picture to (7, 7) using its palette (the same code as CAlertDlg::OnPaint,
-// including the NULL test that comes too late).
+// WM_PAINT: copies the picture to (7, 7) using its palette.
 // 0x00402ed0
 void CCoverPage::OnPaint()
 {
     CPaintDC dc(this);
     CPaletteBitmap* bitmap = m_bitmap;
+    // R-OBS-22: check bitmap for NULL before dereferencing.
+    if (bitmap == NULL)
+        return;
     int height = bitmap->m_height;
     LONG width = bitmap->m_width;
+    HDC hMem = ::CreateCompatibleDC(dc.m_hDC);
+    if (hMem == NULL)
+        return;
     CDC memDC;
 
-    CPalette* pOld = dc.SelectPalette(bitmap->m_palette, TRUE);
-    ::RealizePalette(dc.m_hDC);
-    memDC.Attach(::CreateCompatibleDC(dc.m_hDC));
+    CPalette* pOld = NULL;
+    if (bitmap->m_palette != NULL) {
+        pOld = dc.SelectPalette(bitmap->m_palette, TRUE);
+        ::RealizePalette(dc.m_hDC);
+    }
+    memDC.Attach(hMem);
 
-    HGDIOBJ hBitmap = NULL;
-    if (bitmap != NULL)
-        hBitmap = bitmap->m_bitmap.m_hObject;
+    HGDIOBJ hBitmap = bitmap->m_bitmap.m_hObject;
     CGdiObject* pOldBitmap = CDC::SelectGdiObject(memDC.m_hDC, hBitmap);
 
     ::BitBlt(dc.m_hDC, 7, 7, width, height, memDC.m_hDC, 0, 0, SRCCOPY);
 
-    hBitmap = NULL;
+    HGDIOBJ hOldBitmap = NULL;
     if (pOldBitmap != NULL)
-        hBitmap = pOldBitmap->m_hObject;
-    CDC::SelectGdiObject(memDC.m_hDC, hBitmap);
+        hOldBitmap = pOldBitmap->m_hObject;
+    CDC::SelectGdiObject(memDC.m_hDC, hOldBitmap);
 
-    dc.SelectPalette(pOld, TRUE);
-    ::RealizePalette(dc.m_hDC);
+    if (pOld != NULL) {
+        dc.SelectPalette(pOld, TRUE);
+        ::RealizePalette(dc.m_hDC);
+    }
 }

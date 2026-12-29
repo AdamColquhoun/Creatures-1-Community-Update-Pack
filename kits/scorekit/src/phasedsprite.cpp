@@ -49,6 +49,7 @@ CRuntimeClass* CPhasedSprite::GetRuntimeClass() const
 // 0x00404490
 CPhasedSprite::CPhasedSprite()
 {
+    m_bitsSize = 0;
     m_bMyBits = TRUE;
     m_phase = 0;
     m_pBits = NULL;
@@ -58,123 +59,151 @@ CPhasedSprite::CPhasedSprite()
 // 0x00404540
 CPhasedSprite::~CPhasedSprite()
 {
-    int i = 0;
-    if (0 < m_frames.GetSize()) {
-        do {
-            CSprite* pFrame = (CSprite*)m_frames[i];
-            i++;
-            if (pFrame != NULL) {
-                delete pFrame;
-            }
-        } while (i < m_frames.GetSize());
+    for (int i = 0; i < m_frames.GetSize(); i++) {
+        CSprite* pFrame = (CSprite*)m_frames[i];
+        if (pFrame != NULL) {
+            delete pFrame;
+        }
     }
     m_frames.SetSize(0, -1);
-    if (m_bMyBits) {
-        if (m_pBits != NULL) {
-            delete m_pBits;
-            m_pBits = NULL;
-        }
+    if (m_bMyBits && m_pBits != NULL) {
+        ::operator delete(m_pBits);
+        m_pBits = NULL;
     }
 }
 
-// Save / load the frame set (layout in the overview). When loading, the old block is freed (if owned),
-// the new block is either the caller's (pBits) or a fresh allocation of the stated size, and the frames
-// are read one after another into consecutive parts of it.
+// Save / load the frame set (layout in the overview). Frees any previous frames/owned block before
+// loading, validates the block size against the file when allocating, and bounds-checks every frame
+// read against m_bitsSize.
 // 0x00404610
 void CPhasedSprite::SerializeFrames(CArchive& ar, BYTE* pBits)
 {
     if (ar.IsStoring())
     {
         WORD count = (WORD)m_frames.GetSize();
-        if (ar.m_lpBufMax < ar.m_lpBufCur + sizeof(WORD))
-            ar.Flush();
-        *(WORD*)ar.m_lpBufCur = count;
-        ar.m_lpBufCur += sizeof(WORD);
-
+        ar.Write(&count, sizeof(WORD));
         DWORD bitsSize = m_bitsSize;
-        if (ar.m_lpBufMax < ar.m_lpBufCur + sizeof(DWORD))
-            ar.Flush();
-        *(DWORD*)ar.m_lpBufCur = bitsSize;
-        ar.m_lpBufCur += sizeof(DWORD);
+        ar.Write(&bitsSize, sizeof(DWORD));
 
-        int i = 0;
-        if (0 < m_frames.GetSize())
+        for (int i = 0; i < m_frames.GetSize(); i++)
         {
-            do
-            {
-                ((CSprite*)m_frames[i])->SerializeBits(ar, NULL);
-                i++;
-            } while (i < m_frames.GetSize());
-        }
-    }
-    else
-    {
-        if (ar.m_lpBufMax < ar.m_lpBufCur + sizeof(WORD))
-            ar.FillBuffer((UINT)((ar.m_lpBufCur - ar.m_lpBufMax) + sizeof(WORD)));
-        WORD count = *(WORD*)ar.m_lpBufCur;
-        ar.m_lpBufCur += sizeof(WORD);
-        // REVIEW-QUIRK R-SCO-27: frames from an earlier load are not deleted before the array is resized (they
-        // would leak). Each frame set is only loaded once, so it does not happen.
-        m_frames.SetSize(count, 0);
-
-        if (ar.m_lpBufMax < ar.m_lpBufCur + sizeof(DWORD))
-            ar.FillBuffer((UINT)((ar.m_lpBufCur - ar.m_lpBufMax) + sizeof(DWORD)));
-        m_bitsSize = *(DWORD*)ar.m_lpBufCur;
-        ar.m_lpBufCur += sizeof(DWORD);
-
-        if (m_pBits != NULL && m_bMyBits)
-        {
-            delete m_pBits;
-        }
-
-        if (pBits == NULL)
-        {
-            m_pBits = new BYTE[m_bitsSize];
-            if (m_pBits == NULL)
-                return;
-            m_bMyBits = TRUE;
-        }
-        else
-        {
-            m_bMyBits = FALSE;
-            m_pBits = pBits;
-        }
-
-        // The frames are trusted to fit in the block: nothing checks that the sum of their sizes stays within
-        // m_bitsSize (or the caller's block).
-        int i = 0;
-        BYTE* p = m_pBits;
-        if (0 < m_frames.GetSize())
-        {
-            do
-            {
-                CSprite* pFrame = new CSprite;
-                if (pFrame == NULL)
-                    break;
-                pFrame->SerializeBits(ar, p);
-                m_frames[i] = pFrame;
-                i++;
-                p += pFrame->m_stride * pFrame->m_height;
-            } while (i < m_frames.GetSize());
-        }
-    }
-}
-
-// Draws frame `frame` (ignored if past the last frame), or with frame -1 the current phase, moving on
-// to the next phase (and back to 0 after the last).
-// REVIEW-QUIRK R-SCO-28: a negative frame other than -1 passes the "not past the end" test and reads
-// before the start of the frame array. Score Kit only passes 0..9 and -1 is never used.
-// 0x004047f0
-void CPhasedSprite::Draw(CDIB* pDst, BOOL transparent, POINT* pPos, RECT* pClip, int frame)
-{
-    if (frame != -1) {
-        if (frame <= m_frames.GetSize() - 1) {
-            ((CSprite*)m_frames[frame])->Draw(pDst, transparent, pPos, pClip);
+            CSprite* pFrame = (CSprite*)m_frames[i];
+            if (pFrame != NULL)
+                pFrame->SerializeBits(ar, NULL);
         }
         return;
     }
-    ((CSprite*)m_frames[m_phase])->Draw(pDst, transparent, pPos, pClip);
-    if (m_phase < m_frames.GetSize() - 1) {
+
+    for (int j = 0; j < m_frames.GetSize(); j++)
+    {
+        CSprite* pOld = (CSprite*)m_frames[j];
+        if (pOld != NULL)
+            delete pOld;
+    }
+    m_frames.SetSize(0, -1);
+    m_phase = 0;
+
+    if (m_pBits != NULL && m_bMyBits)
+    {
+        ::operator delete(m_pBits);
+    }
+    m_pBits = NULL;
+    m_bitsSize = 0;
+
+    WORD count = 0;
+    if (ar.Read(&count, sizeof(WORD)) != sizeof(WORD))
+        return;
+
+    DWORD bitsSize = 0;
+    if (ar.Read(&bitsSize, sizeof(DWORD)) != sizeof(DWORD))
+        return;
+
+    if (pBits == NULL)
+    {
+        if (bitsSize == 0)
+            return;
+        if (ar.m_pFile != NULL && bitsSize > ar.m_pFile->GetLength())
+            return;
+        m_pBits = new BYTE[bitsSize];
+        if (m_pBits == NULL)
+            return;
+        m_bMyBits = TRUE;
+    }
+    else
+    {
+        m_bMyBits = FALSE;
+        m_pBits = pBits;
+    }
+    m_bitsSize = bitsSize;
+    m_frames.SetSize(count, 0);
+
+    BYTE* p = m_pBits;
+    DWORD remaining = m_bitsSize;
+    int loaded = 0;
+    for (int i = 0; i < count; i++)
+    {
+        int dims[2] = {0, 0};
+        WORD width = 0;
+        if (ar.Read(dims, sizeof(dims)) != sizeof(dims) ||
+            ar.Read(&width, sizeof(WORD)) != sizeof(WORD)) {
+            break;
+        }
+        int stride = dims[0];
+        int height = dims[1];
+        if (stride < 0 || height < 0 || (int)width > stride) {
+            break;
+        }
+        if (stride > 0 && (DWORD)height > remaining / (DWORD)stride) {
+            break;
+        }
+        DWORD frameBytes = (DWORD)stride * (DWORD)height;
+        CSprite* pFrame = new CSprite;
+        if (pFrame == NULL)
+            break;
+        pFrame->m_stride = stride;
+        pFrame->m_height = height;
+        pFrame->m_width = width;
+        pFrame->m_bMyBits = FALSE;
+        pFrame->m_pBits = p;
+        if (frameBytes > 0 && ar.Read(p, frameBytes) != frameBytes) {
+            delete pFrame;
+            break;
+        }
+        m_frames[loaded++] = pFrame;
+        p += frameBytes;
+        remaining -= frameBytes;
+    }
+    if (loaded < count) {
+        m_frames.SetSize(loaded, 0);
+    }
+}
+
+// Draws frame `frame` (ignored if out of range), or with frame -1 the current phase, moving on
+// to the next phase (and back to 0 after the last).
+// 0x004047f0
+void CPhasedSprite::Draw(CDIB* pDst, BOOL transparent, POINT* pPos, RECT* pClip, int frame)
+{
+    int count = m_frames.GetSize();
+    if (count <= 0)
+        return;
+
+    if (frame != -1) {
+        if (frame >= 0 && frame < count) {
+            CSprite* pFrame = (CSprite*)m_frames[frame];
+            if (pFrame != NULL)
+                pFrame->Draw(pDst, transparent, pPos, pClip);
+        }
+        return;
+    }
+
+    if (m_phase < 0 || m_phase >= count)
+        m_phase = 0;
+
+    CSprite* pFrame = (CSprite*)m_frames[m_phase];
+    if (pFrame != NULL)
+        pFrame->Draw(pDst, transparent, pPos, pClip);
+
+    if (m_phase < count - 1) {
         m_phase++;
         return;
     }

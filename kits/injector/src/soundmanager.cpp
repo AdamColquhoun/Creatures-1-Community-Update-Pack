@@ -54,31 +54,51 @@ SoundManager::SoundManager()
     m_cacheSize = 0;
     m_cacheUsed = 0;
     m_clock = 0;
+    m_playing = 0;
+    m_nextId = 1;
+    m_directSound = NULL;
+    m_primary = NULL;
     m_initialised = FALSE;
+    // R-INJ-31: always initialise m_muted before any early return.
+    m_muted = FALSE;
+    for (int i = 0; i < 32; i++) {
+        m_slots[i].id = 0;
+        m_slots[i].buffer = NULL;
+        m_slots[i].sample = NULL;
+        m_slots[i].controlled = FALSE;
+        m_slots[i].fadeStep = 0;
+    }
 
-    // REVIEW-QUIRK R-INJ-31: m_muted is only cleared on the success path; when DirectSound cannot be set up
-    // it keeps heap garbage, and Play / Stop test it first. Harmless: with m_initialised FALSE every path
-    // refuses anyway.
-    if (DirectSoundCreate(NULL, &m_directSound, NULL) != DS_OK)
+    if (DirectSoundCreate(NULL, &m_directSound, NULL) != DS_OK) {
+        m_directSound = NULL;
         return;
+    }
 
     HWND hWnd = NULL;
-    CWnd* mainWnd = AfxGetApp()->m_pMainWnd;
-    if (mainWnd != NULL)
-        hWnd = mainWnd->m_hWnd;
+    CWinApp* pApp = AfxGetApp();
+    if (pApp != NULL && pApp->m_pMainWnd != NULL)
+        hWnd = pApp->m_pMainWnd->m_hWnd;
 
-    if (m_directSound->SetCooperativeLevel(hWnd, DSSCL_PRIORITY) != DS_OK)
+    if (m_directSound->SetCooperativeLevel(hWnd, DSSCL_PRIORITY) != DS_OK) {
+        m_directSound->Release();
+        m_directSound = NULL;
         return;
+    }
 
     DSBUFFERDESC desc;
     memset(&desc, 0, sizeof desc);
     desc.dwSize = sizeof desc;
     desc.dwFlags = DSBCAPS_PRIMARYBUFFER;
 
-    if (m_directSound->CreateSoundBuffer(&desc, &m_primary, NULL) != DS_OK)
+    if (m_directSound->CreateSoundBuffer(&desc, &m_primary, NULL) != DS_OK) {
+        m_primary = NULL;
+        m_directSound->Release();
+        m_directSound = NULL;
         return;
+    }
 
     WAVEFORMATEX format;
+    memset(&format, 0, sizeof format);
     m_primary->GetFormat(&format, sizeof format, NULL);
     format.nChannels = 2;
     format.nSamplesPerSec = 22050;
@@ -88,14 +108,12 @@ SoundManager::SoundManager()
     format.wBitsPerSample = 16;
 
     if (m_primary->SetFormat(&format) == DS_OK) {
-        m_playing = 0;
-        m_nextId = 1;
-        for (int i = 0; i < 32; i++)
-            m_slots[i].id = 0;
         m_initialised = TRUE;
-        m_muted = FALSE;
     } else {
-        m_primary->GetFormat(&format, sizeof format, NULL);
+        m_primary->Release();
+        m_primary = NULL;
+        m_directSound->Release();
+        m_directSound = NULL;
     }
 }
 
@@ -106,7 +124,14 @@ SoundManager::~SoundManager()
     if (m_initialised) {
         StopAll();
         FlushCache();
-        m_directSound->Release();
+        if (m_primary != NULL) {
+            m_primary->Release();
+            m_primary = NULL;
+        }
+        if (m_directSound != NULL) {
+            m_directSound->Release();
+            m_directSound = NULL;
+        }
     }
 }
 
@@ -129,115 +154,141 @@ char* SoundManager::SoundPath(DWORD id)
 // 0x00406b20
 Sample* SoundManager::LoadSample(DWORD id)
 {
-    if (m_initialised) {
-        CFile file;
-        // REVIEW-QUIRK R-INJ-30: shareExclusive (0x10) | shareDenyWrite (0x20) adds up to 0x30, which is MFC's
-        // shareDenyRead: the file is opened read-only while denying other programs READ access (the game may
-        // want the same .wav at that moment). Also: the file.Read results are not checked, the "fact" chunk
-        // is assumed to be 4 bytes long, any other chunk (such as "LIST") makes the sound fail, and the
-        // error text built below is never shown or used.
-        if (file.Open(SoundPath(id), CFile::shareExclusive | CFile::shareDenyWrite, NULL)) {
-            char tag[5] = "xxxx";
-            PCMWAVEFORMAT format;
-            memset(&format, 0, sizeof format);
+    if (!m_initialised || m_directSound == NULL) {
+        return NULL;
+    }
 
-            file.Read(tag, 4);
-            // tag has room for 4 characters plus the zero that the initialiser "xxxx" put there
-            if (strcmp(tag, "RIFF") == 0) {
-                DWORD riffSize;
-                file.Read(&riffSize, 4);
-                file.Read(tag, 4);
-                if (strcmp(tag, "WAVE") == 0) {
-                    file.Read(tag, 4);
-                    if (strcmp(tag, "fmt ") == 0) {
-                        DWORD formatSize;
-                        file.Read(&formatSize, 4);
-                        file.Read(&format.wf.wFormatTag, 2);
-                        file.Read(&format.wf.nChannels, 2);
-                        file.Read(&format.wf.nSamplesPerSec, 4);
-                        file.Read(&format.wf.nAvgBytesPerSec, 4);
-                        file.Read(&format.wf.nBlockAlign, 2);
-                        file.Read(&format.wBitsPerSample, 2);
-                        if (formatSize > 16) {
-                            file.Seek(formatSize - 16, CFile::current);
-                        }
-                        file.Read(tag, 4);
-                        if (strcmp(tag, "fact") == 0) {
-                            file.Seek(8, CFile::current);
-                            file.Read(tag, 4);
-                        }
-                        if (strcmp(tag, "data") == 0) {
-                            DWORD dataSize;
-                            file.Read(&dataSize, 4);
+    CFile file;
+    // R-INJ-30: open read-only with shareDenyWrite (not shareExclusive|shareDenyWrite == shareDenyRead).
+    if (!file.Open(SoundPath(id), CFile::modeRead | CFile::shareDenyWrite, NULL)) {
+        return NULL;
+    }
 
-                            DSBUFFERDESC desc;
-                            memset(&desc, 0, sizeof desc);
-                            desc.dwSize = sizeof desc;
-                            // volume / pan / frequency control; static = keep the whole sound in (sound card) memory
-                            desc.dwFlags = DSBCAPS_CTRLDEFAULT | DSBCAPS_STATIC;
-                            desc.dwBufferBytes = dataSize;
-                            desc.lpwfxFormat = (LPWAVEFORMATEX)&format;
+    char tag[5] = "xxxx";
+    if (file.Read(tag, 4) != 4 || strcmp(tag, "RIFF") != 0) {
+        file.Close();
+        return NULL;
+    }
+    DWORD riffSize = 0;
+    if (file.Read(&riffSize, 4) != 4) {
+        file.Close();
+        return NULL;
+    }
+    if (file.Read(tag, 4) != 4 || strcmp(tag, "WAVE") != 0) {
+        file.Close();
+        return NULL;
+    }
 
-                            IDirectSoundBuffer* buffer;
-                            HRESULT result = m_directSound->CreateSoundBuffer(&desc, &buffer, NULL);
-                            if (result != DS_OK) {
-                                char errorText[76];
-                                switch (result) {
-                                case DSERR_OUTOFMEMORY:
-                                    strcpy(errorText, "Not enough memory");
-                                    break;
-                                case DSERR_NOAGGREGATION:
-                                    strcpy(errorText, "NO aggregation?");
-                                    break;
-                                case DSERR_INVALIDPARAM:
-                                    strcpy(errorText, "Invalid parameter");
-                                    break;
-                                case DSERR_ALLOCATED:
-                                    strcpy(errorText, "Resources already in use?");
-                                    break;
-                                case DSERR_BADFORMAT:
-                                    strcpy(errorText, "Wave format not supported");
-                                    break;
-                                }
-                                return NULL;
-                            }
+    PCMWAVEFORMAT format;
+    memset(&format, 0, sizeof format);
+    BOOL haveFmt = FALSE;
+    BOOL haveData = FALSE;
+    DWORD dataSize = 0;
+    DWORD dataPos = 0;
 
-                            void* part1;
-                            DWORD size1;
-                            void* part2;
-                            DWORD size2;
-                            result = buffer->Lock(0, dataSize, &part1, &size1, &part2, &size2, 0);
-                            if (result == DSERR_BUFFERLOST) {
-                                buffer->Restore();
-                                result = buffer->Lock(0, dataSize, &part1, &size1, &part2, &size2, 0);
-                            }
-                            if (result != DS_OK) {
-                                // REVIEW-BUG R-INJ-29: when Lock fails, the DirectSound buffer just created is neither returned nor
-                                // released: it leaks (with its sound memory) each time this happens.
-                                return NULL;
-                            }
-
-                            file.Read(part1, size1);
-                            if (part2 != NULL) {
-                                file.Read(part2, size2);
-                            }
-                            buffer->Unlock(part1, size1, part2, size2);
-
-                            Sample* sample = new Sample;
-                            sample->m_id = id;
-                            sample->m_lastUsed = m_clock;
-                            m_clock++;
-                            sample->m_size = dataSize;
-                            sample->m_useCount = 0;
-                            sample->m_buffer = buffer;
-                            return sample;
-                        }
-                    }
-                }
+    DWORD fileLen = file.GetLength();
+    LONG curPos = file.Seek(0, CFile::current);
+    while (curPos >= 0 && (DWORD)curPos + 8 <= fileLen) {
+        DWORD chunkSize = 0;
+        if (file.Read(tag, 4) != 4 || file.Read(&chunkSize, 4) != 4) {
+            break;
+        }
+        tag[4] = '\0';
+        LONG chunkStartPos = file.Seek(0, CFile::current);
+        if (chunkStartPos < 0) {
+            break;
+        }
+        DWORD chunkStart = (DWORD)chunkStartPos;
+        if (strcmp(tag, "fmt ") == 0 && chunkSize >= 16) {
+            if (file.Read(&format.wf.wFormatTag, 2) != 2 ||
+                file.Read(&format.wf.nChannels, 2) != 2 ||
+                file.Read(&format.wf.nSamplesPerSec, 4) != 4 ||
+                file.Read(&format.wf.nAvgBytesPerSec, 4) != 4 ||
+                file.Read(&format.wf.nBlockAlign, 2) != 2 ||
+                file.Read(&format.wBitsPerSample, 2) != 2) {
+                file.Close();
+                return NULL;
+            }
+            haveFmt = TRUE;
+        } else if (strcmp(tag, "data") == 0) {
+            dataSize = chunkSize;
+            dataPos = chunkStart;
+            haveData = TRUE;
+            if (haveFmt) {
+                break;
             }
         }
+        // Advance past this chunk (RIFF chunks are 2-byte aligned).
+        DWORD skip = chunkSize + (chunkSize & 1);
+        if (chunkStart + skip < chunkStart || chunkStart + skip > fileLen) {
+            break;
+        }
+        curPos = file.Seek((LONG)(chunkStart + skip), CFile::begin);
     }
-    return NULL;
+
+    if (!haveFmt || !haveData || dataSize == 0 || dataPos + dataSize < dataPos || dataPos + dataSize > fileLen) {
+        file.Close();
+        return NULL;
+    }
+
+    file.Seek((LONG)dataPos, CFile::begin);
+
+    DSBUFFERDESC desc;
+    memset(&desc, 0, sizeof desc);
+    desc.dwSize = sizeof desc;
+    desc.dwFlags = DSBCAPS_CTRLDEFAULT | DSBCAPS_STATIC;
+    desc.dwBufferBytes = dataSize;
+    desc.lpwfxFormat = (LPWAVEFORMATEX)&format;
+
+    IDirectSoundBuffer* buffer = NULL;
+    if (m_directSound->CreateSoundBuffer(&desc, &buffer, NULL) != DS_OK || buffer == NULL) {
+        file.Close();
+        return NULL;
+    }
+
+    void* part1 = NULL;
+    DWORD size1 = 0;
+    void* part2 = NULL;
+    DWORD size2 = 0;
+    HRESULT result = buffer->Lock(0, dataSize, &part1, &size1, &part2, &size2, 0);
+    if (result == DSERR_BUFFERLOST) {
+        buffer->Restore();
+        result = buffer->Lock(0, dataSize, &part1, &size1, &part2, &size2, 0);
+    }
+    if (result != DS_OK) {
+        // R-INJ-29: release buffer if Lock fails so DirectSound memory does not leak.
+        buffer->Release();
+        file.Close();
+        return NULL;
+    }
+
+    BOOL readOk = TRUE;
+    if (part1 != NULL && size1 > 0 && file.Read(part1, size1) != size1) {
+        readOk = FALSE;
+    }
+    if (readOk && part2 != NULL && size2 > 0 && file.Read(part2, size2) != size2) {
+        readOk = FALSE;
+    }
+    buffer->Unlock(part1, size1, part2, size2);
+    file.Close();
+
+    if (!readOk) {
+        buffer->Release();
+        return NULL;
+    }
+
+    Sample* sample = new Sample;
+    if (sample == NULL) {
+        buffer->Release();
+        return NULL;
+    }
+    sample->m_id = id;
+    sample->m_lastUsed = m_clock;
+    m_clock++;
+    sample->m_size = (int)dataSize;
+    sample->m_useCount = 0;
+    sample->m_buffer = buffer;
+    return sample;
 }
 
 // Starts a sample in the first free slot (a duplicate of its buffer if the buffer is already playing),
@@ -245,27 +296,34 @@ Sample* SoundManager::LoadSample(DWORD id)
 // 0x00406fd0
 int SoundManager::StartSlot(Sample* sample, int volume, int pan, BOOL loop)
 {
-    IDirectSoundBuffer* buffer = sample->m_buffer;
-    HRESULT result = DS_OK;
-    DWORD flags = 0;
-    DWORD status;
-    int i = 0;
-
-    if (!m_initialised || m_playing == 32) {
+    if (!m_initialised || sample == NULL || sample->m_buffer == NULL || m_playing >= 32) {
         return -1;
     }
 
-    // (reads m_slots[32] before testing i < 32 if every slot were busy; the m_playing == 32 test above
-    // prevents that as long as m_playing is right)
-    while (m_slots[i].id != 0 && i < 32) {
+    int i = 0;
+    while (i < 32 && m_slots[i].id != 0) {
         i++;
     }
+    if (i >= 32) {
+        return -1;
+    }
 
+    IDirectSoundBuffer* buffer = sample->m_buffer;
     SoundSlot* slot = &m_slots[i];
+    DWORD status = 0;
+    HRESULT result = DS_OK;
 
     buffer->GetStatus(&status);
     if (status & DSBSTATUS_PLAYING) {
-        result = m_directSound->DuplicateSoundBuffer(buffer, &slot->buffer);
+        IDirectSoundBuffer* dup = NULL;
+        result = m_directSound->DuplicateSoundBuffer(buffer, &dup);
+        // R-INJ-28: only assign slot->sample and increment use count if DuplicateSoundBuffer succeeded.
+        if (result != DS_OK || dup == NULL) {
+            slot->buffer = NULL;
+            slot->sample = NULL;
+            return -1;
+        }
+        slot->buffer = dup;
         slot->sample = sample;
         sample->m_useCount++;
     } else {
@@ -273,22 +331,22 @@ int SoundManager::StartSlot(Sample* sample, int volume, int pan, BOOL loop)
         slot->sample = NULL;
     }
 
-    // REVIEW-BUG R-INJ-28: failure is not reported. If DuplicateSoundBuffer or Play fails the slot stays
-    // free (id 0) but the slot number is still returned as if the sound were playing; Play then marks
-    // that free slot "controlled". A failed duplicate also leaves the sample's use count raised for good,
-    // so the cache can never evict that sample.
-    if (result == DS_OK) {
-        if (loop) {
-            flags = DSBPLAY_LOOPING;
+    DWORD flags = loop ? DSBPLAY_LOOPING : 0;
+    slot->buffer->SetVolume(volume);
+    slot->buffer->SetPan(pan);
+    if (slot->buffer->Play(0, 0, flags) != DS_OK) {
+        // R-INJ-28: clean up duplicate and return -1 on Play failure.
+        if (slot->sample != NULL) {
+            slot->buffer->Release();
+            slot->sample->m_useCount--;
         }
-        slot->buffer->SetVolume(volume);
-        slot->buffer->SetPan(pan);
-        if (slot->buffer->Play(0, 0, flags) == DS_OK) {
-            slot->id = ++m_nextId;
-            m_playing++;
-        }
+        slot->buffer = NULL;
+        slot->sample = NULL;
+        return -1;
     }
 
+    slot->id = ++m_nextId;
+    m_playing++;
     slot->controlled = FALSE;
     slot->fadeStep = 0;
     return i;
@@ -400,15 +458,22 @@ void SoundManager::Update()
 // 0x00407260
 void SoundManager::StopSlot(int slot)
 {
+    if (slot < 0 || slot >= 32) {
+        return;
+    }
     if (m_playing != 0 && m_initialised) {
         SoundSlot* s = &m_slots[slot];
         if (s->id != 0) {
             s->id = 0;
-            s->buffer->Stop();
-            if (s->sample != NULL) {
-                s->buffer->Release();
-                s->sample->m_useCount--;
+            if (s->buffer != NULL) {
+                s->buffer->Stop();
+                if (s->sample != NULL) {
+                    s->buffer->Release();
+                    s->sample->m_useCount--;
+                }
             }
+            s->buffer = NULL;
+            s->sample = NULL;
             m_playing--;
         }
     }
@@ -475,13 +540,14 @@ int SoundManager::FlushCache()
 // 0x004073e0
 int SoundManager::RemoveSample(int index)
 {
-    // (off by one: index == size passes the test and reads one past the end; MakeRoom never asks for that)
-    if (index > m_samples.GetSize()) {
+    if (index < 0 || index >= m_samples.GetSize()) {
         return 3;
     }
     Sample* sample = (Sample*)m_samples.GetAt(index);
-    m_cacheUsed = m_cacheUsed - sample->m_size;
-    DeleteSample(sample);
+    if (sample != NULL) {
+        m_cacheUsed = m_cacheUsed - sample->m_size;
+        DeleteSample(sample);
+    }
     m_samples.RemoveAt(index, 1);
     return 0;
 }
@@ -537,7 +603,7 @@ int SoundManager::MakeRoom(int bytes)
 int SoundManager::SampleFileSize(DWORD id)
 {
     CFile file;
-    if (!file.Open(SoundPath(id), CFile::modeRead | CFile::shareExclusive | CFile::shareDenyWrite, NULL)) {
+    if (!file.Open(SoundPath(id), CFile::modeRead | CFile::shareDenyWrite, NULL)) {
         return 0;
     }
     return (int)file.GetLength();
@@ -650,14 +716,15 @@ int SoundManager::Stop(int handle, BOOL fade)
     if (handle < 0 || handle > 31) {
         return 4;
     }
+    if (m_slots[handle].id == 0 || m_slots[handle].buffer == NULL) {
+        return 4;
+    }
     m_slots[handle].controlled = FALSE;
     if (fade == 0) {
         StopSlot(handle);
         return 0;
     }
     long volume;
-    // (the slot is not checked to be in use: fading a handle that never played would use a NULL buffer.
-    // The Injector never fades.)
     m_slots[handle].buffer->GetVolume(&volume);
     // volume step per Update to reach silence (-10000 = -100 dB) in 15 steps
     m_slots[handle].fadeStep = (-10000 - volume) / 15;

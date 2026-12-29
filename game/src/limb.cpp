@@ -8,6 +8,7 @@
 // Compiler-generated, not reconstructed as source: 0x0042f9c0 scalar deleting destructor, 0x0042f9f0 / 0x0042fa00 the
 // AFX_CLASSINIT initializer (static object below), EH unwind funclets 0x0042f97f / 0x0042f9a9 / 0x0043063a / 0x004306a3.
 #include <windows.h>
+#include <string.h>
 #include "limb.h"
 
 // RE_CLASS(Limb)
@@ -55,7 +56,11 @@ CArchive& AFXAPI operator>>(CArchive& ar, Limb*& pOb)
 Limb::Limb(Limb* next, LimbData* data, CGallery* gallery, BYTE basePose)
 {
     m_next = next;
-    m_data = *data;
+    if (data != NULL) {
+        m_data = *data;
+    } else {
+        memset(&m_data, 0, sizeof(m_data));
+    }
     m_gallery = gallery;
     m_basePose = basePose;
     m_angle = 1;

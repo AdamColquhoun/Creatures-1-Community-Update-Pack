@@ -44,7 +44,11 @@ const AFX_MSGMAP* CAddThemeDlg::GetMessageMap() const
 // 0x0040e190
 CAddThemeDlg::CAddThemeDlg(LPCSTR caption, CWnd* pParent) : CDialog(CAddThemeDlg::IDD, pParent)
 {
-    strcpy(m_caption, caption);
+    if (caption != NULL) {
+        lstrcpynA(m_caption, caption, sizeof(m_caption));
+    } else {
+        m_caption[0] = '\0';
+    }
     m_name = "";
 }
 

@@ -94,7 +94,7 @@ BOOL MyToolBar::Create(CWnd* pParentWnd)
         logFont.lfHeight = -12;
         logFont.lfWeight = FW_BOLD;
         logFont.lfPitchAndFamily = VARIABLE_PITCH | FF_SWISS;
-        lstrcpy(logFont.lfFaceName, "Arial");
+        lstrcpynA(logFont.lfFaceName, "Arial", LF_FACESIZE);
 // If the font can't be made, the box keeps its default font (still a success).
         if (!m_font.Attach(CreateFontIndirect(&logFont)))
             return TRUE;

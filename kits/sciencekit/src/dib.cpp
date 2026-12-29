@@ -71,13 +71,11 @@ CDIB::CDIB()
 CDIB::~CDIB()
 {
     if (m_bMyBits && m_pBits != NULL) {
-        delete m_pBits;
+        delete[] m_pBits;
         m_pBits = NULL;
     }
-    // Note: m_pBMI and m_pBits were allocated as arrays (new BYTE[]) but are freed
-    // with plain delete; harmless for bytes with this compiler.
     if (m_pBMI != NULL) {
-        delete m_pBMI;
+        delete[] (BYTE*)m_pBMI;
         m_pBMI = NULL;
     }
 }
@@ -89,27 +87,39 @@ void CDIB::Serialize(CArchive& ar)
 {
     if (ar.IsStoring())
     {
-        ar.Write(m_pBMI, 0x428);
-        ar.Write(m_pBits, m_pBMI->bmiHeader.biSizeImage);
+        if (m_pBMI != NULL && m_pBits != NULL) {
+            ar.Write(m_pBMI, 0x428);
+            ar.Write(m_pBits, m_pBMI->bmiHeader.biSizeImage);
+        }
         return;
     }
 
-    if (m_pBMI != NULL)
+    if (m_pBMI != NULL) {
         delete[] (BYTE*)m_pBMI;
+        m_pBMI = NULL;
+    }
 
     m_pBMI = (BITMAPINFO*)new BYTE[0x428];
     if (m_pBMI != NULL)
     {
         ar.Read(m_pBMI, 0x428);
 
-        if (m_pBits != NULL && m_bMyBits)
+        if (m_pBits != NULL && m_bMyBits) {
             delete[] m_pBits;
+            m_pBits = NULL;
+        }
 
-        m_pBits = new BYTE[m_pBMI->bmiHeader.biSizeImage];
+        DWORD imageSize = m_pBMI->bmiHeader.biSizeImage;
+        if (imageSize == 0) {
+            m_pBits = NULL;
+            m_bMyBits = FALSE;
+            return;
+        }
+        m_pBits = new BYTE[imageSize];
         if (m_pBits != NULL)
         {
             m_bMyBits = TRUE;
-            ar.Read(m_pBits, m_pBMI->bmiHeader.biSizeImage);
+            ar.Read(m_pBits, imageSize);
         }
     }
 }
@@ -123,85 +133,119 @@ BOOL CDIB::FreeBits()
     if (m_bMyBits == FALSE || m_pBits == NULL) {   // this+0xc tested first, then this+0x8
         return FALSE;
     }
-    delete m_pBits;          // scalar delete of BYTE*: plain call to operator_delete_731 (0x00410b2a)
+    delete[] m_pBits;
     m_pBits = NULL;          // this+0x8
     m_bMyBits = FALSE;       // this+0xc
     return TRUE;
 }
 
-// Reads a 256-colour .bmp file. Shows a message box and returns FALSE if the
-// file cannot be opened or read, or is not 8 bits per pixel.
-// REVIEW-QUIRK R-SCI-05: the file layout is assumed rather than read: the
-// 0x428 bytes after the 14-byte file header are taken as a 40-byte header plus
-// a full 256-colour table, and the pixels are read straight after them instead
-// of from bfOffBits. A .bmp with a smaller colour table or a bigger header would
-// load garbled. The game's own .bmp files all have the assumed layout.
+// Reads a 256-colour .bmp file, respecting biSize, biClrUsed and bfOffBits.
+// Shows a message box and returns FALSE if the file cannot be opened or read,
+// or is not 8 bits per pixel.
 // 0x00407e20
 BOOL CDIB::Load(LPCSTR pszFileName)
 {
     CFile file;
     CFileException fexc;
     BITMAPFILEHEADER bfh;
-    LPCSTR pszText;
-    int nRead;
-    UINT nSize;
-    UINT nGot;
-    BOOL bResult;
+    LPCSTR pszText = NULL;
+    BOOL bResult = FALSE;
+
+    if (pszFileName == NULL)
+        return FALSE;
 
     if (file.Open(pszFileName, CFile::modeRead | CFile::shareDenyWrite, &fexc) == 0) {
-        // ReportError shows MFC's own message for the open failure; only if it could
-        // not, the generic text is shown instead.
         if (fexc.ReportError(0, 0) == 0) {
             pszText = "Failed to open file.";
             goto showMessage;
         }
+        return FALSE;
     }
-    else {
-        nRead = file.Read(&bfh, sizeof(BITMAPFILEHEADER));
-        if (nRead == sizeof(BITMAPFILEHEADER)) {
-            if (m_pBMI != NULL) {
-                delete m_pBMI;
-                m_pBMI = NULL;
-            }
-            m_pBMI = (BITMAPINFO*)new BYTE[0x428];
-            if (m_pBMI == NULL) goto fail;
-            nRead = file.Read(m_pBMI, 0x428);
-            if (nRead == 0x428) {
-                if (m_pBMI->bmiHeader.biBitCount == 8) {
-                    // Pixel data size = file size minus the offset where the pixels start.
-                    nSize = bfh.bfSize - bfh.bfOffBits;
-                    // The old pixels are deleted without looking at m_bMyBits; harmless in this
-                    // program, because Load is only ever called on a brand-new CDIB.
-                    if (m_pBits != NULL) {
-                        delete m_pBits;
-                        m_pBits = NULL;
-                    }
-                    m_bMyBits = TRUE;
-                    m_pBits = new BYTE[nSize];
-                    if (m_pBits == NULL) goto fail;
-                    nGot = file.Read(m_pBits, nSize);
-                    if (nGot == nSize) {
-                        file.Close();
-                        bResult = TRUE;
-                        goto done;
-                    }
-                    pszText = "Failed to read file";
-                }
-                else {
-                    pszText = "256 colour bit map required.";
-                }
-            }
-            else {
-                pszText = "Failed to read file.";
-            }
-        }
-        else {
+
+    {
+        DWORD fileLen = file.GetLength();
+        if (file.Read(&bfh, sizeof(BITMAPFILEHEADER)) != sizeof(BITMAPFILEHEADER)) {
             pszText = "Failed to read file.";
+            goto showMessage;
         }
-showMessage:
-        AfxMessageBox(pszText, 0, 0);
+        if (bfh.bfType != 0x4d42 ||
+            bfh.bfOffBits < sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER) ||
+            bfh.bfOffBits > fileLen) {
+            pszText = "Failed to read file.";
+            goto showMessage;
+        }
+
+        if (m_pBMI != NULL) {
+            delete[] (BYTE*)m_pBMI;
+            m_pBMI = NULL;
+        }
+        m_pBMI = (BITMAPINFO*)new BYTE[0x428];
+        if (m_pBMI == NULL)
+            goto fail;
+        memset(m_pBMI, 0, 0x428);
+
+        if (file.Read(&m_pBMI->bmiHeader, sizeof(BITMAPINFOHEADER)) != sizeof(BITMAPINFOHEADER)) {
+            pszText = "Failed to read file.";
+            goto showMessage;
+        }
+        DWORD biSize = m_pBMI->bmiHeader.biSize;
+        if (biSize < sizeof(BITMAPINFOHEADER) ||
+            sizeof(BITMAPFILEHEADER) + biSize > bfh.bfOffBits) {
+            pszText = "Failed to read file.";
+            goto showMessage;
+        }
+        if (m_pBMI->bmiHeader.biBitCount != 8) {
+            pszText = "256 colour bit map required.";
+            goto showMessage;
+        }
+        if (biSize > sizeof(BITMAPINFOHEADER)) {
+            file.Seek((LONG)(sizeof(BITMAPFILEHEADER) + biSize), CFile::begin);
+            m_pBMI->bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        }
+
+        // Read whatever palette entries lie between the header and bfOffBits (up to 256).
+        DWORD availColorBytes = bfh.bfOffBits - (sizeof(BITMAPFILEHEADER) + biSize);
+        if (availColorBytes > 256 * sizeof(RGBQUAD))
+            availColorBytes = 256 * sizeof(RGBQUAD);
+        if (availColorBytes > 0) {
+            if (file.Read(m_pBMI->bmiColors, availColorBytes) != availColorBytes) {
+                pszText = "Failed to read file.";
+                goto showMessage;
+            }
+        }
+
+        // Seek explicitly to the file's pixel data offset.
+        file.Seek((LONG)bfh.bfOffBits, CFile::begin);
+
+        DWORD pixelEnd = (bfh.bfSize >= bfh.bfOffBits && bfh.bfSize <= fileLen) ? bfh.bfSize : fileLen;
+        UINT nSize = pixelEnd - bfh.bfOffBits;
+        if (nSize == 0) {
+            pszText = "Failed to read file.";
+            goto showMessage;
+        }
+        if (m_pBits != NULL && m_bMyBits) {
+            delete[] m_pBits;
+        }
+        m_pBits = NULL;
+        m_bMyBits = TRUE;
+        m_pBits = new BYTE[nSize];
+        if (m_pBits == NULL)
+            goto fail;
+        UINT nGot = file.Read(m_pBits, nSize);
+        if (nGot == nSize) {
+            file.Close();
+            bResult = TRUE;
+            goto done;
+        }
+        delete[] m_pBits;
+        m_pBits = NULL;
+        pszText = "Failed to read file";
     }
+
+showMessage:
+    AfxMessageBox(pszText, 0, 0);
 fail:
+    file.Close();
     bResult = FALSE;
 done:
     return bResult;
@@ -213,66 +257,59 @@ done:
 // 0x00408010
 BOOL CDIB::Create(int width, int height, RGBQUAD* pColors)
 {
-    DWORD stride = (width + 3U) & 0xfffffffc;
+    if (width <= 0 || height <= 0 || pColors == NULL)
+        return FALSE;
+
+    DWORD stride = ((DWORD)width + 3U) & 0xfffffffc;
+    if ((DWORD)height > 0x7fffffffU / stride)
+        return FALSE;
 
     if (m_pBMI != NULL) {
-        operator delete((void*)m_pBMI);
+        delete[] (BYTE*)m_pBMI;
         m_pBMI = NULL;
     }
 
-    m_pBMI = (BITMAPINFO*)operator new(0x428);
+    m_pBMI = (BITMAPINFO*)new BYTE[0x428];
     if (m_pBMI == NULL) {
         return FALSE;
     }
 
-    // 0x10a DWORDs = 0x428 bytes: clear header and colour table.
-    DWORD* pDword = (DWORD*)m_pBMI;
-    for (int n = 0x10a; n != 0; n--) {
-        *pDword = 0;
-        pDword++;
-    }
+    memset(m_pBMI, 0, 0x428);
 
     // 0x28 = 40, the size of BITMAPINFOHEADER.
     m_pBMI->bmiHeader.biSize = 0x28;
-    m_pBMI->bmiHeader.biWidth = stride;
+    m_pBMI->bmiHeader.biWidth = (LONG)stride;
     m_pBMI->bmiHeader.biHeight = height;
     m_pBMI->bmiHeader.biPlanes = 1;
     m_pBMI->bmiHeader.biBitCount = 8;
     m_pBMI->bmiHeader.biCompression = 0;
-    m_pBMI->bmiHeader.biSizeImage = height * stride;
+    m_pBMI->bmiHeader.biSizeImage = (DWORD)height * stride;
     // About 96 dots per inch, expressed in pixels per metre (3790 / 3780).
     m_pBMI->bmiHeader.biXPelsPerMeter = 0xece;
     m_pBMI->bmiHeader.biYPelsPerMeter = 0xec4;
     m_pBMI->bmiHeader.biClrUsed = 0;
     m_pBMI->bmiHeader.biClrImportant = 0;
 
-    pDword = (DWORD*)m_pBMI->bmiColors;
-    DWORD* pSrc = (DWORD*)pColors;
-    for (int n = 0x100; n != 0; n--) {
-        *pDword = *pSrc;
-        pSrc++;
-        pDword++;
-    }
+    memcpy(m_pBMI->bmiColors, pColors, 256 * sizeof(RGBQUAD));
 
-    if (m_pBits != NULL) {
-        operator delete((void*)m_pBits);
-        m_pBits = NULL;
+    if (m_pBits != NULL && m_bMyBits) {
+        delete[] m_pBits;
     }
+    m_pBits = NULL;
 
     m_bMyBits = TRUE;
-    m_pBits = (BYTE*)operator new(m_pBMI->bmiHeader.biSizeImage);
+    m_pBits = new BYTE[m_pBMI->bmiHeader.biSizeImage];
     return m_pBits != NULL;
 }
 
 // Returns the address of the byte for pixel (x, y), with y counted from the
 // top. Because rows are stored bottom-up, row y is at (height - 1 - y). NULL
-// if x or y is too big.
-// REVIEW-BUG R-SCI-06: negative x or y are not rejected, so they produce an
-// address outside the pixel buffer. The scanner page only passes positions it
-// computed itself, so this does not happen in practice.
+// if x or y is negative or out of bounds, or if there is no bitmap.
 // 0x00408110
 BYTE* CDIB::GetPixelAddress(int x, int y)
 {
+    if (m_pBMI == NULL || m_pBits == NULL || x < 0 || y < 0)
+        return NULL;
     int width = m_pBMI->bmiHeader.biWidth;
     if (x < width) {
         int height = m_pBMI->bmiHeader.biHeight;
@@ -287,8 +324,15 @@ BYTE* CDIB::GetPixelAddress(int x, int y)
 // 0x00408150
 void CDIB::GetRect(RECT* pRect)
 {
+    if (pRect == NULL)
+        return;
     pRect->top = 0;
     pRect->left = 0;
+    if (m_pBMI == NULL) {
+        pRect->bottom = 0;
+        pRect->right = 0;
+        return;
+    }
     pRect->bottom = m_pBMI->bmiHeader.biHeight;
     pRect->right = m_pBMI->bmiHeader.biWidth;
 }

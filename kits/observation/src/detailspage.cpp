@@ -25,10 +25,44 @@
 #include <windows.h>
 #include <mbstring.h>
 #include <stdlib.h>
+#include <string.h>
 #include "detailspage.h"
 #include "overviewsheet.h"
 #include "optionspage.h"
 #include "alertdlg.h"
+
+// Re-entrancy guard for RefreshList / poll timer when an alert DoModal() runs a message loop (R-OBS-12).
+static BOOL s_inRefresh = FALSE;
+
+// Returns positive stage number if s is an all-ASCII-digit positive integer (e.g. "1".."8"), else 0 (R-OBS-10).
+static int ParsePregnancyStage(const CString& s)
+{
+    int len = s.GetLength();
+    if (len <= 0)
+        return 0;
+    for (int i = 0; i < len; i++) {
+        char c = s[i];
+        if (c < '0' || c > '9')
+            return 0;
+    }
+    int stage = atoi(s);
+    return stage > 0 ? stage : 0;
+}
+
+// Parses "<digits>%" life-force text; returns FALSE for dead / non-numeric text (R-OBS-09).
+static BOOL ParseLifeForce(const CString& s, int* outLife)
+{
+    int len = s.GetLength();
+    if (len < 2 || s[len - 1] != '%')
+        return FALSE;
+    for (int i = 0; i < len - 1; i++) {
+        char c = s[i];
+        if (c < '0' || c > '9')
+            return FALSE;
+    }
+    *outLife = atoi(s.Left(len - 1));
+    return TRUE;
+}
 
 // RE_CLASS(CDetailsPage)
 // RE_HOOK(CreateObject, 0x00405070)
@@ -89,6 +123,9 @@ CRuntimeClass* CDetailsPage::GetRuntimeClass() const
 CDetailsPage::CDetailsPage() : CPropertyPage(CDetailsPage::IDD)
 {
     m_macro = 0;
+    m_scriptLoaded = FALSE;
+    memset(&m_column, 0, sizeof(m_column));
+    memset(&m_item, 0, sizeof(m_item));
     m_count = 0;
     m_nearDeathResult = 0;
     for (int i = 0; i < 13; i++) {
@@ -99,6 +136,8 @@ CDetailsPage::CDetailsPage() : CPropertyPage(CDetailsPage::IDD)
     }
     m_rearmDelay = 30000;
     m_nextTimerId = 10;
+    m_sheet = NULL;
+    m_options = NULL;
     m_paused = FALSE;
 }
 
@@ -127,68 +166,75 @@ const AFX_MSGMAP* CDetailsPage::GetMessageMap() const
 // 0x00405590
 void CDetailsPage::OnTimer(UINT nIDEvent)
 {
-    if (!m_paused) {
-        // REVIEW-QUIRK R-OBS-17: every timer refreshes, not only timer 5: each 30 s re-arm timer causes an
-        // extra poll. While frozen nothing happens at all: the re-arm timers keep firing every 30 s without
-        // being killed, and the rows stay disarmed until the list runs again. m_nextTimerId only grows.
-        ReadCreatures();
-        RefreshList();
-        int i = 0;
-        int remaining = 13;
-        do {
-            if (nIDEvent == m_rowTimer[i]) {
-                ::KillTimer(m_hWnd, m_rowTimer[i]);
+    // Always process per-row re-arm timers, even while paused (R-OBS-17).
+    if (nIDEvent != 0 && nIDEvent != 5) {
+        for (int i = 0; i < 13; i++) {
+            if (m_rowTimer[i] != 0 && nIDEvent == m_rowTimer[i]) {
+                if (m_hWnd != NULL)
+                    ::KillTimer(m_hWnd, m_rowTimer[i]);
                 m_rowTimer[i] = 0;
                 m_nearDeathArmed[i] = TRUE;
             }
-            i++;
-            remaining--;
-        } while (remaining != 0);
+        }
         CPropertyPage::OnTimer(nIDEvent);
+        return;
     }
+
+    // Only timer 5 triggers a poll, and never re-enter while an alert DoModal() is open (R-OBS-12, R-OBS-17).
+    if (nIDEvent == 5 && !m_paused && !s_inRefresh) {
+        if (ReadCreatures()) {
+            RefreshList();
+        }
+    }
+    CPropertyPage::OnTimer(nIDEvent);
 }
 
 // Asks the game for every creature's status and splits the reply into m_creatures (at most 13).
-// A new mode-1 holder is made for every poll (InitMacro frees the previous one first).
+// Reuses the mode-1 macro holder across polls and leaves the existing list intact on transient
+// link/script failures (R-OBS-18).
 // 0x004055f0
 BOOL CDetailsPage::ReadCreatures()
 {
-    m_macro = m_sheet->InitMacro(1, m_macro);
-    if (!m_macro)
+    if (m_sheet == NULL || m_sheet->m_closing || m_sheet->m_buffer == NULL)
         return FALSE;
-    LPCSTR reply = NULL;
-    // GETB OVVD fills the reply buffer with all creature records ('&' between records, '|' between
-    // fields); see the file overview for the fields.
-    if (!m_sheet->m_closing && LoadRequest("inst,dde: getb ovvd,endm")) {
-        if (!m_sheet->RequestReply(m_macro))
+
+    // Reuse the macro holder when possible; recreate once if loading fails (e.g. stale handle).
+    if (m_macro == 0) {
+        m_macro = m_sheet->InitMacro(1, 0);
+        if (!m_macro)
             return FALSE;
-        reply = m_sheet->m_buffer;
     }
-    // REVIEW-QUIRK R-OBS-18: if the script could not be loaded (or the kit is closing), reply stays NULL,
-    // which CString turns into "", so m_count becomes 0 and RefreshList deletes every row; a failed
-    // RequestReply instead keeps the old data. One hiccup on the link therefore blanks the list (and
-    // resets nothing of the per-row alert state).
+
+    if (!LoadRequest("inst,dde: getb ovvd,endm")) {
+        m_macro = m_sheet->InitMacro(1, m_macro);
+        if (!m_macro || !LoadRequest("inst,dde: getb ovvd,endm"))
+            return FALSE;
+    }
+
+    if (!m_sheet->RequestReply(m_macro) || m_sheet->m_buffer == NULL)
+        return FALSE;
+
+    LPCSTR reply = m_sheet->m_buffer;
     CString data(reply);
     CString token;
-    BOOL done = FALSE;
-    if (data == "")
-        done = TRUE;
+    BOOL done = (data == "");
     int count = 0;
-    // REVIEW-QUIRK R-OBS-13: only the first 13 creatures are read; any more are silently left out of the
-    // list (and get no alerts). The per-row arrays have 13 entries too.
+    // R-OBS-13: fixed layout holds at most 13 creature records (m_creatures[13]).
     while (!done && count < 13) {
         NextToken(data, token, '&');
-        NextToken(token, m_creatures[count].m_name, '|');
-        NextToken(token, m_creatures[count].m_moniker, '|');
-        NextToken(token, m_creatures[count].m_sex, '|');
-        NextToken(token, m_creatures[count].m_age, '|');
-        NextToken(token, m_creatures[count].m_pregnancy, '|');
-        NextToken(token, m_creatures[count].m_lifeForce, '|');
-        NextToken(token, m_creatures[count].m_medical, '|');
-        // m_extra gets the room number. NextToken stops at the next '|', so the x and y fields that follow
-        // are dropped.
-        NextToken(token, m_creatures[count].m_extra, '|');
-        count++;
+        if (token != "") {
+            NextToken(token, m_creatures[count].m_name, '|');
+            NextToken(token, m_creatures[count].m_moniker, '|');
+            NextToken(token, m_creatures[count].m_sex, '|');
+            NextToken(token, m_creatures[count].m_age, '|');
+            NextToken(token, m_creatures[count].m_pregnancy, '|');
+            NextToken(token, m_creatures[count].m_lifeForce, '|');
+            NextToken(token, m_creatures[count].m_medical, '|');
+            // m_extra gets the room number. NextToken stops at the next '|', so the x and y fields that follow
+            // are dropped.
+            NextToken(token, m_creatures[count].m_extra, '|');
+            count++;
+        }
         if (data == "")
             done = TRUE;
     }
@@ -203,7 +249,7 @@ void CDetailsPage::Setup(COverviewSheet* sheet, COptionsPage* options)
 {
     m_options = options;
     m_sheet = sheet;
-    m_paused = sheet->IsPaused();
+    m_paused = (sheet != NULL) ? sheet->IsPaused() : FALSE;
 }
 
 // Loads the script into the current holder (through the sheet). FALSE if there is no holder or no
@@ -211,11 +257,7 @@ void CDetailsPage::Setup(COverviewSheet* sheet, COptionsPage* options)
 // 0x00405810
 BOOL CDetailsPage::LoadRequest(LPCSTR script)
 {
-    if (!m_macro) {
-        m_scriptLoaded = FALSE;
-        return FALSE;
-    }
-    if (!script) {
+    if (!m_sheet || !m_macro || !script) {
         m_scriptLoaded = FALSE;
         return FALSE;
     }
@@ -235,9 +277,7 @@ void CDetailsPage::NextToken(CString& source, CString& token, char separator)
         source.Empty();
         return;
     }
-    for (int i = 0; i < pos; i++) {
-        token += source[i];
-    }
+    token = source.Left(pos);
     source = source.Right(source.GetLength() - pos - 1);
 }
 
@@ -248,15 +288,13 @@ void CDetailsPage::NextToken(CString& source, CString& token, char separator)
 BOOL CDetailsPage::OnInitDialog()
 {
     CPropertyPage::OnInitDialog();
-    m_paused = m_sheet->IsPaused();
+    m_paused = (m_sheet != NULL) ? m_sheet->IsPaused() : FALSE;
     m_imageList.Create(0x8e, 16, 1, RGB(255, 255, 255));
 
-    // inline CListCtrl::SetImageList(&m_imageList, LVSIL_SMALL), with GetSafeHandle()'s NULL test
-    LPARAM hImageList = 0;
-    if (&m_imageList != NULL) {
-        hImageList = (LPARAM)m_imageList.m_hImageList;
+    if (m_imageList.m_hImageList != NULL && m_list.m_hWnd != NULL) {
+        LPARAM hImageList = (LPARAM)m_imageList.m_hImageList;
+        CImageList::FromHandle((HIMAGELIST)::SendMessage(m_list.m_hWnd, LVM_SETIMAGELIST, LVSIL_SMALL, hImageList));
     }
-    CImageList::FromHandle((HIMAGELIST)::SendMessage(m_list.m_hWnd, LVM_SETIMAGELIST, LVSIL_SMALL, hImageList));
 
     m_column.fmt = LVCFMT_LEFT;
     m_column.mask = LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM;
@@ -274,186 +312,236 @@ BOOL CDetailsPage::OnInitDialog()
     for (int i = 0; i < 7; i++) {
         m_column.cx = widths[i];
         m_column.iSubItem = i;
-        m_column.pszText = titles[i].GetBuffer(1);
+        char titleBuf[128];
+        lstrcpynA(titleBuf, (LPCSTR)titles[i], sizeof(titleBuf));
+        m_column.pszText = titleBuf;
         ::SendMessage(m_list.m_hWnd, LVM_INSERTCOLUMN, i, (LPARAM)&m_column);
     }
 
     m_item.mask = LVIF_TEXT | LVIF_IMAGE;
     m_item.iSubItem = 0;
-    ReadCreatures();
-    RefreshList();
+    if (ReadCreatures()) {
+        RefreshList();
+    }
     SetTimer(5, 3000, NULL);
     return TRUE;
 }
 
-// Brings the list in line with m_creatures: for every record, find its row by moniker and update it,
-// or insert a new row; then delete the rows whose creature is gone. Also picks each row's icon and
-// shows the enabled alerts: pregnancy (stage "1"), birth soon (stage "7" / "8"), life force below the
-// warn level (at most once per 30 s per row).
+// Brings the list in line with m_creatures: deletes vanished rows (backwards, shifting per-row
+// alert state), updates rows whose moniker matches m_creatures[r], inserts new rows from
+// m_creatures[r] (never past 13 rows), picks each row's icon, and shows queued alert boxes after
+// the list update completes (with re-entrancy guarded).
 // 0x00405b00
 void CDetailsPage::RefreshList()
 {
-    int item;
+    if (s_inRefresh || m_options == NULL || m_list.m_hWnd == NULL)
+        return;
 
-    for (int r = 0; r < m_count; r++) {
-        BOOL found = FALSE;
-        for (item = 0; item < m_list.GetItemCount(); item++) {
-            BOOL same = m_creatures[r].m_moniker == m_list.GetItemText(item, 1);
-            if (same) {
-                // REVIEW-BUG R-OBS-01: from here on the row is filled from m_creatures[item] (the ROW number) instead of
-                // m_creatures[r] (the record that matched). It only works while row i holds record i. When a creature
-                // in the middle leaves the world, the later rows show the next creature's data (or stale data from an
-                // earlier poll) for one cycle, and the alerts may name the wrong creature. Worse, the "not found"
-                // branch below inserts m_creatures[item] with item = the row count, i.e. some other record (or a stale
-                // or empty one) instead of the new creature. A creature that is not in row order then never appears
-                // and every poll adds another wrong row. Past 13 rows, m_creatures[item] is read beyond its 13
-                // entries and the per-row alert arrays are written beyond theirs: memory corruption.
-                m_list.SetItem(item, 0, LVIF_TEXT, m_creatures[item].m_name, 0, 0, 0, 0);
-                if (m_creatures[item].m_sex == "1") {
-                    CString sex;
-                    sex.LoadString(0x77);
-                    m_list.SetItem(item, 2, LVIF_TEXT, sex, 0, 0, 0, 0);
-                } else {
-                    CString sex;
-                    sex.LoadString(0x78);
-                    m_list.SetItem(item, 2, LVIF_TEXT, sex, 0, 0, 0, 0);
-                }
-                m_list.SetItem(item, 3, LVIF_TEXT, m_creatures[item].m_age, 0, 0, 0, 0);
-                m_list.SetItem(item, 4, LVIF_TEXT, m_creatures[item].m_pregnancy, 0, 0, 0, 0);
-                m_list.SetItem(item, 5, LVIF_TEXT, m_creatures[item].m_lifeForce, 0, 0, 0, 0);
-                m_list.SetItem(item, 6, LVIF_TEXT, m_creatures[item].m_medical, 0, 0, 0, 0);
+    s_inRefresh = TRUE;
 
-                m_item.iItem = item;
-                m_item.iImage = 0;
-
-                CString name = m_creatures[item].m_name;
-                CString pregnancy = m_creatures[item].m_pregnancy;
-                CString lifeForce = m_creatures[item].m_lifeForce;
-                // The life force text is "<n>%": drop the last character and convert.
-                // REVIEW-QUIRK R-OBS-09: for a dead creature (or one at 0%) the game sends its "dead" text instead. All
-                // but its last character convert to 0, which is below any warn level, so with message boxes on a dead
-                // creature raises a near-death alert every 30 s for as long as its body stays in the world.
-                CString number = lifeForce.Left(_mbslen((const unsigned char*)(LPCSTR)lifeForce) - 1);
-                int life = atoi(number);
-
-                // REVIEW-QUIRK R-OBS-10: "N/A" and "No" are the English texts of the game's string table (0xef30 /
-                // 0xef2f). With a game whose strings are translated, every creature, male or not, counts as
-                // pregnant (pregnant icon). Also, a creature whose pregnancy chemical is still 0 gets its name sent as
-                // the stage (game R-GA-33) and counts as pregnant.
-                if (m_options->GetAlertOnPregnancy() && pregnancy != "N/A" && pregnancy != "No") {
-                    if (m_options->GetMessageBox()) {
-                        // The alert flags are kept per list ROW, not per creature.
-                        // REVIEW-QUIRK R-OBS-11: when a row is deleted the rows below move up but their flags stay where they
-                        // were, so a creature can be alerted twice or not at all. (Also, the delete loop at the end skips the
-                        // row after each deleted one; it is caught on the next poll.)
-                        if (pregnancy == "1" && !m_pregnancyAlerted[item]) {
-                            CString text;
-                            text.LoadString(0x6f);
-                            CString message = name + text;
-                            CAlertDlg dlg(message, 0);
-                            m_pregnancyAlerted[item] = TRUE;
-                            // REVIEW-QUIRK R-OBS-12: the alert boxes run modally from inside WM_TIMER. Their message loop keeps
-                            // delivering the 3 s timer, so ReadCreatures / RefreshList run again inside this loop, overwriting
-                            // m_creatures and changing the rows under the outer loop, and can open further boxes on top. Only the
-                            // near-death box guards against this (m_nearDeathResult = -1 while it is shown).
-                            dlg.DoModal();
-                        }
-                    }
-                    // Stage 2 of the next pregnancy clears the row's pregnancy and birth flags for the next time.
-                    // REVIEW-QUIRK R-OBS-14: this reset sits inside the "alert on pregnancy" test, so with pregnancy alerts
-                    // off the birth flag is never cleared and each row gets the birth alert only once per session. A
-                    // stage that is skipped between two polls (e.g. "1") also means no alert.
-                    if (pregnancy == "2" && (m_pregnancyAlerted[item] == TRUE || m_birthAlerted[item] == TRUE)) {
-                        m_pregnancyAlerted[item] = FALSE;
-                        m_birthAlerted[item] = FALSE;
-                    }
-                    m_item.iImage = 3;
-                }
-
-                if (m_options->GetAlertOnBirth() && (pregnancy == "7" || pregnancy == "8")) {
-                    if (m_options->GetMessageBox() && !m_birthAlerted[item]) {
-                        CString text;
-                        text.LoadString(0x70);
-                        CString message = name + text;
-                        CAlertDlg dlg(message, 1);
-                        m_birthAlerted[item] = TRUE;
-                        dlg.DoModal();
-                    }
-                    m_item.iImage = 1;
-                }
-
-                // Near death: start the row's 30 s re-arm timer, disarm the row and show the box. The icon is shown
-                // whether or not boxes are enabled.
-                if (m_options->GetAlertNearDeath() && m_options->GetWarnLevel() > life) {
-                    if (m_options->GetMessageBox() && m_nearDeathArmed[item] && m_nearDeathResult != -1) {
-                        m_rowTimer[item] = m_nextTimerId++;
-                        SetTimer(m_rowTimer[item], m_rearmDelay, NULL);
-                        m_nearDeathArmed[item] = FALSE;
-                        m_nearDeathResult = -1;
-                        CString text;
-                        text.LoadString(0x71);
-                        CString message = name + text;
-                        CAlertDlg dlg(message, 2);
-                        m_nearDeathResult = dlg.DoModal();
-                    }
-                    m_item.iImage = 2;
-                }
-
-                // Apply the chosen icon (0 normal, 1 birth, 2 near death, 3 pregnant; the later tests win).
-                m_item.mask = LVIF_IMAGE;
-                m_list.SetItem(&m_item);
-                found = TRUE;
-            }
-        }
-
-        // Not in the list yet: insert a new row at the end (see R-OBS-01: from the wrong record).
-        if (!found) {
-            m_item.iItem = item;
-            CCreatureInfo& info = m_creatures[item];
-            m_item.pszText = info.m_name.GetBuffer(1);
-            (void)(info.m_sex == "1");
-            m_item.iImage = 0;
-            m_list.InsertItem(&m_item);
-            m_list.SetItem(item, 1, LVIF_TEXT, info.m_moniker, 0, 0, 0, 0);
-            if (info.m_sex == "1") {
-                CString sex;
-                sex.LoadString(0x77);
-                m_list.SetItem(item, 2, LVIF_TEXT, sex, 0, 0, 0, 0);
-            } else {
-                CString sex;
-                sex.LoadString(0x78);
-                m_list.SetItem(item, 2, LVIF_TEXT, sex, 0, 0, 0, 0);
-            }
-            m_list.SetItem(item, 3, LVIF_TEXT, info.m_age, 0, 0, 0, 0);
-            m_list.SetItem(item, 4, LVIF_TEXT, info.m_pregnancy, 0, 0, 0, 0);
-            m_list.SetItem(item, 5, LVIF_TEXT, info.m_lifeForce, 0, 0, 0, 0);
-            m_list.SetItem(item, 6, LVIF_TEXT, info.m_medical, 0, 0, 0, 0);
-        }
-    }
-
-    for (item = 0; item < m_list.GetItemCount(); item++) {
+    // Step 1: Delete rows for creatures no longer in m_creatures, iterating backwards and shifting
+    // per-row alert state / timers so they stay aligned with the remaining creatures (R-OBS-11).
+    for (int item = m_list.GetItemCount() - 1; item >= 0; item--) {
         BOOL known = FALSE;
-        for (int r = 0; r < m_count; r++) {
-            BOOL same = m_creatures[r].m_moniker == m_list.GetItemText(item, 1);
-            if (same)
+        CString rowMoniker = m_list.GetItemText(item, 1);
+        for (int r = 0; r < m_count && r < 13; r++) {
+            if (m_creatures[r].m_moniker == rowMoniker) {
                 known = TRUE;
+                break;
+            }
         }
-        if (!known)
-            // (See R-OBS-11: item is incremented even after a delete, so the next row is skipped.)
+        if (!known) {
+            if (item >= 0 && item < 13) {
+                if (m_rowTimer[item] != 0 && m_hWnd != NULL)
+                    ::KillTimer(m_hWnd, m_rowTimer[item]);
+                for (int j = item; j < 12; j++) {
+                    m_rowTimer[j] = m_rowTimer[j + 1];
+                    m_nearDeathArmed[j] = m_nearDeathArmed[j + 1];
+                    m_pregnancyAlerted[j] = m_pregnancyAlerted[j + 1];
+                    m_birthAlerted[j] = m_birthAlerted[j + 1];
+                }
+                m_rowTimer[12] = 0;
+                m_nearDeathArmed[12] = TRUE;
+                m_pregnancyAlerted[12] = FALSE;
+                m_birthAlerted[12] = FALSE;
+            }
             m_list.DeleteItem(item);
+        }
     }
+
+    // Queue alerts to display after list mutations finish (R-OBS-12).
+    int alertKind[39];
+    int alertRecord[39];
+    int alertCount = 0;
+
+    // Step 2: Update matching rows and insert new rows using m_creatures[r] (R-OBS-01).
+    int limit = (m_count < 13) ? m_count : 13;
+    for (int r = 0; r < limit; r++) {
+        CCreatureInfo& info = m_creatures[r];
+        int row = -1;
+        int curCount = m_list.GetItemCount();
+        for (int item = 0; item < curCount; item++) {
+            if (info.m_moniker == m_list.GetItemText(item, 1)) {
+                row = item;
+                break;
+            }
+        }
+
+        if (row < 0) {
+            row = curCount;
+            if (row >= 13)
+                continue;
+
+            if (m_rowTimer[row] != 0 && m_hWnd != NULL)
+                ::KillTimer(m_hWnd, m_rowTimer[row]);
+            m_rowTimer[row] = 0;
+            m_nearDeathArmed[row] = TRUE;
+            m_pregnancyAlerted[row] = FALSE;
+            m_birthAlerted[row] = FALSE;
+
+            m_item.mask = LVIF_TEXT | LVIF_IMAGE;
+            m_item.iSubItem = 0;
+            m_item.iItem = row;
+            m_item.iImage = 0;
+            char nameBuf[128];
+            lstrcpynA(nameBuf, (LPCSTR)info.m_name, sizeof(nameBuf));
+            m_item.pszText = nameBuf;
+            m_list.InsertItem(&m_item);
+            m_list.SetItem(row, 1, LVIF_TEXT, info.m_moniker, 0, 0, 0, 0);
+        } else {
+            m_list.SetItem(row, 0, LVIF_TEXT, info.m_name, 0, 0, 0, 0);
+        }
+
+        CString sex;
+        if (info.m_sex == "1")
+            sex.LoadString(0x77);
+        else
+            sex.LoadString(0x78);
+        m_list.SetItem(row, 2, LVIF_TEXT, sex, 0, 0, 0, 0);
+        m_list.SetItem(row, 3, LVIF_TEXT, info.m_age, 0, 0, 0, 0);
+        m_list.SetItem(row, 4, LVIF_TEXT, info.m_pregnancy, 0, 0, 0, 0);
+        m_list.SetItem(row, 5, LVIF_TEXT, info.m_lifeForce, 0, 0, 0, 0);
+        m_list.SetItem(row, 6, LVIF_TEXT, info.m_medical, 0, 0, 0, 0);
+
+        m_item.iItem = row;
+        m_item.iSubItem = 0;
+        m_item.iImage = 0;
+
+        int life = 0;
+        BOOL isNumericLife = ParseLifeForce(info.m_lifeForce, &life);
+        int pregStage = ParsePregnancyStage(info.m_pregnancy);
+
+        // Reset pregnancy / birth flags outside the AlertOnPregnancy check so birth alerts reset
+        // even when pregnancy alerts are off or stage "2" was skipped (R-OBS-14).
+        if (row >= 0 && row < 13 && (pregStage == 0 || (pregStage >= 2 && pregStage <= 6))) {
+            m_pregnancyAlerted[row] = FALSE;
+            m_birthAlerted[row] = FALSE;
+        }
+
+        if (m_options->GetAlertOnPregnancy() && pregStage > 0) {
+            if (m_options->GetMessageBox() && pregStage == 1 && row >= 0 && row < 13 && !m_pregnancyAlerted[row]) {
+                m_pregnancyAlerted[row] = TRUE;
+                if (alertCount < 39) {
+                    alertKind[alertCount] = 0;
+                    alertRecord[alertCount] = r;
+                    alertCount++;
+                }
+            }
+            m_item.iImage = 3;
+        }
+
+        if (m_options->GetAlertOnBirth() && (pregStage == 7 || pregStage == 8)) {
+            if (m_options->GetMessageBox() && row >= 0 && row < 13 && !m_birthAlerted[row]) {
+                m_birthAlerted[row] = TRUE;
+                if (alertCount < 39) {
+                    alertKind[alertCount] = 1;
+                    alertRecord[alertCount] = r;
+                    alertCount++;
+                }
+            }
+            m_item.iImage = 1;
+        }
+
+        // Near death: only for numeric "<n>%" life force (never dead text, R-OBS-09).
+        if (isNumericLife && m_options->GetAlertNearDeath() && m_options->GetWarnLevel() > life) {
+            if (m_options->GetMessageBox() && row >= 0 && row < 13 && m_nearDeathArmed[row] && m_nearDeathResult != -1) {
+                UINT timerId = m_nextTimerId++;
+                if (m_nextTimerId < 10 || m_nextTimerId > 0x7FFFFFFFU)
+                    m_nextTimerId = 10;
+                while (timerId == 0 || timerId == 5) {
+                    timerId = m_nextTimerId++;
+                    if (m_nextTimerId < 10 || m_nextTimerId > 0x7FFFFFFFU)
+                        m_nextTimerId = 10;
+                }
+                for (int t = 0; t < 13; t++) {
+                    if (m_rowTimer[t] == timerId) {
+                        timerId = m_nextTimerId++;
+                        if (m_nextTimerId < 10 || m_nextTimerId > 0x7FFFFFFFU)
+                            m_nextTimerId = 10;
+                        t = -1;
+                    }
+                }
+                m_rowTimer[row] = timerId;
+                if (m_hWnd != NULL)
+                    SetTimer(m_rowTimer[row], m_rearmDelay, NULL);
+                m_nearDeathArmed[row] = FALSE;
+                if (alertCount < 39) {
+                    alertKind[alertCount] = 2;
+                    alertRecord[alertCount] = r;
+                    alertCount++;
+                }
+            }
+            m_item.iImage = 2;
+        }
+
+        // Apply the chosen icon (0 normal, 1 birth, 2 near death, 3 pregnant; the later tests win).
+        m_item.mask = LVIF_IMAGE;
+        m_list.SetItem(&m_item);
+    }
+
+    // Step 3: Show any queued alert dialogs with the list already consistent.
+    for (int a = 0; a < alertCount; a++) {
+        if (m_sheet == NULL || m_sheet->m_closing)
+            break;
+        CString text;
+        int kind = alertKind[a];
+        if (kind == 0)
+            text.LoadString(0x6f);
+        else if (kind == 1)
+            text.LoadString(0x70);
+        else
+            text.LoadString(0x71);
+        CString message = m_creatures[alertRecord[a]].m_name + text;
+        CAlertDlg dlg(message, kind);
+        if (kind == 2) {
+            m_nearDeathResult = -1;
+            m_nearDeathResult = dlg.DoModal();
+        } else {
+            dlg.DoModal();
+        }
+    }
+
+    s_inRefresh = FALSE;
 }
 
-// WM_DESTROY: stops the poll timer and any running re-arm timers.
+// WM_DESTROY: stops the poll timer, any running re-arm timers, and frees the macro holder if the
+// link is still live.
 // 0x00406560
 void CDetailsPage::OnDestroy()
 {
-    KillTimer(5);
-    for (int i = 0; i < 13; i++) {
-        if (m_rowTimer[i]) {
-            KillTimer(m_rowTimer[i]);
+    if (m_hWnd != NULL) {
+        KillTimer(5);
+        for (int i = 0; i < 13; i++) {
+            if (m_rowTimer[i] != 0) {
+                KillTimer(m_rowTimer[i]);
+                m_rowTimer[i] = 0;
+            }
         }
     }
+    if (m_macro != 0 && m_sheet != NULL && !m_sheet->m_closing && m_sheet->m_sfc.m_lpDispatch != NULL) {
+        m_sheet->FreeMacro(m_macro);
+    }
+    m_macro = 0;
     CPropertyPage::OnDestroy();
 }
 

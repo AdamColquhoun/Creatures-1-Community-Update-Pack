@@ -28,9 +28,39 @@
 // deleting 0x00403670) that Connect's funclet / ~COleException call, and the vtable's inline CWnd copies +0x88 / +0x8c / +0x90
 // 0x00403e80 / 0x00403e90 / 0x00403ea0 (DoDataExchange, BeginModalState / EndModalState).
 #include <windows.h>
+#include <stdio.h>
 #include <string.h>
 #include "propsheet.h"
 #include "soundmanager.h"
+
+// Initial BSTR buffer size for CAOS scripts and replies (R-INJ-05).
+static const UINT SCRIPT_BUFFER_INITIAL_SIZE = 0x10000;
+
+static BOOL EnsureScriptBuffer(char*& buffer, LPCSTR text)
+{
+    if (text == NULL) {
+        return FALSE;
+    }
+    size_t len = strlen(text);
+    if (len >= 0x7fffffffU) {
+        return FALSE;
+    }
+    UINT needed = (UINT)len + 1;
+    UINT current = (buffer != NULL) ? SysStringByteLen((BSTR)buffer) : 0;
+    if (buffer == NULL || needed > current) {
+        UINT newSize = (needed > SCRIPT_BUFFER_INITIAL_SIZE) ? needed : SCRIPT_BUFFER_INITIAL_SIZE;
+        char* newBuf = (char*)SysAllocStringByteLen(NULL, newSize);
+        if (newBuf == NULL) {
+            return FALSE;
+        }
+        if (buffer != NULL) {
+            SysFreeString((BSTR)buffer);
+        }
+        buffer = newBuf;
+    }
+    memcpy(buffer, text, needed);
+    return TRUE;
+}
 
 // RE_CLASS(CPropSheet)
 // RE_HOOK(GetRuntimeClass, 0x00408d80)
@@ -192,7 +222,17 @@ void CPropSheet::Init(CFont* font)
     m_psh.hIcon = AfxGetApp()->LoadIcon(128);
     m_onTop = FALSE;
     m_buffer = NULL;
+    m_reply = NULL;
+    m_macro = 0;
     m_quitCode = 0;
+    m_paused = FALSE;
+    m_ignoreActivate = FALSE;
+    m_activatePaused = FALSE;
+    m_autoPaused = FALSE;
+    m_closing = FALSE;
+    m_timerId = 0;
+    m_unknown220 = 0;
+    m_timer = 0;
     // 1 = "not linked to the game yet"; OpenLink sets it to 0.
     m_unlinked = 1;
     m_font = font;
@@ -208,7 +248,8 @@ BOOL CPropSheet::CreateSheet(LPCSTR text)
         return FALSE;
     }
     AddPage(&m_coverPage);
-    m_skipSubject = FALSE;
+    // R-INJ-03/04: the Injector does not require a selected creature.
+    m_skipSubject = TRUE;
     return Create(NULL, WS_POPUP | WS_VISIBLE | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, WS_EX_DLGMODALFRAME);
 }
 
@@ -271,14 +312,17 @@ void CPropSheet::OnDestroy()
     m_registry.SetInt(FALSE, "Page", GetActiveIndex());
 
     m_name.Empty();
-    // m_buffer is freed but not set back to NULL; nothing uses it after this point.
-    SysFreeString((BSTR)m_buffer);
+    if (m_buffer != NULL) {
+        SysFreeString((BSTR)m_buffer);
+        m_buffer = NULL;
+    }
 
-    // (See R-INJ-01 in OnInitDialog: m_timerId was incremented after SetTimer used it, so this kills a
-    // timer id that was never created. Harmless: destroying the window kills its timers anyway.)
-    if (m_timerId != 0) {
+    // R-INJ-01: kill the sound timer using the actual ID set in OnInitDialog.
+    if (m_timer != 0 && m_timerId != 0) {
         KillTimer(m_timerId);
     }
+    m_timer = 0;
+    m_timerId = 0;
 
     Default();
 }
@@ -291,21 +335,21 @@ void CPropSheet::OnDestroy()
 // 0x00409310
 void CPropSheet::OnClose()
 {
+    // R-INJ-02: track closed state so a delayed WM_CLOSE (after OLE release behind a modal dialog)
+    // does not send APP: QUIT a second time.
+    BOOL alreadyClosing = m_closing;
     OnShutdown();
     m_closing = TRUE;
-    if (m_sfc.m_lpDispatch != NULL) {
-        char macro[96];
-        // REVIEW-BUG R-INJ-02: when the GAME closes the kit (its toolbar button: CloseApplet(7) releases the
-        // kit's CToolOLE), MFC normally destroys this window at once (AfxOleUnlockApp, last OLE object gone)
-        // and the WM_CLOSE that OnFinalRelease posted is lost. But if the window is disabled at that moment
-        // (a message box or the Open File dialog is showing), it survives, the WM_CLOSE arrives here later
-        // and APP: QUIT 7 is sent for a slot the game has already closed: CloseApplet runs twice and the
-        // game's open-kit counter drops by two, loosening its "at most 4 kits open" limit.
-        wsprintf(macro, "inst,app: quit %d,endm", m_quitCode);
-        SendMacro(macro);
-    } else {
-        WinHelp(0, HELP_QUIT);
-        ::PostMessage(m_hWnd, WM_COMMAND, ID_APP_EXIT, 0);
+    if (!alreadyClosing) {
+        if (m_sfc.m_lpDispatch != NULL) {
+            char macro[96];
+            _snprintf(macro, sizeof(macro), "inst,app: quit %d,endm", (int)m_quitCode);
+            macro[sizeof(macro) - 1] = '\0';
+            SendMacro(macro);
+        } else {
+            WinHelp(0, HELP_QUIT);
+            ::PostMessage(m_hWnd, WM_COMMAND, ID_APP_EXIT, 0);
+        }
     }
     CPropertySheet::OnClose();
 }
@@ -353,12 +397,13 @@ BOOL CPropSheet::OnInitDialog()
     }
 
     SetWindowPos(after, pos.x, pos.y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
-    // REVIEW-BUG R-INJ-01: m_timerId is never initialised (the sheet is allocated with new, so it holds
-    // heap garbage), and the post-increment means SetTimer gets the OLD value while OnTimer compares with
-    // the NEW one. The ids never match, so g_soundManager->Update() never runs. The Injector only plays one
-    // looping tune, which does not need Update, so nothing audible breaks; but should the garbage value be
-    // 1, this timer is silently replaced by CInjectorSheet's start timer (also id 1).
-    m_timer = ::SetTimer(m_hWnd, m_timerId++, 90, NULL);
+    // R-INJ-01: initialise m_timerId to a dedicated non-colliding ID (2; CInjectorSheet uses 1) and
+    // pass it without post-increment so OnTimer and KillTimer match the actual timer ID.
+    m_timerId = 2;
+    m_timer = ::SetTimer(m_hWnd, m_timerId, 90, NULL);
+    if (m_timer == 0) {
+        m_timerId = 0;
+    }
     return FALSE;
 }
 
@@ -373,7 +418,7 @@ void CPropSheet::OnPaint()
 // 0x004094f0
 void CPropSheet::OnTimer(UINT nIDEvent)
 {
-    if (nIDEvent == m_timerId) {
+    if (m_timerId != 0 && nIDEvent == m_timerId && g_soundManager != NULL) {
         g_soundManager->Update();
     }
     Default();
@@ -392,22 +437,21 @@ BOOL CPropSheet::OpenLink()
     }
 
     m_macro = 0;
-    // A BSTR (OLE string) of 0x1000 = 4096 bytes. It is used as a plain 8-bit char buffer: the game reads
-    // the script from it and writes replies into it.
-    m_buffer = (char*)SysAllocStringByteLen(NULL, 0x1000);
+    // R-INJ-05: allocate a 64 KB BSTR buffer (and grow dynamically in EnsureScriptBuffer if needed).
+    if (m_buffer != NULL) {
+        SysFreeString((BSTR)m_buffer);
+        m_buffer = NULL;
+    }
+    m_buffer = (char*)SysAllocStringByteLen(NULL, SCRIPT_BUFFER_INITIAL_SIZE);
     if (m_buffer == NULL) {
         return FALSE;
     }
 
+    // R-INJ-03/04: only query subject/name if not skipped, and never query name when QuerySubject fails.
     if (!m_skipSubject) {
-        // REVIEW-BUG R-INJ-03: QuerySubject's result is ignored. If no creature is selected and the user presses
-        // Cancel in the "There is no subject" box, QueryName still sends "dde: getb cnam", which makes the game
-        // read the name of a NULL creature; the game catches the crash and shows "An exception was encountered
-        // during a DDE (OnMacro) command. You are advised to exit Creatures now". If InitMacro itself failed,
-        // m_macro is 0 and LoadScript hands the game a 0 holder handle, which the game uses without checking
-        // (game R-GD-27) and crashes outright.
-        QuerySubject();
-        QueryName();
+        if (QuerySubject()) {
+            QueryName();
+        }
     }
     return TRUE;
 }
@@ -420,7 +464,12 @@ BOOL CPropSheet::OpenLink()
 // 0x004095e0
 BOOL CPropSheet::QuerySubject()
 {
-    char* reply = m_buffer;
+    if (m_skipSubject) {
+        return TRUE;
+    }
+    if (m_buffer == NULL) {
+        return FALSE;
+    }
     BOOL retry;
     do {
         // Mode 1 = "run the script at once and write its DDE replies into our buffer". Each round frees the
@@ -435,11 +484,7 @@ BOOL CPropSheet::QuerySubject()
         if (!RequestReply(m_macro)) {
             return FALSE;
         }
-        if (reply[0] == '\0' || reply[0] == '0') {
-            // REVIEW-QUIRK R-INJ-04: the Object Injector never uses the selected creature (nor its name: the title is
-            // a fixed string). It still asks for one because the game only enables the Injector's toolbar button
-            // while a live creature is selected (game CMainFrame::OnUpdateApplet) and the kits share this code;
-            // with no creature the user gets a pointless "There is no subject" nag.
+        if (m_buffer == NULL || m_buffer[0] == '\0' || m_buffer[0] == '0') {
             if (AfxMessageBox("There is no subject", MB_RETRYCANCEL | MB_ICONHAND, 0) == IDCANCEL) {
                 return FALSE;
             }
@@ -457,7 +502,10 @@ BOOL CPropSheet::QuerySubject()
 void CPropSheet::QueryName()
 {
     m_name.Empty();
-    if (LoadScript(m_macro, "dde: getb cnam") && RequestReply(m_macro))
+    if (m_skipSubject || m_macro == 0 || m_buffer == NULL) {
+        return;
+    }
+    if (LoadScript(m_macro, "dde: getb cnam") && RequestReply(m_macro) && m_reply != NULL)
         m_name = (LPCSTR)m_reply;
 }
 
@@ -472,7 +520,7 @@ CString CPropSheet::GetMainDirectory()
         return CString("");
     }
 
-    char path[96] = "";
+    char path[MAX_PATH] = "";
     registry.GetString(TRUE, "Main Directory", path, sizeof(path), "C:\\");
     return CString(path);
 }
@@ -551,10 +599,13 @@ void CPropSheet::EnableAutoPause(BOOL enable)
 // 0x00409980
 BOOL CPropSheet::LoadScript(LONG macro, LPCSTR text)
 {
-    // REVIEW-BUG R-INJ-05: no length or NULL check. The buffer is 4 KB and is NULL if OpenLink's allocation
-    // failed. The fixed scripts here are short, but SendMacro below copies scripts read from .cob object
-    // files the same way: a single script longer than 4095 characters overruns the buffer on the heap.
-    strcpy(m_buffer, text);
+    // R-INJ-05: ensure buffer is allocated and large enough before copying.
+    if (macro == 0 || text == NULL || m_sfc.m_lpDispatch == NULL) {
+        return FALSE;
+    }
+    if (!EnsureScriptBuffer(m_buffer, text)) {
+        return FALSE;
+    }
 
     VARIANT macroVar;
     VARIANT scriptVar;
@@ -577,12 +628,18 @@ BOOL CPropSheet::LoadScript(LONG macro, LPCSTR text)
 // 0x00409a10
 BOOL CPropSheet::SendMacro(LPCSTR script)
 {
+    // R-INJ-05: ensure buffer is allocated and large enough before creating a macro holder.
+    if (script == NULL || m_sfc.m_lpDispatch == NULL) {
+        return FALSE;
+    }
+    if (!EnsureScriptBuffer(m_buffer, script)) {
+        return FALSE;
+    }
+
     LONG macro = InitMacro(0, 0);
     if (macro == 0) {
         return FALSE;
     }
-    // (R-INJ-05: unchecked copy into the 4 KB buffer; the scripts come from .cob files the user picks.)
-    strcpy(m_buffer, script);
 
     VARIANT macroVar;
     VARIANT scriptVar;
@@ -607,6 +664,9 @@ BOOL CPropSheet::SendMacro(LPCSTR script)
 // 0x00409ad0
 BOOL CPropSheet::RequestReply(LONG macro)
 {
+    if (macro == 0 || m_buffer == NULL || m_sfc.m_lpDispatch == NULL) {
+        return FALSE;
+    }
     VARIANT macroVar;
     VARIANT request;
 
@@ -663,23 +723,27 @@ BOOL CPropSheet::OnEvent2(BYTE* data, VARIANT* argument)
     switch (data[0]) {
     // another creature was selected: re-query it (falls through to the name query of case 7)
     case 6:
+        if (m_skipSubject) {
+            return TRUE;
+        }
         if (m_unlinked != 0) {
             return FALSE;
         }
         OnNewSubject();
-        QuerySubject();
+        if (!QuerySubject()) {
+            return TRUE;
+        }
         // fall through
     case 7:
+        if (m_skipSubject) {
+            return TRUE;
+        }
         QueryName();
         ShowTitle();
         return TRUE;
-    // REVIEW-QUIRK R-INJ-06: the Injector closes itself whenever the selected creature dies or nothing is
-    // selected any more, although injecting objects has nothing to do with a creature. This mirrors the
-    // game, which only lets the Injector be opened with a live creature selected, but it means killing or
-    // deselecting a norn throws the user out of the kit (without saving anything beyond what OnDestroy
-    // writes back).
+    // R-INJ-06: the Injector does not depend on a selected creature, so do not close when a creature
+    // dies or is deselected.
     case 8:
-        ::PostMessage(m_hWnd, WM_CLOSE, 0, 0);
         return TRUE;
     case 9:
         break;
@@ -687,30 +751,23 @@ BOOL CPropSheet::OnEvent2(BYTE* data, VARIANT* argument)
         return TRUE;
     }
 
-    // While the window has paused itself (see WindowProc), the game's pause toggle is ignored entirely.
-    if (m_autoPaused != 0) {
-        return TRUE;
-    }
-    // REVIEW-BUG R-INJ-07: while the window is minimised the music calls (OnPause / OnResume) are skipped but
-    // m_paused still flips. Game paused while the kit is open and resumed while it is minimised: the tune
-    // was stopped and is never restarted. The other way round (paused while minimised, resumed while
-    // open) PlayMusic is called with the old tune still looping; it only does no harm because the 64 KB
-    // sound cache cannot hold both tunes, so the new Play quietly fails.
+    // R-INJ-07: always keep game-pause state (m_paused) and music pause/resume in sync, even when
+    // minimised or auto-paused, so music resume is never dropped.
     if (m_paused == 0) {
-        if (!::IsIconic(m_hWnd)) {
+        m_paused = TRUE;
+        OnPause();
+        if (!m_autoPaused) {
             OnPauseChange();
-            OnPause();
         }
         ShowPausedTitle();
-        m_paused = TRUE;
         return TRUE;
     }
-    if (!::IsIconic(m_hWnd)) {
+    m_paused = FALSE;
+    OnResume();
+    if (!m_autoPaused) {
         OnPauseChange();
-        OnResume();
         ShowTitle();
     }
-    m_paused = FALSE;
     return TRUE;
 }
 
@@ -721,28 +778,24 @@ BOOL CPropSheet::OnEvent2(BYTE* data, VARIANT* argument)
 // 0x00409d00
 LRESULT CPropSheet::WindowProc(UINT message, WPARAM wParam, LPARAM lParam)
 {
-    if (!::IsIconic(m_hWnd) && !m_paused) {
-        // REVIEW-QUIRK R-INJ-08: it is activation (Alt+Tab or another program activating the kit), not
-        // deactivation, that "pauses"; a click activation (WA_CLICKACTIVE) un-pauses at once. Also
-        // WM_CONTEXTMENU is tested twice below. Invisible in the Injector (see the function comment).
+    if (m_hWnd != NULL && !::IsIconic(m_hWnd) && !m_paused) {
+        // R-INJ-08: keep auto-pause flags explicit and remove duplicate WM_CONTEXTMENU test.
         if (message == WM_ACTIVATE && !m_activatePaused && wParam == WA_ACTIVE) {
             if (!m_ignoreActivate) {
-                OnPauseChange();
-                ShowPausedTitle();
                 m_autoPaused = TRUE;
                 m_activatePaused = TRUE;
+                ShowPausedTitle();
             } else {
                 m_ignoreActivate = FALSE;
             }
         }
         if ((message == WM_LBUTTONDOWN || message == WM_CONTEXTMENU || message == WM_SYSCOMMAND ||
-             message == WM_MOUSEACTIVATE || message == WM_CONTEXTMENU ||
+             message == WM_MOUSEACTIVATE ||
              (message == WM_ACTIVATE && wParam == WA_CLICKACTIVE) || message == WM_MOUSEMOVE) &&
             m_activatePaused) {
-            OnPauseChange();
-            ShowTitle();
             m_activatePaused = FALSE;
             m_autoPaused = FALSE;
+            ShowTitle();
         }
     }
     return CPropertySheet::WindowProc(message, wParam, lParam);

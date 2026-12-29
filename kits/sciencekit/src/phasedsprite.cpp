@@ -62,21 +62,15 @@ CPhasedSprite::CPhasedSprite()
 // 0x0040daa0
 CPhasedSprite::~CPhasedSprite()
 {
-    int i = 0;
-    int next;
-    if (0 < m_frames.GetSize()) {
-        do {
-            next = i + 1;
-            CSprite* pFrame = (CSprite*)m_frames[i];
-            if (pFrame != NULL) {
-                delete pFrame;
-            }
-            i = next;
-        } while (next < m_frames.GetSize());
+    for (int i = 0; i < m_frames.GetSize(); i++) {
+        CSprite* pFrame = (CSprite*)m_frames[i];
+        if (pFrame != NULL) {
+            delete pFrame;
+        }
     }
     m_frames.SetSize(0, -1);
     if (m_bMyBits != FALSE && m_pBits != NULL) {
-        delete m_pBits;
+        delete[] m_pBits;
         m_pBits = NULL;
     }
 }
@@ -91,39 +85,89 @@ void CPhasedSprite::SerializeFrames(CArchive& ar, BYTE* pBits)
     if (ar.IsStoring()) {
         ar << (WORD)m_frames.GetSize();
         ar << m_bitsSize;
-        for (int i = 0; i < m_frames.GetSize(); i++)
-            ((CSprite*)m_frames[i])->SerializeBits(ar, NULL);
+        for (int i = 0; i < m_frames.GetSize(); i++) {
+            CSprite* pFrame = (CSprite*)m_frames[i];
+            if (pFrame != NULL)
+                pFrame->SerializeBits(ar, NULL);
+        }
         return;
     }
 
-    WORD count;
+    // Free any frames from an earlier load.
+    for (int i = 0; i < m_frames.GetSize(); i++) {
+        CSprite* pOld = (CSprite*)m_frames[i];
+        if (pOld != NULL)
+            delete pOld;
+    }
+    m_frames.SetSize(0, -1);
+    m_phase = 0;
+
+    if (m_pBits != NULL && m_bMyBits) {
+        delete[] m_pBits;
+    }
+    m_pBits = NULL;
+
+    WORD count = 0;
     ar >> count;
-    // Note: frames from an earlier load are not deleted here; the pages delete them
-    // themselves before loading again.
-    m_frames.SetSize(count, 0);
     ar >> m_bitsSize;
-    if (m_pBits != NULL && m_bMyBits)
-        delete m_pBits;
     if (pBits != NULL) {
         m_bMyBits = FALSE;
         m_pBits = pBits;
     } else {
+        if (m_bitsSize == 0) {
+            m_bMyBits = FALSE;
+            return;
+        }
         m_pBits = new BYTE[m_bitsSize];
         if (m_pBits == NULL)
             return;
         m_bMyBits = TRUE;
     }
-    // REVIEW-BUG R-SCI-08: the frames' sizes are never checked against
-    // m_bitsSize, so a damaged or mismatched sprite file makes the reads below
-    // run past the end of the pixel block.
+
+    m_frames.SetSize(count, 0);
     BYTE* p = m_pBits;
-    for (int i = 0; i < m_frames.GetSize(); i++) {
-        CSprite* pFrame = new CSprite;
-        if (pFrame == NULL)
+    DWORD remaining = m_bitsSize;
+    for (int i = 0; i < (int)count; i++) {
+        int hdr[2] = {0, 0};
+        if (ar.Read(hdr, sizeof(hdr)) != sizeof(hdr)) {
+            m_frames.SetSize(i, -1);
             return;
-        pFrame->SerializeBits(ar, p);
+        }
+        if (ar.m_lpBufMax < ar.m_lpBufCur + sizeof(WORD))
+            ar.FillBuffer((UINT)(ar.m_lpBufCur - ar.m_lpBufMax) + sizeof(WORD));
+        if (ar.m_lpBufMax < ar.m_lpBufCur + sizeof(WORD)) {
+            m_frames.SetSize(i, -1);
+            return;
+        }
+        WORD width = *(WORD*)ar.m_lpBufCur;
+        ar.m_lpBufCur += sizeof(WORD);
+
+        int stride = hdr[0];
+        int height = hdr[1];
+        // Validate frame dimensions against remaining bytes before reading pixels.
+        if (stride < 0 || height < 0 || (stride > 0 && (DWORD)height > remaining / (DWORD)stride)) {
+            m_frames.SetSize(i, -1);
+            return;
+        }
+        DWORD frameBytes = (DWORD)stride * (DWORD)height;
+        if (frameBytes > 0 && ar.Read(p, frameBytes) != frameBytes) {
+            m_frames.SetSize(i, -1);
+            return;
+        }
+
+        CSprite* pFrame = new CSprite;
+        if (pFrame == NULL) {
+            m_frames.SetSize(i, -1);
+            return;
+        }
+        pFrame->m_stride = stride;
+        pFrame->m_height = height;
+        pFrame->m_width = width;
+        pFrame->m_bMyBits = FALSE;
+        pFrame->m_pBits = p;
         m_frames[i] = pFrame;
-        p += pFrame->m_stride * pFrame->m_height;
+        p += frameBytes;
+        remaining -= frameBytes;
     }
 }
 
@@ -132,19 +176,27 @@ void CPhasedSprite::SerializeFrames(CArchive& ar, BYTE* pBits)
 // 0x0040dd50
 void CPhasedSprite::Draw(CDIB* pDst, BOOL transparent, POINT* pPos, RECT* pClip, int frame)
 {
+    int count = m_frames.GetSize();
+    if (count <= 0)
+        return;
+
     if (frame != -1) {
-        if (frame <= m_frames.GetSize() - 1) {
-            ((CSprite*)m_frames[frame])->Draw(pDst, transparent, pPos, pClip);
+        if (frame >= 0 && frame < count) {
+            CSprite* pFrame = (CSprite*)m_frames[frame];
+            if (pFrame != NULL)
+                pFrame->Draw(pDst, transparent, pPos, pClip);
         }
         return;
     }
-    // No check that there are any frames: with an empty animation (file not
-    // loaded) this reads past the end of the empty frame list.
-    ((CSprite*)m_frames[m_phase])->Draw(pDst, transparent, pPos, pClip);
-    if (m_phase < m_frames.GetSize() - 1) {
+
+    if (m_phase < 0 || m_phase >= count)
+        m_phase = 0;
+    CSprite* pFrame = (CSprite*)m_frames[m_phase];
+    if (pFrame != NULL)
+        pFrame->Draw(pDst, transparent, pPos, pClip);
+    if (m_phase < count - 1) {
         m_phase++;
-        return;
+    } else {
+        m_phase = 0;
     }
-    m_phase = 0;
-    return;
 }

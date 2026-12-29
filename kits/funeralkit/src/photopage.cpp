@@ -31,6 +31,43 @@
 #include "photoitem.h"
 #include "registryhandler.h"
 
+// Reads "Main Directory" from HKLM first (with HKCU fallback) and safely appends fileName.
+static BOOL BuildMainDirPath(char* out, size_t outSize, LPCSTR fileName)
+{
+    if (out == NULL || outSize == 0)
+        return FALSE;
+    out[0] = '\0';
+
+    CRegistryHandler registry;
+    if (registry.Open("Gameware Development", "Creatures 1", "1.0")) {
+        if (!registry.Query(TRUE, "Main Directory", (BYTE*)out, (DWORD)(outSize - 1)) || out[0] == '\0') {
+            out[0] = '\0';
+            if (!registry.Query(FALSE, "Main Directory", (BYTE*)out, (DWORD)(outSize - 1)))
+                out[0] = '\0';
+        }
+    } else if (registry.OpenUser("Gameware Development", "Creatures 1", "1.0")) {
+        if (!registry.Query(FALSE, "Main Directory", (BYTE*)out, (DWORD)(outSize - 1)))
+            out[0] = '\0';
+    }
+    out[outSize - 1] = '\0';
+
+    if (fileName == NULL || fileName[0] == '\0')
+        return TRUE;
+
+    size_t dirLen = strlen(out);
+    if (dirLen > 0 && out[dirLen - 1] != '\\' && out[dirLen - 1] != '/') {
+        if (dirLen + 1 >= outSize)
+            return FALSE;
+        out[dirLen++] = '\\';
+        out[dirLen] = '\0';
+    }
+    size_t nameLen = strlen(fileName);
+    if (dirLen + nameLen >= outSize)
+        return FALSE;
+    memcpy(out + dirLen, fileName, nameLen + 1);
+    return TRUE;
+}
+
 // RE_CLASS(CPhotoPage)
 // RE_HOOK(CreateObject, 0x00401850)
 // RE_HOOK(GetRuntimeClass, 0x004018f0)
@@ -121,6 +158,7 @@ const AFX_MSGMAP* CPhotoPage::GetMessageMap() const
 CPhotoPage::CPhotoPage() : CPropertyPage(CPhotoPage::IDD)
 {
     m_pSheet = NULL;
+    m_unknownA8 = 0;
     m_unknown1b4 = 0;
     m_unknown1b8 = 0;
     m_changed = FALSE;
@@ -263,14 +301,14 @@ BOOL CPhotoPage::Setup(CPropSheet* sheet, LPCSTR title, CFont* font)
 // 0x00402640
 BOOL CPhotoPage::LoadSettings()
 {
-    CRegistryHandler* registry = &m_pSheet->m_registry;
-    if (registry == NULL)
+    // R-FUN-28: check owning sheet pointer instead of dead (&m_pSheet->m_registry == NULL).
+    if (m_pSheet == NULL)
         return FALSE;
 
     CString name;
     name.LoadString(0x67);
-    int value;
-    registry->GetIntByName(FALSE, name, &value, m_index);
+    int value = m_index;
+    m_pSheet->m_registry.GetIntByName(FALSE, name, &value, m_index);
     m_index = value;
     return TRUE;
 }
@@ -279,13 +317,12 @@ BOOL CPhotoPage::LoadSettings()
 // 0x00402700
 BOOL CPhotoPage::SaveSettings()
 {
-    CRegistryHandler* registry = &m_pSheet->m_registry;
-    if (registry == NULL)
+    if (m_pSheet == NULL)
         return FALSE;
 
     CString name;
     name.LoadString(0x67);
-    registry->SetIntByName(FALSE, name, m_index);
+    m_pSheet->m_registry.SetIntByName(FALSE, name, m_index);
     return TRUE;
 }
 
@@ -301,146 +338,84 @@ BOOL CPhotoPage::InitPage()
 // 0x004027c0
 BOOL CPhotoPage::LoadAlbum()
 {
-    char album[] = "Album";
     CFile file;
     CFileException e;
-    CRegistryHandler registry;
-    char path[MAX_PATH];
+    char path[MAX_PATH] = "";
 
-    registry.Open("Gameware Development", "Creatures 1", "1.0");
-    registry.GetString(FALSE, "Main Directory", path, sizeof(path), "");
+    // R-FUN-18 / R-FUN-20: safe HKLM-with-HKCU-fallback path builder.
+    if (!BuildMainDirPath(path, sizeof(path), "Album"))
+        return FALSE;
 
-    // (the block below is that strcat written out as the compiler inlined it: length of "Album", end of path, copy)
-    // inline strcat(path, album): strlen(album) + 1, strlen(path), then copy
-    {
-        UINT n = 0xffffffff;
-        const char* s = album;
-        char c;
-        do {
-            if (n == 0) break;
-            n--;
-            c = *s++;
-        } while (c != '\0');
-        n = ~n;
-
-        int m = -1;
-        char* d = path;
-        do {
-            if (m == 0) break;
-            m--;
-            c = *d++;
-        } while (c != '\0');
-        d--;
-
-        const char* src = s - n;
-        for (UINT k = n >> 2; k != 0; k--) {
-            *(DWORD*)d = *(const DWORD*)src;
-            src += 4;
-            d += 4;
-        }
-        for (UINT k = n & 3; k != 0; k--)
-            *d++ = *src++;
-    }
-
-    if (!file.Open(path, CFile::modeRead, &e))
+    DWORD fileLen = 0;
+    if (!file.Open(path, CFile::modeRead, &e) || (fileLen = file.GetLength()) < sizeof(DWORD))
         return FALSE;
 
     CArchive ar(&file, CArchive::load, 0x1000, NULL);
 
-    // Inlined "ar >> count" for a 4-byte value: refill the buffer if fewer than 4 bytes are left, read, advance.
-    if ((DWORD*)ar.m_lpBufMax < (DWORD*)ar.m_lpBufCur + 1)
-        ar.FillBuffer((BYTE*)ar.m_lpBufCur + 4 - (BYTE*)ar.m_lpBufMax);
-    int count = *(int*)ar.m_lpBufCur;
-    ar.m_lpBufCur = (BYTE*)ar.m_lpBufCur + 4;
+    DWORD count = 0;
+    ar >> count;
 
-    int i;
-    for (i = count; i > 0; i--)
-    {
-        if ((DWORD*)ar.m_lpBufMax < (DWORD*)ar.m_lpBufCur + 1)
-            ar.FillBuffer((BYTE*)ar.m_lpBufCur + 4 - (BYTE*)ar.m_lpBufMax);
-        UINT mark = *(UINT*)ar.m_lpBufCur;
-        ar.m_lpBufCur = (BYTE*)ar.m_lpBufCur + 4;
-        m_albumMarks.SetAtGrow(m_albumMarks.GetSize(), mark);
+    if ((int)count > 0 && count <= (fileLen - sizeof(DWORD)) / 5) {
+        for (int i = 0; i < (int)count; i++) {
+            DWORD mark = 0;
+            ar >> mark;
+            m_albumMarks.SetAtGrow(m_albumMarks.GetSize(), mark);
+        }
+
+        CString name;
+        for (int i = 0; i < (int)count; i++) {
+            ar >> name;
+            m_albumNames.SetAtGrow(m_albumNames.GetSize(), name);
+        }
     }
 
-    CString name;
-    for (i = count; i > 0; i--)
-    {
-        ar >> name;
-        m_albumNames.SetAtGrow(m_albumNames.GetSize(), name);
-    }
-
-    // REVIEW-QUIRK R-FUN-21: the file is closed BEFORE the archive. CArchive::Close on a loading archive seeks the
-    // file back over any bytes it buffered but did not use; on a closed file that seek would fail and throw. It
-    // works only because the whole file has been consumed by then (the album has no trailing data).
-    file.Close();
+    // R-FUN-21: close the archive BEFORE closing the underlying file.
     ar.Close();
+    file.Close();
     return TRUE;
 }
 
 // Reads "<Main Directory>The Graveyard" (WORD count + CPhotoItems) into this page's lists, then shows the
-// current grave. The file is opened twice: once to check the count, once to read.
+// current grave.
 // 0x00402a70
 BOOL CPhotoPage::LoadPhotos()
 {
     CFile file;
-    CRegistryHandler registry;
-    char path[MAX_PATH];
-    WORD count;
+    char path[MAX_PATH] = "";
+    WORD count = 0;
 
-    registry.Open("Gameware Development", "Creatures 1", "1.0");
-    registry.GetString(FALSE, "Main Directory", path, sizeof(path), "");
-    strcat(path, "The Graveyard");
-
-    if (!file.Open(path, CFile::modeRead, NULL))
-    {
-        ShowPhoto();
-        return FALSE;
-    }
-
-    {
-        CArchive header(&file, CArchive::load, 0x1000, NULL);
-        header >> count;
-        header.Close();
-        file.Close();
-        if (count == 0)
-        {
-            ShowPhoto();
-            return FALSE;
-        }
-    }
-
-    registry.GetString(FALSE, "Main Directory", path, sizeof(path), "");
-    strcat(path, "The Graveyard");
-
-    if (!file.Open(path, CFile::modeRead, NULL))
+    if (!BuildMainDirPath(path, sizeof(path), "The Graveyard") ||
+        !file.Open(path, CFile::modeRead, NULL) ||
+        file.GetLength() < sizeof(WORD))
     {
         ShowPhoto();
         return FALSE;
     }
 
     CArchive ar(&file, CArchive::load, 0x1000, NULL);
-    int i = 0;
     ar >> count;
-    int total = count;
-    if (count != 0)
+    if (count == 0)
     {
-        do
+        ar.Close();
+        file.Close();
+        ShowPhoto();
+        return FALSE;
+    }
+
+    int total = count;
+    for (int i = 0; i < total; i++)
+    {
+        CPhotoItem* item = new CPhotoItem;
+        if (item == NULL)
         {
-            CPhotoItem* item = NULL;
-            CPhotoItem* mem = new CPhotoItem;
-            if (mem != NULL)
-                item = mem;
-            if (item == NULL)
-            {
-                ShowPhoto();
-                return FALSE;
-            }
-            i++;
-            m_graveItems.Add(item);
-            item->Serialize(ar);
-            AddPhoto(item);
-        } while (i < total);
+            ar.Close();
+            file.Close();
+            ShowPhoto();
+            return FALSE;
+        }
+        m_graveItems.Add(item);
+        item->Serialize(ar);
+        AddPhoto(item);
     }
     ar.Close();
     file.Close();
@@ -448,17 +423,21 @@ BOOL CPhotoPage::LoadPhotos()
     return TRUE;
 }
 
-// Before moving to another grave: if the epitaph box was edited, copy its text into the current grave item.
+// Before moving to another grave (or closing): if the epitaph box was edited, copy its text into both this
+// page's item AND CFuneralSheet's saved copy so SaveGraveyard writes it back (R-FUN-03).
 // 0x00402dc0
 void CPhotoPage::SaveDescription()
 {
     UpdateData(TRUE);
-    // REVIEW-BUG R-FUN-03: the edit only reaches this page's own copy of the item. "The Graveyard" is written
-    // by CFuneralSheet::SaveGraveyard from the sheet's separate copy (m_graveItems, loaded independently in
-    // LoadGraveyard), and only when a new grave was added. So changes typed into an old epitaph are always
-    // lost when the kit closes, although the box lets the player edit them.
     if (m_changed && m_pPhoto != NULL) {
         m_pPhoto->m_description = (LPCSTR)m_description;
+        if (m_pSheet != NULL && m_index >= 0 && m_index < m_pSheet->m_graveItems.GetSize()) {
+            CPhotoItem* sheetItem = (CPhotoItem*)m_pSheet->m_graveItems.GetAt(m_index);
+            if (sheetItem != NULL) {
+                sheetItem->m_description = (LPCSTR)m_description;
+            }
+            m_pSheet->m_gravesAdded = TRUE;
+        }
         m_changed = FALSE;
     }
 }
@@ -469,17 +448,11 @@ void CPhotoPage::SaveDescription()
 void CPhotoPage::ShowPhoto()
 {
     POINT pos = { 0, 0 };
-    // REVIEW-QUIRK R-FUN-14: this 250 x 299 rectangle is used with the "unknown" sprite, which is 240 x 302 in the
-    // shipped Unknown.bmp (the other branch below uses the matching 240 x 302). CSprite::Draw does not clip, so
-    // each row copies 10 bytes too many (they spill into the start of the next row, which then overwrites them)
-    // and the top row writes 10 bytes past the end of the picture's pixel memory (into the unused remainder of
-    // the memory page, so nothing visible happens) after reading 10 bytes past the sprite's own pixels; the
-    // bottom 3 rows are not redrawn.
-    RECT empty = { 0, 0, 0xfa, 0x12b };
+    // R-FUN-14: match Unknown.bmp dimensions (240 x 302) for both branches.
     RECT unknown = { 0, 0, 0xf0, 0x12e };
 
-    if (m_index > m_photos.GetSize() - 1) {
-        m_unknownSprite.Draw(m_picture.m_pDIB, FALSE, &pos, &empty);
+    if (m_index < 0 || m_index >= m_photos.GetSize()) {
+        m_unknownSprite.Draw(m_picture.m_pDIB, FALSE, &pos, &unknown);
         m_picture.Draw(NULL, 0, 0);
         m_nextButton.Invalidate(FALSE);
         m_prevButton.Invalidate(FALSE);
@@ -493,13 +466,13 @@ void CPhotoPage::ShowPhoto()
     if (m_pPhoto == NULL)
         return;
 
-    // REVIEW-BUG R-FUN-04: the album lists are indexed with the grave's index without checking that they are as
-    // long as the grave list. They are kept in step only by SaveGrave appending to both at the same time. If
-    // "Album" is shorter than "The Graveyard" (deleted, or one file written and the other not, or a crash
-    // between the two saves), these reads go past the end of the arrays: a garbage mark and a garbage CString,
-    // which can crash. If the files merely got out of order, graves show other creatures' names.
-    UINT mark = m_albumMarks[m_index];
-    m_name = m_albumNames.GetAt(m_index);
+    // R-FUN-04: bounds-check m_albumMarks / m_albumNames before indexing.
+    UINT mark = (m_index < m_albumMarks.GetSize()) ? m_albumMarks[m_index] : 0;
+    if (m_index < m_albumNames.GetSize()) {
+        m_name = m_albumNames.GetAt(m_index);
+    } else {
+        m_name = m_pPhoto->m_name;
+    }
 
     if (mark != 0) {
         DrawPhoto();
@@ -600,7 +573,10 @@ void CPhotoPage::OnNext()
 {
     CWaitCursor wait;
     SaveDescription();
-    if (++m_index > m_photos.GetSize() - 1) {
+    int size = m_photos.GetSize();
+    if (size <= 0)
+        return;
+    if (++m_index >= size) {
         m_index = 0;
     }
     ShowPhoto();
@@ -612,11 +588,11 @@ void CPhotoPage::OnPrev()
 {
     CWaitCursor wait;
     SaveDescription();
+    int size = m_photos.GetSize();
+    if (size <= 0)
+        return;
     if (--m_index < 0) {
-        m_index = 0;
-        if (m_photos.GetSize() - 1 >= 0) {
-            m_index = m_photos.GetSize() - 1;
-        }
+        m_index = size - 1;
     }
     ShowPhoto();
 }
@@ -625,5 +601,6 @@ void CPhotoPage::OnPrev()
 // 0x004033c0
 void CPhotoPage::OnCmdClose()
 {
-    m_pSheet->OnClose();
+    if (m_pSheet != NULL)
+        m_pSheet->OnClose();
 }

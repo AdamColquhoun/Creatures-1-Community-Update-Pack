@@ -62,7 +62,7 @@ CSprite::CSprite()
 CSprite::~CSprite()
 {
     if (m_bMyBits && m_pBits != NULL) {
-        delete m_pBits;
+        delete[] m_pBits;
         m_pBits = NULL;
     }
 }
@@ -86,22 +86,38 @@ void CSprite::SerializeBits(CArchive& ar, BYTE* pBits)
         *(WORD*)ar.m_lpBufCur = w;
         ar.m_lpBufCur += sizeof(WORD);
 
-        ar.Write(m_pBits, m_height * m_stride);
+        if (m_pBits != NULL && m_height > 0 && m_stride > 0)
+            ar.Write(m_pBits, m_height * m_stride);
         return;
     }
 
-    ar.Read(&m_stride, 2 * sizeof(int));
+    int hdr[2] = {0, 0};
+    if (ar.Read(hdr, 2 * sizeof(int)) != 2 * sizeof(int))
+        return;
 
     // Inlined "ar >> WORD": refill the buffer if fewer than 2 bytes are left.
     if (ar.m_lpBufMax < ar.m_lpBufCur + sizeof(WORD))
         ar.FillBuffer((UINT)(ar.m_lpBufCur - ar.m_lpBufMax) + sizeof(WORD));
+    if (ar.m_lpBufMax < ar.m_lpBufCur + sizeof(WORD))
+        return;
     WORD width = *(WORD*)ar.m_lpBufCur;
     ar.m_lpBufCur += sizeof(WORD);
+
+    int stride = hdr[0];
+    int height = hdr[1];
+    if (stride < 0 || height < 0 || (stride > 0 && (DWORD)height > 0x7fffffffU / (DWORD)stride))
+        return;
+
+    m_stride = stride;
+    m_height = height;
     m_width = width;
 
-    if (m_pBits != NULL && m_bMyBits)
-        delete m_pBits;
+    if (m_pBits != NULL && m_bMyBits) {
+        delete[] m_pBits;
+    }
+    m_pBits = NULL;
 
+    DWORD byteCount = (DWORD)m_height * (DWORD)m_stride;
     if (pBits != NULL)
     {
         m_bMyBits = FALSE;
@@ -109,24 +125,29 @@ void CSprite::SerializeBits(CArchive& ar, BYTE* pBits)
     }
     else
     {
-        m_pBits = new BYTE[m_height * m_stride];
+        if (byteCount == 0) {
+            m_bMyBits = FALSE;
+            return;
+        }
+        m_pBits = new BYTE[byteCount];
         if (m_pBits == NULL)
             return;
         m_bMyBits = TRUE;
     }
 
-    ar.Read(m_pBits, m_height * m_stride);
+    if (byteCount > 0)
+        ar.Read(m_pBits, byteCount);
 }
 
 // Address of pixel (x, y), y counted from the top (rows are stored bottom-up).
-// NULL if x or y is too large; negative values are not checked.
+// NULL if x or y is negative or out of bounds.
 // 0x004090e0
 BYTE* CSprite::GetPixelAddress(int x, int y)
 {
-    if (x < m_width) {
-        if (y < m_height) {
-            return m_pBits + (m_height - y - 1) * m_stride + x;
-        }
+    if (m_pBits == NULL || x < 0 || y < 0)
+        return NULL;
+    if (x < m_width && y < m_height) {
+        return m_pBits + (m_height - y - 1) * m_stride + x;
     }
     return NULL;
 }
@@ -134,77 +155,112 @@ BYTE* CSprite::GetPixelAddress(int x, int y)
 // Copies this frame into the bitmap pDst with its top-left corner at *pPos.
 // pClip (if given) limits the copy to that rectangle of pDst. With
 // "transparent" set, pixels of colour 0 are skipped so the background shows.
-// REVIEW-BUG R-SCI-09: nothing checks that the frame (or pClip) lies inside
-// pDst. A position partly outside it makes GetPixelAddress return NULL or an
-// out-of-range address, and the copy then writes outside the bitmap. The
-// pages only draw at fixed positions that fit, so it does not happen there.
+// Clips against both source sprite bounds and destination DIB bounds.
 // 0x00409110
 void CSprite::Draw(CDIB* pDst, BOOL transparent, POINT* pPos, RECT* pClip)
 {
-    if (pDst != NULL) {
-        int srcX = 0;
-        int srcY = 0;
-        UINT width = m_width;
-        int dstX = pPos->x;
-        int dstY = pPos->y;
-        int height = m_height;
+    if (pDst == NULL || pDst->m_pBMI == NULL || pDst->m_pBits == NULL || pPos == NULL || m_pBits == NULL)
+        return;
 
-        if (pClip != NULL) {
+    int dstX = pPos->x;
+    int dstY = pPos->y;
+    int srcX = 0;
+    int srcY = 0;
+    int width = m_width;
+    int height = m_height;
+
+    if (pClip != NULL) {
+        if (pClip->left > dstX) {
+            int delta = pClip->left - dstX;
+            srcX += delta;
+            width -= delta;
             dstX = pClip->left;
-            dstY = pClip->top;
-            srcY = pClip->top - pPos->y;
-            width = pClip->right - dstX;
-            srcX = dstX - pPos->x;
-            height = pClip->bottom - pClip->top;
         }
-
-        // Start at the lowest row of the area: because rows are stored bottom-up it is
-        // the first in memory, and adding the stride then moves one row up.
-        BYTE* src = GetPixelAddress(srcX, height + srcY - 1);
-        BYTE* dst = pDst->GetPixelAddress(dstX, dstY + height - 1);
-        int srcStride = m_stride;
-        // Destination row length, padded to a multiple of 4 bytes.
-        UINT dstStride = (pDst->m_pBMI->bmiHeader.biWidth + 3) & ~3;
-
-        if (transparent == 0) {
-            while (height != 0) {
-                height--;
-                BYTE* s = src;
-                BYTE* d = dst;
-                // Opaque copy: 4 bytes at a time, then the 0-3 leftover bytes.
-                for (UINT n = width >> 2; n != 0; n--) {
-                    *(DWORD*)d = *(DWORD*)s;
-                    s += 4;
-                    d += 4;
-                }
-                for (UINT n = width & 3; n != 0; n--) {
-                    *d = *s;
-                    s++;
-                    d++;
-                }
-                src += srcStride;
-                dst += dstStride;
-            }
-        // Transparent copy: byte by byte, skipping colour 0.
-        } else if (height != 0) {
-            do {
-                height--;
-                UINT n = width;
-                while (n != 0) {
-                    n--;
-                    BYTE c = *src;
-                    src++;
-                    if (c != 0) {
-                        *dst = c;
-                    }
-                    dst++;
-                }
-                src += srcStride - width;
-                // Steps to the start of the next row: (dstStride - width) in the end.
-                dst += (dstStride - srcStride) + (srcStride - width);
-            } while (height != 0);
-            return;
+        if (pClip->top > dstY) {
+            int delta = pClip->top - dstY;
+            srcY += delta;
+            height -= delta;
+            dstY = pClip->top;
+        }
+        if (pClip->right < dstX + width) {
+            width = pClip->right - dstX;
+        }
+        if (pClip->bottom < dstY + height) {
+            height = pClip->bottom - dstY;
         }
     }
-    return;
+
+    // Clip against source sprite bounds.
+    if (srcX < 0) {
+        dstX -= srcX;
+        width += srcX;
+        srcX = 0;
+    }
+    if (srcY < 0) {
+        dstY -= srcY;
+        height += srcY;
+        srcY = 0;
+    }
+    if (srcX + width > m_width)
+        width = m_width - srcX;
+    if (srcY + height > m_height)
+        height = m_height - srcY;
+
+    // Clip against destination DIB bounds.
+    int dstW = pDst->m_pBMI->bmiHeader.biWidth;
+    int dstH = pDst->m_pBMI->bmiHeader.biHeight;
+    if (dstX < 0) {
+        srcX -= dstX;
+        width += dstX;
+        dstX = 0;
+    }
+    if (dstY < 0) {
+        srcY -= dstY;
+        height += dstY;
+        dstY = 0;
+    }
+    if (dstX + width > dstW)
+        width = dstW - dstX;
+    if (dstY + height > dstH)
+        height = dstH - dstY;
+
+    if (width <= 0 || height <= 0)
+        return;
+
+    // Start at the lowest row of the area: because rows are stored bottom-up it is
+    // the first in memory, and adding the stride then moves one row up.
+    BYTE* src = GetPixelAddress(srcX, srcY + height - 1);
+    BYTE* dst = pDst->GetPixelAddress(dstX, dstY + height - 1);
+    if (src == NULL || dst == NULL)
+        return;
+
+    int srcStride = m_stride;
+    UINT dstStride = ((UINT)dstW + 3U) & ~3U;
+    UINT copyW = (UINT)width;
+
+    if (transparent == 0) {
+        while (height != 0) {
+            height--;
+            memcpy(dst, src, copyW);
+            src += srcStride;
+            dst += dstStride;
+        }
+    } else {
+        do {
+            height--;
+            BYTE* s = src;
+            BYTE* d = dst;
+            UINT n = copyW;
+            while (n != 0) {
+                n--;
+                BYTE c = *s++;
+                if (c != 0) {
+                    *d = c;
+                }
+                d++;
+            }
+            src += srcStride;
+            dst += dstStride;
+        } while (height != 0);
+    }
 }

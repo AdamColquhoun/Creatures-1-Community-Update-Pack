@@ -21,6 +21,7 @@
 // CString), 0x00402058 (OpenLink's CWaitCursor), 0x00402201 / 0x0040221a (GetMainDirectory), 0x004022d9 / 0x004022eb
 // (Connect), 0x004028c7, 0x0040292f, 0x004029ef, 0x00402a47.
 #include <windows.h>
+#include <stdio.h>
 #include <string.h>
 #include "propsheet.h"
 #include "soundmanager.h"
@@ -194,11 +195,22 @@ void CPropSheet::Init(CFont* font)
     AfxGetApp();                                    // Ordinal_1035, result unused
     HINSTANCE hInstance = AfxFindResourceHandle(MAKEINTRESOURCE(128), RT_GROUP_ICON); // Ordinal_1014 (0x80, 0xe)
     m_psh.hIcon = ::LoadIcon(hInstance, MAKEINTRESOURCE(128));                        // +0x50
+    m_macro = 0;                                    // +0x1f8
     m_onTop = FALSE;                                // +0x1fc (4-byte store)
-    m_buffer = NULL;                                // +0x22c
     m_quitCode = 0;                                 // +0x200 (BYTE store)
-    m_unlinked = 1;                                 // +0x218
+    m_paused = FALSE;                               // +0x204
+    m_ignoreActivate = FALSE;                       // +0x208
+    m_skipSubject = FALSE;                          // +0x210
     m_font = font;                                  // +0x214
+    m_unlinked = 1;                                 // +0x218
+    m_timerId = 2;                                  // +0x21c (distinct from CScoreSheet's start timer ID 1)
+    m_unknown220 = 0;                               // +0x220
+    m_timer = 0;                                    // +0x224
+    m_activatePaused = FALSE;                       // +0x228
+    m_buffer = NULL;                                // +0x22c
+    m_reply = NULL;                                 // +0x230
+    m_closing = FALSE;                              // +0x234
+    m_autoPaused = FALSE;                           // +0x238
     m_name.Empty();                                 // Ordinal_2293 on this+0x20c
 }
 
@@ -240,6 +252,10 @@ void CPropSheet::OnDestroy()
 
     int maxX = GetSystemMetrics(SM_CXFULLSCREEN) - rect.Width();
     int maxY = GetSystemMetrics(SM_CYFULLSCREEN) - rect.Height();
+    if (maxX < 0)
+        maxX = 0;
+    if (maxY < 0)
+        maxY = 0;
 
     POINT pos;
     if (rect.left < 0) {
@@ -264,13 +280,15 @@ void CPropSheet::OnDestroy()
     m_registry.SetInt(FALSE, "Page", GetActiveIndex());
 
     m_name.Empty();
-    SysFreeString((BSTR)m_buffer);
+    if (m_buffer != NULL) {
+        SysFreeString((BSTR)m_buffer);
+        m_buffer = NULL;
+        m_reply = NULL;
+    }
 
-    // REVIEW-BUG R-SCO-13: this kills timer id m_timerId, but OnInitDialog started its timer with the value
-    // m_timerId had before it was incremented, so the wrong id is killed. (The window is being destroyed
-    // anyway, which removes its timers, so there is no lasting harm.)
-    if (m_timerId != 0) {
-        KillTimer(m_timerId);
+    if (m_timer != 0) {
+        KillTimer(m_timer);
+        m_timer = 0;
     }
 
     CPropertySheet::OnDestroy();
@@ -286,7 +304,9 @@ void CPropSheet::OnClose()
     m_closing = TRUE;
     if (m_sfc.m_lpDispatch != NULL) {
         char macro[96];
-        wsprintf(macro, "inst,app: quit %d,endm", m_quitCode);
+        int n = _snprintf(macro, sizeof(macro), "inst,app: quit %d,endm", m_quitCode);
+        if (n < 0 || n >= (int)sizeof(macro))
+            macro[sizeof(macro) - 1] = '\0';
         // SendMacro sees m_closing set and keeps the temporary macro holder (the game is about to drop all of
         // this kit's holders when it closes the applet).
         SendMacro(macro);
@@ -313,6 +333,10 @@ BOOL CPropSheet::OnInitDialog()
     GetWindowRect(&rect);
     int maxX = GetSystemMetrics(SM_CXFULLSCREEN) - rect.Width();
     int maxY = GetSystemMetrics(SM_CYFULLSCREEN) - rect.Height();
+    if (maxX < 0)
+        maxX = 0;
+    if (maxY < 0)
+        maxY = 0;
 
     POINT pos;
     POINT def = { 256, 128 };
@@ -330,21 +354,21 @@ BOOL CPropSheet::OnInitDialog()
         after = &wndNoTopMost;
     }
 
-    if (pos.x > maxX) {
+    if (pos.x < 0) {
+        pos.x = 0;
+    } else if (pos.x > maxX) {
         pos.x = maxX;
     }
-    if (pos.y > maxY) {
+    if (pos.y < 0) {
+        pos.y = 0;
+    } else if (pos.y > maxY) {
         pos.y = maxY;
     }
 
     // Topmost or normal window as the "On Top" setting says; the size is left alone.
     SetWindowPos(after, pos.x, pos.y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
 
-    // REVIEW-BUG R-SCO-14: m_timerId was never initialised, so the timer gets a random id; and because of the
-    // post-increment, OnTimer compares incoming ids with the incremented value, which never matches. The
-    // result is that g_soundManager->Update() is never called. In Score Kit this goes unnoticed, since the
-    // only sound is the looping music, which needs no updates; queued sounds and fades would never work.
-    m_timer = SetTimer(m_timerId++, 90, NULL);
+    m_timer = SetTimer(m_timerId, 90, NULL);
     return FALSE;
 }
 
@@ -363,11 +387,11 @@ void CPropSheet::OnPaint()
     CPropertySheet::OnPaint();
 }
 
-// WM_TIMER: the 90 ms sound timer keeps the sound manager going (see R-SCO-14: the test never matches).
+// WM_TIMER: the 90 ms sound timer keeps the sound manager going.
 // 0x00401f70
 void CPropSheet::OnTimer(UINT nIDEvent)
 {
-    if (nIDEvent == m_timerId) {
+    if (m_timer != 0 && nIDEvent == m_timer && g_soundManager != NULL) {
         g_soundManager->Update();
     }
     CPropertySheet::OnTimer(nIDEvent);
@@ -387,12 +411,18 @@ BOOL CPropSheet::OpenLink()
     }
 
     m_macro = 0;
+    if (m_buffer != NULL) {
+        SysFreeString((BSTR)m_buffer);
+        m_buffer = NULL;
+        m_reply = NULL;
+    }
     // SysAllocStringByteLen gives a BSTR (an OLE string) of 0x1000 bytes; it is used as plain 8-bit text,
     // which is what the game expects (see CSfcOLE::LoadMacro).
     m_buffer = (char*)SysAllocStringByteLen(NULL, 0x1000);
     if (m_buffer == NULL) {
         return FALSE;
     }
+    m_buffer[0] = '\0';
 
     if (!m_skipSubject) {
         QuerySubject();
@@ -408,6 +438,9 @@ BOOL CPropSheet::OpenLink()
 // 0x00402060
 BOOL CPropSheet::QuerySubject()
 {
+    if (m_buffer == NULL) {
+        return FALSE;
+    }
     char* reply = m_buffer;
     BOOL retry;
     do {
@@ -440,7 +473,7 @@ BOOL CPropSheet::QuerySubject()
 void CPropSheet::QueryName()
 {
     m_name.Empty();
-    if (LoadScript(m_macro, "dde: getb cnam") && RequestReply(m_macro))
+    if (LoadScript(m_macro, "dde: getb cnam") && RequestReply(m_macro) && m_reply != NULL)
         m_name = (LPCSTR)m_reply;
 }
 
@@ -455,7 +488,7 @@ CString CPropSheet::GetMainDirectory()
         return CString("");
     }
 
-    char path[96] = "";
+    char path[MAX_PATH] = "";
     registry.GetString(TRUE, "Main Directory", path, sizeof(path), "C:\\");
     return CString(path);
 }
@@ -481,19 +514,21 @@ BOOL CPropSheet::Connect(LPCSTR progId)
 // 0x00402300
 LONG CPropSheet::InitMacro(short mode, LONG macro)
 {
-    VARIANT modeVar, macroVar;
+    if (m_sfc.m_lpDispatch == NULL) {
+        return 0;
+    }
 
+    VARIANT modeVar, macroVar;
+    modeVar.vt = VT_I2;
     modeVar.iVal = mode;
     macroVar.vt = VT_I4;
-    modeVar.vt = VT_I2;
-    // REVIEW-QUIRK R-SCO-15: when an old holder is given and DestroyMacro fails, no new holder is made and 0
-    // is returned, so one stale handle makes all later requests fail.
     if (macro != 0) {
         macroVar.lVal = macro;
         if (!m_sfc.DestroyMacro(&macroVar, &macroVar)) {
-            return 0;
+            return macro;
         }
     }
+    macroVar.lVal = 0;
     if (!m_sfc.CreateMacro(&modeVar, &macroVar)) {
         return 0;
     }
@@ -504,16 +539,16 @@ LONG CPropSheet::InitMacro(short mode, LONG macro)
 // 0x00402380
 BOOL CPropSheet::FreeMacro(LONG macro)
 {
-    VARIANT v;
-
-    v.vt = VT_I4;
-    if (macro != 0) {
-        v.lVal = macro;
-        if (!m_sfc.DestroyMacro(&v, &v)) {
-            return FALSE;
-        }
+    if (macro == 0) {
+        return TRUE;
     }
-    return TRUE;
+    if (m_sfc.m_lpDispatch == NULL) {
+        return FALSE;
+    }
+    VARIANT v;
+    v.vt = VT_I4;
+    v.lVal = macro;
+    return m_sfc.DestroyMacro(&v, &v);
 }
 
 // TRUE while the game is paused (as last reported by event 2/9).
@@ -535,10 +570,14 @@ void CPropSheet::EnableAutoPause(BOOL enable)
 // 0x00402400
 BOOL CPropSheet::LoadScript(LONG macro, LPCSTR text)
 {
-    // REVIEW-BUG R-SCO-16: no length check (scripts over 4 KB would overflow the buffer), and m_buffer is NULL
-    // if OpenLink failed or was never reached, in which case this strcpy crashes. Score Kit only calls it
-    // after a successful OpenLink, so in practice the risk is small.
-    strcpy(m_buffer, text);
+    if (m_buffer == NULL || text == NULL || m_sfc.m_lpDispatch == NULL) {
+        return FALSE;
+    }
+    size_t len = strlen(text);
+    if (len >= 0x1000) {
+        return FALSE;
+    }
+    memcpy(m_buffer, text, len + 1);
 
     VARIANT macroVar;
     VARIANT scriptVar;
@@ -560,37 +599,20 @@ BOOL CPropSheet::LoadScript(LONG macro, LPCSTR text)
 // 0x00402490
 BOOL CPropSheet::SendMacro(LPCSTR script)
 {
+    if (m_buffer == NULL || script == NULL || m_sfc.m_lpDispatch == NULL) {
+        return FALSE;
+    }
+    size_t len = strlen(script);
+    if (len >= 0x1000) {
+        return FALSE;
+    }
+
     LONG macro = InitMacro(0, 0);
     if (macro == 0) {
         return FALSE;
     }
 
-    // inline strcpy(m_buffer, script) as expanded by the compiler
-    unsigned int length = 0xffffffff;
-    const char* cursor = script;
-    const char* source;
-    char ch;
-    do {
-        source = cursor;
-        if (length == 0) break;
-        length = length - 1;
-        source = cursor + 1;
-        ch = *cursor;
-        cursor = source;
-    } while (ch != '\0');
-    length = ~length;
-    source = source - length;
-    char* dest = m_buffer;
-    for (unsigned int words = length >> 2; words != 0; words = words - 1) {
-        *(unsigned int*)dest = *(const unsigned int*)source;
-        source = source + 4;
-        dest = dest + 4;
-    }
-    for (unsigned int rest = length & 3; rest != 0; rest = rest - 1) {
-        *dest = *source;
-        source = source + 1;
-        dest = dest + 1;
-    }
+    memcpy(m_buffer, script, len + 1);
 
     VARIANT macroVar;
     VARIANT scriptVar;
@@ -619,6 +641,9 @@ BOOL CPropSheet::SendMacro(LPCSTR script)
 // 0x00402550
 BOOL CPropSheet::RequestReply(LONG macro)
 {
+    if (m_buffer == NULL || m_sfc.m_lpDispatch == NULL) {
+        return FALSE;
+    }
     VARIANT macroVar;
     VARIANT request;
 
@@ -639,6 +664,9 @@ BOOL CPropSheet::RequestReply(LONG macro)
 // 0x004025b0
 BOOL CPropSheet::OnCommunicate(VARIANT* event, VARIANT* argument)
 {
+    if (event == NULL) {
+        return FALSE;
+    }
     LONG code = event->lVal;
     BYTE* data = (BYTE*)&code;
 
@@ -673,82 +701,74 @@ BOOL CPropSheet::OnEvent1(BYTE* data, VARIANT* argument)
 BOOL CPropSheet::OnEvent2(BYTE* data, VARIANT* argument)
 {
     switch (data[0]) {
-    // REVIEW-QUIRK R-SCO-17: event 6 re-queries the subject even though Score Kit asked to skip that query
-    // (SkipSubjectQuery only affects OpenLink). A "There is no subject" box can then pop up in Score Kit when
-    // the selected creature goes away, although the kit does not care about creatures.
     case 6:
         if (m_unlinked != 0) {
             return FALSE;
         }
         OnNewSubject();
-        QuerySubject();
-        QueryName();
+        if (!m_skipSubject) {
+            QuerySubject();
+            QueryName();
+        }
         ShowTitle();
         return TRUE;
     case 7:
-        QueryName();
+        if (!m_skipSubject) {
+            QueryName();
+        }
         ShowTitle();
         return TRUE;
     case 8:
-        ::PostMessage(m_hWnd, WM_CLOSE, 0, 0);
+        if (m_hWnd != NULL) {
+            ::PostMessage(m_hWnd, WM_CLOSE, 0, 0);
+        }
         return TRUE;
-    // Pause toggle. While the window is minimized only the flag changes (CScoreSheet::OnSize handles the
-    // score page then); otherwise the score page is paused / resumed and the music stopped / restarted.
-    // REVIEW-BUG R-SCO-18: pausing while minimized does not stop the music, but resuming after a restore calls
-    // OnResume, which starts a second copy of the looping tune and overwrites the handle of the first, so the
-    // first copy can no longer be stopped. The page's pause flag is toggled rather than set, so the
-    // minimized / auto-pause / game-pause sources can also cancel each other out (see CScoreSheet::OnSize).
+    // Pause toggle: track game pause explicitly separately from minimize and auto-pause, and always
+    // stop/resume music cleanly without leaking or duplicating looping playback.
     case 9:
-        if (m_autoPaused != 0) {
-            return TRUE;
-        }
-        if (m_paused == 0) {
-            if (!::IsIconic(m_hWnd)) {
-                OnPauseChange();
-                OnPause();
-            }
-            ShowPausedTitle();
+        if (!m_paused) {
             m_paused = TRUE;
-            return TRUE;
-        }
-        if (!::IsIconic(m_hWnd)) {
+            OnPause();
+            OnPauseChange();
+            ShowPausedTitle();
+        } else {
+            m_paused = FALSE;
             OnPauseChange();
             OnResume();
-            ShowTitle();
+            if (!m_autoPaused && (m_hWnd == NULL || !::IsIconic(m_hWnd))) {
+                ShowTitle();
+            }
         }
-        m_paused = FALSE;
         return TRUE;
     }
     return TRUE;
 }
 
 // Every message passes through here first. Auto-pause: when the window is activated with the keyboard
-// (WA_ACTIVE, e.g. Alt+Tab), the score page pauses and the title says so; the first click, mouse move,
-// context menu or system command afterwards resumes it. Nothing happens while minimized or game-paused.
+// (WA_ACTIVE, e.g. Alt+Tab), the score page pauses and the title says so; the first click, context menu,
+// system command or mouse activation afterwards resumes it. Nothing happens while minimized or game-paused.
 // 0x00402780
 LRESULT CPropSheet::WindowProc(UINT message, WPARAM wParam, LPARAM lParam)
 {
-    if (!::IsIconic(m_hWnd) && !m_paused) {
+    if (m_hWnd != NULL && !::IsIconic(m_hWnd) && !m_paused) {
         if (message == WM_ACTIVATE && !m_activatePaused && wParam == WA_ACTIVE) {
             if (!m_ignoreActivate) {
-                OnPauseChange();
-                ShowPausedTitle();
                 m_autoPaused = TRUE;
                 m_activatePaused = TRUE;
+                OnPauseChange();
+                ShowPausedTitle();
             } else {
                 m_ignoreActivate = FALSE;
             }
         }
-        // REVIEW-QUIRK R-SCO-19: WM_CONTEXTMENU is tested twice (harmless duplicate). WM_MOUSEMOVE in the list
-        // means simply moving the mouse over the window ends the auto-pause.
         if ((message == WM_LBUTTONDOWN || message == WM_CONTEXTMENU || message == WM_SYSCOMMAND ||
-             message == WM_MOUSEACTIVATE || message == WM_CONTEXTMENU ||
-             (message == WM_ACTIVATE && wParam == WA_CLICKACTIVE) || message == WM_MOUSEMOVE) &&
+             message == WM_MOUSEACTIVATE ||
+             (message == WM_ACTIVATE && wParam == WA_CLICKACTIVE)) &&
             m_activatePaused) {
-            OnPauseChange();
-            ShowTitle();
             m_activatePaused = FALSE;
             m_autoPaused = FALSE;
+            OnPauseChange();
+            ShowTitle();
         }
     }
     return CPropertySheet::WindowProc(message, wParam, lParam);

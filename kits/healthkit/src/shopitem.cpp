@@ -18,6 +18,7 @@
 // always returns TRUE. No ORIGINAL BUG.
 #include <windows.h>
 #include "shopitem.h"
+#include "sprite.h"
 
 // RE_CLASS(CShopItem)
 // RE_HOOK(CreateObject, 0x00410520)
@@ -100,6 +101,8 @@ void CShopItem::Serialize(CArchive& ar)
 // 0x004107d0
 BOOL CShopItem::SetSprite(CSprite* pSprite)
 {
+    if (m_pSprite != NULL && m_pSprite != pSprite)
+        delete m_pSprite;
     m_pSprite = pSprite;
     return TRUE;
 }

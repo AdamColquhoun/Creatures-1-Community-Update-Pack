@@ -164,6 +164,42 @@ CFitnessPage::CFitnessPage() : CPropertyPage(CFitnessPage::IDD)
     m_macro = 0;
     m_scriptLoaded = FALSE;
     m_pFont = NULL;
+    m_bgSize = 0;
+    m_bgBits = NULL;
+    m_traceLeft = 0;
+    m_traceRight = 0;
+    m_pThermRect = NULL;
+    m_pLevelRect = NULL;
+    m_thermTop = 0;
+    m_thermBottom = 0;
+    m_thermRight = 0;
+    m_thermLeft = 0;
+    m_traceX = 0;
+    m_traceY = 0;
+    m_amplitude = 0;
+    m_period = 20;
+    m_temperature = 0;
+    m_thermTarget = 0;
+    m_thermLevel = 0;
+    m_beatCount = 0;
+    m_timerRunning = FALSE;
+    m_bitsSize = 0;
+    m_heartBits = NULL;
+    m_blinkBits = NULL;
+    m_heartFrame = 0;
+    m_blinkCount = 0;
+    m_beatPhase = 0;
+    m_firstBeat = 0;
+    m_nextTimerId = 1;
+    m_timer = 0;
+    m_timer2 = 0;
+    m_interval = 0;
+    m_paused = FALSE;
+    m_running = FALSE;
+    memset(m_reply, 0, sizeof(m_reply));
+    memset(m_periodTable, 0, sizeof(m_periodTable));
+    memset(m_ampTable, 0, sizeof(m_ampTable));
+    memset(m_tempTable, 0, sizeof(m_tempTable));
 }
 
 // Destructor: the members clean up after themselves.
@@ -200,20 +236,24 @@ int CFitnessPage::OnCreate(LPCREATESTRUCT lpCreateStruct)
 // 0x0040c4d0
 void CFitnessPage::OnDestroy()
 {
-    if (m_timer != 0)
+    if (m_timer != 0) {
         ::KillTimer(m_hWnd, m_timer);
-    if (m_timer2 != 0)
+        m_timer = 0;
+    }
+    if (m_timer2 != 0) {
         ::KillTimer(m_hWnd, m_timer2);
+        m_timer2 = 0;
+    }
     if (m_heartBits != NULL) {
-        ::operator delete(m_heartBits);
+        delete[] m_heartBits;
         m_heartBits = NULL;
     }
     if (m_blinkBits != NULL) {
-        ::operator delete(m_blinkBits);
+        delete[] m_blinkBits;
         m_blinkBits = NULL;
     }
     if (m_bgBits != NULL) {
-        ::operator delete(m_bgBits);
+        delete[] m_bgBits;
         m_bgBits = NULL;
     }
     SaveSettings();
@@ -284,11 +324,9 @@ BOOL CFitnessPage::OnInitDialog()
     m_interval = 50;
     m_timer = SetTimer(m_nextTimerId++, 50, NULL);
 
-    // The CAOS script run once a second. INST: run it in one go; each "dde: putv chem n" adds the level
-    // (0..255) of chemical n in the selected creature to the reply as "<value>|". The reply thus reads
-    // "c62|c59|c4|c5|"; ReadReply maps c62 to the heart period, c59 to the spike height and c4 / c5 to
-    // the thermometer.
-    LoadHeartScript("inst,dde: putv chem 62,dde: putv chem 59,dde: putv chem 4,dde: putv chem 5,endm");
+    // FIXED (R-HLT-08): query Coldness/Hotness as drives (driv 3 / driv 4) instead of chem 4 / chem 5.
+    // chem 62 (heart rate) and chem 59 (health/life) remain chemicals.
+    LoadHeartScript("inst,dde: putv chem 62,dde: putv chem 59,dde: putv driv 3,dde: putv driv 4,endm");
     m_timerRunning = TRUE;
     return TRUE;
 }
@@ -388,10 +426,10 @@ BOOL CFitnessPage::InitPalette()
     if (colors == NULL)
         return FALSE;
     if (!LoadPalette(colors)) {
-        delete colors;
+        delete[] (BYTE*)colors;
         return FALSE;
     }
-    delete colors;  // ORIGINAL QUIRK: the palette is never used
+    delete[] (BYTE*)colors;  // ORIGINAL QUIRK: the palette is never used
     return TRUE;
 }
 
@@ -400,15 +438,23 @@ BOOL CFitnessPage::InitPalette()
 // 0x0040c9b0
 BOOL CFitnessPage::LoadPalette(RGBQUAD* pColors)
 {
+    if (pColors == NULL)
+        return FALSE;
     CRegistryHandler registry;
     if (!registry.Open("Gameware Development", "Creatures 1", "1.0"))
-        return -1;
+        return FALSE;
 
-    char path[0x60];
+    // FIXED (R-HLT-15): widen path buffer to MAX_PATH and append safely.
+    char path[MAX_PATH];
+    memset(path, 0, sizeof(path));
     registry.GetString(TRUE, "Palette Directory", path, sizeof(path), "");
+    path[sizeof(path) - 1] = '\0';
 
-    char name[] = "palette.dta";
-    strcat(path, name);
+    const char name[] = "palette.dta";
+    size_t len = strlen(path);
+    if (len + sizeof(name) > sizeof(path))
+        return FALSE;
+    memcpy(path + len, name, sizeof(name));
 
     CFile file;
     CFileException e;
@@ -452,10 +498,18 @@ BOOL CFitnessPage::InitThermRect()
 BOOL CFitnessPage::SaveBackground()
 {
     CDIB* pDIB = m_picture.m_pDIB;
-    m_bgSize = pDIB->m_pBMI->bmiHeader.biSizeImage;
-    m_bgBits = new BYTE[m_bgSize];
-    if (m_bgBits == NULL)
+    if (pDIB == NULL || pDIB->m_pBMI == NULL || pDIB->m_pBits == NULL)
         return FALSE;
+    DWORD size = pDIB->m_pBMI->bmiHeader.biSizeImage;
+    if (size == 0)
+        return FALSE;
+    BYTE* pBits = new BYTE[size];
+    if (pBits == NULL)
+        return FALSE;
+    if (m_bgBits != NULL)
+        delete[] m_bgBits;
+    m_bgSize = size;
+    m_bgBits = pBits;
     memcpy(m_bgBits, pDIB->m_pBits, m_bgSize);
     return TRUE;
 }
@@ -465,24 +519,11 @@ BOOL CFitnessPage::SaveBackground()
 // 0x0040cd20
 BOOL CFitnessPage::RestoreBackground()
 {
-    if (m_bgBits == NULL)
+    if (m_bgBits == NULL || m_picture.m_pDIB == NULL || m_picture.m_pDIB->m_pBits == NULL)
         return FALSE;
 
     CDIB* pDIB = m_picture.m_pDIB;
-    UINT size = m_bgSize;
-    DWORD* src = (DWORD*)m_bgBits;
-    DWORD* dst = (DWORD*)pDIB->m_pBits;
-
-    for (UINT n = size >> 2; n != 0; n--) {
-        *dst = *src;
-        src++;
-        dst++;
-    }
-    for (UINT n = size & 3; n != 0; n--) {
-        *(BYTE*)dst = *(BYTE*)src;
-        src = (DWORD*)((BYTE*)src + 1);
-        dst = (DWORD*)((BYTE*)dst + 1);
-    }
+    memcpy(pDIB->m_pBits, m_bgBits, m_bgSize);
 
     ::SetRect(&m_levelRect, m_thermLevel, m_thermTop, m_thermRight, m_thermBottom);
     m_pLevelRect = &m_levelRect;
@@ -602,11 +643,18 @@ BOOL CFitnessPage::LoadHeartSprites()
     CArchive ar(&file, CArchive::load, 0x1000, NULL);
 
     WORD count;
+    DWORD size = 0;
     ar >> count;
-    ar >> m_bitsSize;
-    m_heartBits = new BYTE[m_bitsSize];
-    if (m_heartBits == NULL)
+    ar >> size;
+    if (size == 0)
         return FALSE;
+    BYTE* heartBits = new BYTE[size];
+    if (heartBits == NULL)
+        return FALSE;
+    if (m_heartBits != NULL)
+        delete[] m_heartBits;
+    m_bitsSize = size;
+    m_heartBits = heartBits;
 
     m_hearts.SerializeFrames(ar, m_heartBits);
     ar.Flush();
@@ -622,11 +670,18 @@ BOOL CFitnessPage::LoadHeartSprites()
         return FALSE;
     }
 
+    size = 0;
     ar >> count;
-    ar >> m_bitsSize;
-    m_blinkBits = new BYTE[m_bitsSize];
-    if (m_blinkBits == NULL)
+    ar >> size;
+    if (size == 0)
         return FALSE;
+    BYTE* blinkBits = new BYTE[size];
+    if (blinkBits == NULL)
+        return FALSE;
+    if (m_blinkBits != NULL)
+        delete[] m_blinkBits;
+    m_bitsSize = size;
+    m_blinkBits = blinkBits;
 
     m_blink.SerializeFrames(ar, m_blinkBits);
     ar.Flush();
@@ -716,11 +771,19 @@ BOOL CFitnessPage::CheckTraceWrap()
 BOOL CFitnessPage::TraceFlat()
 {
     CDIB* pDIB = m_picture.m_pDIB;
+    if (pDIB == NULL || pDIB->m_pBMI == NULL || pDIB->m_pBits == NULL)
+        return FALSE;
     FadeTrace(m_traceX, pDIB);
+    int w = pDIB->m_pBMI->bmiHeader.biWidth;
+    int h = pDIB->m_pBMI->bmiHeader.biHeight;
+    if (m_traceX < 0 || m_traceX + 3 >= w || m_traceY <= 0 || m_traceY + 1 >= h)
+        return FALSE;
     // Note: this "stride" is a quarter of the row length; "stride * 4" below is therefore exactly one
     // pixel row (rows are padded to a multiple of 4 bytes). up / down are the rows next to the pen.
-    int stride = (pDIB->m_pBMI->bmiHeader.biWidth + 3) >> 2;
+    int stride = (w + 3) >> 2;
     BYTE* p = pDIB->GetPixelAddress(m_traceX, m_traceY);
+    if (p == NULL)
+        return FALSE;
     BYTE* up = p + stride * -4;
     p[0] = 0x56;
     p[1] = 0x56;
@@ -745,10 +808,21 @@ BOOL CFitnessPage::TraceFlat()
 BOOL CFitnessPage::TraceDown(int y)
 {
     CDIB* pDIB = m_picture.m_pDIB;
+    if (pDIB == NULL || pDIB->m_pBMI == NULL || pDIB->m_pBits == NULL)
+        return FALSE;
     FadeTrace(m_traceX, pDIB);
-    int stride = (pDIB->m_pBMI->bmiHeader.biWidth + 3) & ~3;
+    int w = pDIB->m_pBMI->bmiHeader.biWidth;
+    int h = pDIB->m_pBMI->bmiHeader.biHeight;
+    if (y < 2)
+        y = 2;
+    if (m_traceY >= h - 2 || m_traceX < 0 || m_traceX >= w)
+        return FALSE;
+    int stride = (w + 3) & ~3;
     BYTE* p = pDIB->GetPixelAddress(m_traceX, m_traceY);
+    if (p == NULL)
+        return FALSE;
     int startY = m_traceY;
+    int curX = m_traceX;
     int err = -((startY - y) >> 1);
     PlotPoint(p, stride);
     while (y < m_traceY) {
@@ -756,11 +830,15 @@ BOOL CFitnessPage::TraceDown(int y)
         m_traceY--;
         err += 4;
         if (err >= 0) {
+            if (curX + 1 >= w)
+                break;
+            curX++;
             p++;
             err -= (startY - y);
             PlotPoint(p, stride);
         }
-        PlotDown(p, stride);
+        if (m_traceY >= 2)
+            PlotDown(p, stride);
     }
     return TRUE;
 }
@@ -770,10 +848,21 @@ BOOL CFitnessPage::TraceDown(int y)
 BOOL CFitnessPage::TraceUp(int y)
 {
     CDIB* pDIB = m_picture.m_pDIB;
+    if (pDIB == NULL || pDIB->m_pBMI == NULL || pDIB->m_pBits == NULL)
+        return FALSE;
     FadeTrace(m_traceX, pDIB);
-    int stride = (pDIB->m_pBMI->bmiHeader.biWidth + 3) & ~3;
+    int w = pDIB->m_pBMI->bmiHeader.biWidth;
+    int h = pDIB->m_pBMI->bmiHeader.biHeight;
+    if (y > h - 3)
+        y = h - 3;
+    if (m_traceY < 2 || m_traceX < 0 || m_traceX >= w)
+        return FALSE;
+    int stride = (w + 3) & ~3;
     BYTE* p = pDIB->GetPixelAddress(m_traceX, m_traceY);
+    if (p == NULL)
+        return FALSE;
     int startY = m_traceY;
+    int curX = m_traceX;
     int err = -((y - startY) >> 1);
     PlotPoint(p, stride);
     while (m_traceY < y) {
@@ -781,11 +870,15 @@ BOOL CFitnessPage::TraceUp(int y)
         m_traceY++;
         err += 4;
         if (err >= 0) {
+            if (curX + 1 >= w)
+                break;
+            curX++;
             p++;
             err -= (y - startY);
             PlotPoint(p, stride);
         }
-        PlotUp(p, stride);
+        if (m_traceY <= h - 3)
+            PlotUp(p, stride);
     }
     return TRUE;
 }
@@ -826,7 +919,13 @@ void CFitnessPage::PlotUp(BYTE* p, int stride)
 // 0x0040d7a0
 void CFitnessPage::FadeTrace(int x, CDIB* pDIB)
 {
-    UINT stride = (pDIB->m_pBMI->bmiHeader.biWidth + 3) & ~3;
+    if (pDIB == NULL || pDIB->m_pBMI == NULL || pDIB->m_pBits == NULL)
+        return;
+    int dibWidth = pDIB->m_pBMI->bmiHeader.biWidth;
+    int dibHeight = pDIB->m_pBMI->bmiHeader.biHeight;
+    if (dibHeight <= 0xc2)
+        return;
+    UINT stride = (dibWidth + 3) & ~3;
     int wrapped = m_traceRight + 1 + x;
     int x1 = x;
     if (x < 0x61)
@@ -838,73 +937,74 @@ void CFitnessPage::FadeTrace(int x, CDIB* pDIB)
         wrapped = x;
     int x3 = wrapped - 0x70;
 
-    BYTE* p1 = pDIB->GetPixelAddress(x1 - 0x60, 0xc2);
-    BYTE* p2 = pDIB->GetPixelAddress(x2 - 0x68, 0xc2);
+    int col1 = x1 - 0x60;
+    int col2 = x2 - 0x68;
+    int col3 = x3;
     int end = x1 - 0x5c;
-    BYTE* p3 = pDIB->GetPixelAddress(x3, 0xc2);
 
-    // k: the four columns of each stripe; row: counts the pixel rows (see R-HLT-09)
-    int k = 3;
-    BOOL moreColumns;
-    do {
-        BYTE* a = p1 + k;
-        BYTE* b = p2 + k;
-        BYTE* c = p3 + k;
-        // REVIEW-BUG R-HLT-09: this loop visits 0xc3 = 195 rows, from the bottom row of the trace area
-        // (y 0xc2) all the way up to the top of the picture (y 0), although the trace only occupies rows
-        // 0x87..0xc2 (60 rows). The third stripe sets EVERY non-zero pixel to 0, so in those columns it also
-        // blacks out the body picture above the trace, including the parts of the thermometer strip and of the
-        // eye area that share those columns. The damage is in the bitmap and shows up whenever the thermometer
-        // or the eye is next copied to the screen, until the next RestoreBackground (wrap of the pen or WM_PAINT).
-        int row = 0xc2;
-        BOOL moreRows;
+    BYTE* p1 = pDIB->GetPixelAddress(col1, 0xc2);
+    BYTE* p2 = pDIB->GetPixelAddress(col2, 0xc2);
+    BYTE* p3 = pDIB->GetPixelAddress(col3, 0xc2);
+
+    // FIXED (R-HLT-09): only fade the 60-row trace band (rows 0x87..0xc2), not all 195 rows to the top.
+    const int traceRows = 0xc2 - 0x87;  // 0x3b -> 60 iterations (rows 0xc2 down to 0x87)
+    for (int k = 3; k >= 0; k--) {
+        BYTE* a = (p1 != NULL && col1 + k >= 0 && col1 + k < dibWidth) ? (p1 + k) : NULL;
+        BYTE* b = (p2 != NULL && col2 + k >= 0 && col2 + k < dibWidth) ? (p2 + k) : NULL;
+        BYTE* c = (p3 != NULL && col3 + k >= 0 && col3 + k < dibWidth) ? (p3 + k) : NULL;
+        int row = traceRows;
         do {
-            BYTE v = *a;
-            if (v == 0x1e)
-                *a = 0;
-            else if (v == 0x56)
-                *a = 0x1e;
-            else if (v == 0xbc)
-                *a = 0x56;
-            if (*b == 0x1e)
-                *b = 0;
-            else if (*b == 0x56)
-                *b = 0x1e;
-            if (*c != 0)
-                *c = 0;
-            a += stride;
-            b += stride;
-            c += stride;
-            moreRows = (row != 0);
-            row--;
-        } while (moreRows);
-        moreColumns = (k != 0);
-        k--;
-    } while (moreColumns);
+            if (a != NULL) {
+                BYTE v = *a;
+                if (v == 0x1e)
+                    *a = 0;
+                else if (v == 0x56)
+                    *a = 0x1e;
+                else if (v == 0xbc)
+                    *a = 0x56;
+                a += stride;
+            }
+            if (b != NULL) {
+                if (*b == 0x1e)
+                    *b = 0;
+                else if (*b == 0x56)
+                    *b = 0x1e;
+                b += stride;
+            }
+            if (c != NULL) {
+                if (*c != 0)
+                    *c = 0;
+                c += stride;
+            }
+        } while (row-- != 0);
+    }
 
     if (x3 < end) {
         RECT rect;
         rect.left = m_traceLeft;
         rect.top = 0x87;
-        rect.right = end;
+        rect.right = (end <= dibWidth) ? end : dibWidth;
         rect.bottom = 0xc3;
         RedrawRect(&rect, 0);
         return;
     }
 
     RECT rect;
-    rect.right = (pDIB->m_pBMI->bmiHeader.biWidth + 3) & ~3;
+    rect.right = (m_traceRight + 1 <= dibWidth) ? (m_traceRight + 1) : dibWidth;
     rect.left = m_traceLeft + x3;
     rect.top = 0x87;
     rect.bottom = 0xc3;
-    RedrawRect(&rect, 0);
+    if (rect.left < rect.right)
+        RedrawRect(&rect, 0);
 
     RECT rest;
     rest.left = m_traceLeft;
     rest.top = 0x87;
-    rest.right = m_traceRight + end;
+    int restRight = m_traceRight + end;
+    rest.right = (restRight <= dibWidth) ? restRight : dibWidth;
     rest.bottom = 0xc3;
-    RedrawRect(&rest, 0);
+    if (rest.left < rest.right)
+        RedrawRect(&rest, 0);
 }
 
 // Copies a rectangle of the picture's bitmap to the screen.
@@ -919,22 +1019,28 @@ void CFitnessPage::RedrawRect(RECT* pRect, int unused)
 // 0x0040d9b0
 BOOL CFitnessPage::ReadReply()
 {
-    if (m_scriptLoaded != 0) {
-        if (m_pSheet->RequestReply(m_macro)) {
+    if (m_scriptLoaded != 0 && m_pSheet != NULL) {
+        if (m_pSheet->RequestReply(m_macro) && m_pSheet->m_reply != NULL) {
             const char* p = (const char*)m_pSheet->m_reply;
             for (int i = 0; i < 4; i++) {
-                int length;
-                m_reply[i] = ParseNumber(p, &length);
-                p += length + 1;
+                if (*p == '\0') {
+                    m_reply[i] = 0;
+                    continue;
+                }
+                int length = 0;
+                int val = ParseNumber(p, &length);
+                if (val < 0)
+                    val = 0;
+                else if (val > 255)
+                    val = 255;
+                m_reply[i] = val;
+                p += length;
+                if (*p != '\0')
+                    p++;
             }
-            // ORIGINAL BUG: no range check of the indices
             m_amplitude = m_ampTable[m_reply[1]];
             m_period = m_periodTable[m_reply[0]];
-            // REVIEW-QUIRK R-HLT-08 (possible logic error): the thermometer reads "middle - f(chemical 4) +
-            // f(chemical 5)". In Creatures 1's drive list, counted from 1 as the "Drives and needs" page counts
-            // (see R-HLT-07 in statepage.cpp), 4 and 5 are coldness and hotness, which would make this formula
-            // natural for drives. But CHEM reads chemicals (game macro.cpp), so the thermometer follows whatever
-            // chemicals 4 and 5 are, unless the genome mirrors those drives there.
+            // m_reply[2] = driv 3 (Coldness), m_reply[3] = driv 4 (Hotness) (R-HLT-08).
             m_temperature = ((m_levelRect.right - m_levelRect.left) >> 1) - m_tempTable[m_reply[2]] + m_tempTable[m_reply[3]];
             return TRUE;
         }

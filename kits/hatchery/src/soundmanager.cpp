@@ -50,16 +50,26 @@ char SoundManager::s_soundPath[16] = "Sounds\\####.wav";  // 0x0040a640
 // 0x004060e0
 SoundManager::SoundManager()
 {
+    m_directSound = NULL;
+    m_primary = NULL;
+    m_playing = 0;
+    m_nextId = 1;
     m_cacheSize = 0;
     m_cacheUsed = 0;
     m_clock = 0;
     m_initialised = FALSE;
+    m_muted = FALSE;
 
     if (DirectSoundCreate(NULL, &m_directSound, NULL) != DS_OK) {
+        m_directSound = NULL;
         return;
     }
 
-    if (m_directSound->SetCooperativeLevel(AfxGetApp()->m_pMainWnd->GetSafeHwnd(), DSSCL_PRIORITY) != DS_OK) {
+    CWinApp* app = AfxGetApp();
+    HWND hwnd = (app != NULL && app->m_pMainWnd != NULL) ? app->m_pMainWnd->GetSafeHwnd() : NULL;
+    if (hwnd == NULL || m_directSound->SetCooperativeLevel(hwnd, DSSCL_PRIORITY) != DS_OK) {
+        m_directSound->Release();
+        m_directSound = NULL;
         return;
     }
 
@@ -69,10 +79,14 @@ SoundManager::SoundManager()
     desc.dwFlags = DSBCAPS_PRIMARYBUFFER;
 
     if (m_directSound->CreateSoundBuffer(&desc, &m_primary, NULL) != DS_OK) {
+        m_primary = NULL;
+        m_directSound->Release();
+        m_directSound = NULL;
         return;
     }
 
     WAVEFORMATEX format;
+    memset(&format, 0, sizeof format);
     m_primary->GetFormat(&format, sizeof format, NULL);
     format.nChannels = 2;
     format.nSamplesPerSec = 22050;
@@ -89,20 +103,30 @@ SoundManager::SoundManager()
         m_initialised = TRUE;
         m_muted = FALSE;
     } else {
-        m_primary->GetFormat(&format, sizeof format, NULL);
+        m_primary->Release();
+        m_primary = NULL;
+        m_directSound->Release();
+        m_directSound = NULL;
     }
 }
 
-// Destructor: stops everything, empties the cache and closes DirectSound.
-// REVIEW-QUIRK R-HAT-25: the primary buffer is never released (DirectSound frees it with the device), and
-// if the constructor failed half way, the DirectSound object it did create is never released.
+// Destructor: stops everything, empties the cache and releases primary buffer and DirectSound.
+// Fixed R-HAT-25: release m_primary and any partially-initialised m_directSound.
 // 0x004062d0
 SoundManager::~SoundManager()
 {
     if (m_initialised) {
         StopAll();
         FlushCache();
+        m_initialised = FALSE;
+    }
+    if (m_primary != NULL) {
+        m_primary->Release();
+        m_primary = NULL;
+    }
+    if (m_directSound != NULL) {
         m_directSound->Release();
+        m_directSound = NULL;
     }
 }
 
@@ -130,76 +154,89 @@ Sample* SoundManager::LoadSample(DWORD id)
         return NULL;
     // Sounds\<id>.wav: RIFF, WAVE, "fmt " (PCMWAVEFORMAT, longer chunks skipped), an optional "fact", then "data"
     char tag[5] = "xxxx";
-    DWORD riffSize;
+    DWORD riffSize = 0;
     PCMWAVEFORMAT format;
-    DWORD formatSize;
+    DWORD formatSize = 0;
     memset(&format, 0, sizeof format);
-    file.Read(tag, 4);
+    if (file.Read(tag, 4) != 4)
+        return NULL;
+    tag[4] = '\0';
     if (strcmp(tag, "RIFF") != 0)
         return NULL;
-    file.Read(&riffSize, 4);
-    file.Read(tag, 4);
+    if (file.Read(&riffSize, 4) != 4)
+        return NULL;
+    if (file.Read(tag, 4) != 4)
+        return NULL;
+    tag[4] = '\0';
     if (strcmp(tag, "WAVE") != 0)
         return NULL;
-    file.Read(tag, 4);
+    if (file.Read(tag, 4) != 4)
+        return NULL;
+    tag[4] = '\0';
     if (strcmp(tag, "fmt ") != 0)
         return NULL;
-    file.Read(&formatSize, 4);
-    file.Read(&format.wf.wFormatTag, 2);
-    file.Read(&format.wf.nChannels, 2);
-    file.Read(&format.wf.nSamplesPerSec, 4);
-    file.Read(&format.wf.nAvgBytesPerSec, 4);
-    file.Read(&format.wf.nBlockAlign, 2);
-    file.Read(&format.wBitsPerSample, 2);
+    if (file.Read(&formatSize, 4) != 4 || formatSize < 16)
+        return NULL;
+    if (file.Read(&format.wf.wFormatTag, 2) != 2 ||
+        file.Read(&format.wf.nChannels, 2) != 2 ||
+        file.Read(&format.wf.nSamplesPerSec, 4) != 4 ||
+        file.Read(&format.wf.nAvgBytesPerSec, 4) != 4 ||
+        file.Read(&format.wf.nBlockAlign, 2) != 2 ||
+        file.Read(&format.wBitsPerSample, 2) != 2)
+        return NULL;
     if (formatSize > 16)
         file.Seek(formatSize - 16, CFile::current);
-    file.Read(tag, 4);
+    if (file.Read(tag, 4) != 4)
+        return NULL;
+    tag[4] = '\0';
     if (strcmp(tag, "fact") == 0) {
         file.Seek(8, CFile::current);
-        file.Read(tag, 4);
+        if (file.Read(tag, 4) != 4)
+            return NULL;
+        tag[4] = '\0';
     }
     if (strcmp(tag, "data") != 0)
         return NULL;
-    DWORD dataSize;
-    file.Read(&dataSize, 4);
+    DWORD dataSize = 0;
+    if (file.Read(&dataSize, 4) != 4 || dataSize == 0)
+        return NULL;
     DSBUFFERDESC desc;
     memset(&desc, 0, sizeof desc);
     desc.dwSize = sizeof desc;
     desc.dwFlags = DSBCAPS_CTRLDEFAULT | DSBCAPS_STATIC;
     desc.dwBufferBytes = dataSize;
     desc.lpwfxFormat = (LPWAVEFORMATEX)&format;
-    IDirectSoundBuffer* buffer;
+    IDirectSoundBuffer* buffer = NULL;
     HRESULT result = m_directSound->CreateSoundBuffer(&desc, &buffer, NULL);
-    if (result != DS_OK) {
-        char error[76];
-        switch (result) {
-        case DSERR_OUTOFMEMORY: strcpy(error, "Not enough memory"); break;
-        case DSERR_NOAGGREGATION: strcpy(error, "NO aggregation?"); break;
-        case DSERR_INVALIDPARAM: strcpy(error, "Invalid parameter"); break;
-        case DSERR_ALLOCATED: strcpy(error, "Resources already in use?"); break;
-        case DSERR_BADFORMAT: strcpy(error, "Wave format not supported"); break;
-        }
-        return NULL;  // (the text is never shown)
+    if (result != DS_OK || buffer == NULL) {
+        return NULL;
     }
-    void* part1;
-    DWORD size1;
-    void* part2;
-    DWORD size2;
+    void* part1 = NULL;
+    DWORD size1 = 0;
+    void* part2 = NULL;
+    DWORD size2 = 0;
     result = buffer->Lock(0, dataSize, &part1, &size1, &part2, &size2, 0);
     if (result == DSERR_BUFFERLOST) {
         buffer->Restore();
         result = buffer->Lock(0, dataSize, &part1, &size1, &part2, &size2, 0);
     }
-    if (result != DS_OK)
-        return NULL;  // (the buffer is not released)
-    file.Read(part1, size1);
-    if (part2 != NULL)
+    if (result != DS_OK || part1 == NULL) {
+        buffer->Release();
+        return NULL;
+    }
+    if (size1 > 0)
+        file.Read(part1, size1);
+    if (part2 != NULL && size2 > 0)
         file.Read(part2, size2);
     buffer->Unlock(part1, size1, part2, size2);
     Sample* sample = new Sample;
+    if (sample == NULL) {
+        buffer->Release();
+        return NULL;
+    }
     sample->m_id = id;
     sample->m_lastUsed = m_clock++;
-    sample->m_size = dataSize;
+    sample->m_size = (int)dataSize;
     sample->m_useCount = 0;
     sample->m_buffer = buffer;
     return sample;
@@ -207,55 +244,63 @@ Sample* SoundManager::LoadSample(DWORD id)
 
 // Starts a sample in the first free slot with the given volume (-10000 silent .. 0 full) and pan; loop
 // makes it repeat. If the sample's own buffer is already playing, a duplicate buffer is used and the
-// sample's use count goes up. Returns the slot number, or -1 if DirectSound is off or all 32 are busy.
+// sample's use count goes up. Returns the slot number, or -1 if DirectSound is off, all 32 are busy,
+// or DuplicateSoundBuffer / Play fails.
 // 0x00406850
 int SoundManager::StartSlot(Sample* sample, int volume, int pan, BOOL loop)
 {
-    IDirectSoundBuffer* buffer = sample->m_buffer;
-    HRESULT result = DS_OK;
-    DWORD flags = 0;
-    DWORD status;
-
-    if (!m_initialised || m_playing == 32) {
+    if (!m_initialised || sample == NULL || sample->m_buffer == NULL || m_playing >= 32) {
         return -1;
     }
 
     int i = 0;
-    // The i < 32 test comes after the slot is read, but m_playing < 32 guarantees a free slot before that.
-    while (m_slots[i].id != 0 && i < 32) {
+    while (i < 32 && m_slots[i].id != 0) {
         i++;
+    }
+    if (i >= 32) {
+        return -1;
     }
 
     SoundSlot* slot = &m_slots[i];
+    IDirectSoundBuffer* buffer = sample->m_buffer;
+    IDirectSoundBuffer* playBuffer = buffer;
+    BOOL duplicated = FALSE;
+    DWORD status = 0;
 
-    buffer->GetStatus(&status);
+    if (buffer->GetStatus(&status) != DS_OK) {
+        return -1;
+    }
+
+    // Fixed R-HAT-26: only increment use count / claim slot if DuplicateSoundBuffer and Play succeed.
     if (status & DSBSTATUS_PLAYING) {
-        result = m_directSound->DuplicateSoundBuffer(buffer, &slot->buffer);
-        slot->sample = sample;
+        if (m_directSound->DuplicateSoundBuffer(buffer, &playBuffer) != DS_OK || playBuffer == NULL) {
+            return -1;
+        }
+        duplicated = TRUE;
+    }
+
+    DWORD flags = loop ? DSBPLAY_LOOPING : 0;
+    playBuffer->SetVolume(volume);
+    playBuffer->SetPan(pan);
+    if (playBuffer->Play(0, 0, flags) != DS_OK) {
+        if (duplicated) {
+            playBuffer->Release();
+        }
+        return -1;
+    }
+
+    slot->buffer = playBuffer;
+    slot->sample = duplicated ? sample : NULL;
+    if (duplicated) {
         sample->m_useCount++;
-    } else {
-        slot->buffer = buffer;
-        slot->sample = NULL;
     }
-
-    // REVIEW-BUG R-HAT-26: when DuplicateSoundBuffer or Play fails, the slot number is still returned as if
-    // the sound were playing, although the slot stays free (id 0); Play then marks that free slot as
-    // "controlled". After a failed duplicate the sample's use count stays raised, so the sample can never
-    // be dropped from the cache.
-    if (result == DS_OK) {
-        if (loop) {
-            flags = DSBPLAY_LOOPING;
-        }
-        slot->buffer->SetVolume(volume);
-        slot->buffer->SetPan(pan);
-        if (slot->buffer->Play(0, 0, flags) == DS_OK) {
-            slot->id = ++m_nextId;
-            m_playing++;
-        }
+    if (++m_nextId == 0) {
+        m_nextId = 1;
     }
-
+    slot->id = m_nextId;
     slot->controlled = FALSE;
     slot->fadeStep = 0;
+    m_playing++;
     return i;
 }
 
@@ -303,11 +348,11 @@ void SoundManager::UpdateQueue()
         }
         while (true) {
             q = (QueuedSound*)m_queue.GetAt(i);
-            if (0 < q->m_delay) {
+            if (q != NULL && 0 < q->m_delay) {
                 break;
             }
-            PlayOrQueue(q->m_id, 0, q->m_volume, q->m_pan);
             if (q != NULL) {
+                PlayOrQueue(q->m_id, 0, q->m_volume, q->m_pan);
                 delete q;
             }
             m_queue.RemoveAt(i, 1);
@@ -332,20 +377,26 @@ void SoundManager::Update()
             do {
                 SoundSlot* slot = &m_slots[i];
                 if (slot->id != 0) {
-                    DWORD status;
-                    slot->buffer->GetStatus(&status);
-                    if (!(status & DSBSTATUS_PLAYING)) {
-                        if (!slot->controlled) {
-                            StopSlot(i);
-                        }
-                    } else if (slot->fadeStep != 0) {
-                        long volume;
-                        slot->buffer->GetVolume(&volume);
-                        volume += slot->fadeStep;
-                        if (volume < -9999) {
-                            StopSlot(i);
-                        } else {
-                            slot->buffer->SetVolume(volume);
+                    if (slot->buffer == NULL) {
+                        StopSlot(i);
+                    } else {
+                        DWORD status = 0;
+                        if (slot->buffer->GetStatus(&status) != DS_OK || !(status & DSBSTATUS_PLAYING)) {
+                            if (!slot->controlled) {
+                                StopSlot(i);
+                            }
+                        } else if (slot->fadeStep != 0) {
+                            long volume = -10000;
+                            if (slot->buffer->GetVolume(&volume) != DS_OK) {
+                                StopSlot(i);
+                            } else {
+                                volume += slot->fadeStep;
+                                if (volume < -9999) {
+                                    StopSlot(i);
+                                } else {
+                                    slot->buffer->SetVolume(volume);
+                                }
+                            }
                         }
                     }
                 }
@@ -360,47 +411,50 @@ void SoundManager::Update()
 // 0x00406ae0
 void SoundManager::StopSlot(int slot)
 {
+    if (slot < 0 || slot >= 32) {
+        return;
+    }
     if (m_playing != 0 && m_initialised != 0) {
         SoundSlot* s = &m_slots[slot];
         if (s->id != 0) {
             s->id = 0;
-            s->buffer->Stop();
-            if (s->sample != NULL) {
-                s->buffer->Release();
-                s->sample->m_useCount--;
+            s->controlled = FALSE;
+            s->fadeStep = 0;
+            IDirectSoundBuffer* buf = s->buffer;
+            Sample* sample = s->sample;
+            s->buffer = NULL;
+            s->sample = NULL;
+            if (buf != NULL) {
+                buf->Stop();
+                if (sample != NULL) {
+                    buf->Release();
+                    sample->m_useCount--;
+                }
             }
             m_playing--;
         }
     }
 }
 
-// Removes a sample from memory: frees finished slots that still use a duplicate of it, then releases its
+// Removes a sample from memory: stops any slot using a duplicate of it, then releases its
 // DirectSound buffer and deletes it.
 // 0x00406b40
 void SoundManager::DeleteSample(Sample* sample)
 {
     if (sample != NULL) {
-        if (0 < sample->m_useCount) {
-            for (int i = 0; i < 32; i++) {
-                if (m_slots[i].id != 0 && m_slots[i].sample == sample) {
-                    DWORD status;
-                    m_slots[i].buffer->GetStatus(&status);
-                    if (!(status & DSBSTATUS_PLAYING)) {
-                        StopSlot(i);
-                    }
-                }
+        // Fixed R-HAT-27: stop all slots referencing this sample (including still-playing duplicates)
+        // so StopSlot can never dereference a freed Sample pointer later.
+        for (int i = 0; i < 32; i++) {
+            if (m_slots[i].id != 0 && (m_slots[i].sample == sample ||
+                (m_slots[i].buffer != NULL && m_slots[i].buffer == sample->m_buffer))) {
+                StopSlot(i);
             }
         }
-        // REVIEW-QUIRK R-HAT-27: duplicates of this sample that are still playing keep a pointer to it; when they
-        // are stopped later, StopSlot lowers the use count in freed memory. FlushCache stops everything first
-        // and MakeRoom skips samples in use, so it does not happen in practice.
         if (sample->m_buffer != NULL) {
             sample->m_buffer->Release();
             sample->m_buffer = NULL;
         }
-        if (sample != NULL) {
-            delete sample;
-        }
+        delete sample;
     }
 }
 
@@ -439,14 +493,15 @@ int SoundManager::FlushCache()
 // 0x00406c60
 int SoundManager::RemoveSample(int index)
 {
-    // REVIEW-QUIRK R-HAT-28: the test should be index >= size; index == size would read one past the end.
-    // The only caller (MakeRoom) always passes a valid index.
-    if (index > m_samples.GetSize()) {
+    // Fixed R-HAT-28: reject negative indices and index == size.
+    if (index < 0 || index >= m_samples.GetSize()) {
         return 3;
     }
     Sample* sample = (Sample*)m_samples.GetAt(index);
-    m_cacheUsed -= sample->m_size;
-    DeleteSample(sample);
+    if (sample != NULL) {
+        m_cacheUsed -= sample->m_size;
+        DeleteSample(sample);
+    }
     m_samples.RemoveAt(index, 1);
     return 0;
 }
@@ -468,8 +523,8 @@ int SoundManager::MakeRoom(int bytes)
         int index = -1;
         for (int i = 0; i < m_samples.GetSize(); i++) {
             Sample* s = (Sample*)m_samples.GetAt(i);
-            if (s->m_lastUsed < oldest) {
-                DWORD status;
+            if (s != NULL && s->m_buffer != NULL && s->m_lastUsed < oldest) {
+                DWORD status = 0;
                 s->m_buffer->GetStatus(&status);
                 if (!(status & DSBSTATUS_PLAYING) && s->m_useCount == 0) {
                     oldest = s->m_lastUsed;
@@ -566,6 +621,9 @@ int SoundManager::PlayOrQueue(DWORD id, int delay, int volume, int pan)
     int result = Preload(id);
     if (result == 0) {
         QueuedSound* q = new QueuedSound;
+        if (q == NULL) {
+            return 3;
+        }
         q->m_id = id;
         q->m_delay = delay;
         q->m_volume = volume;
@@ -583,13 +641,16 @@ int SoundManager::Play(DWORD id, int* handle, int volume, int pan, BOOL looping)
     if (m_muted != 0 || m_initialised == 0) {
         return 6;
     }
+    if (handle == NULL) {
+        return 3;
+    }
     Sample* sample = GetSample(id);
     if (sample == NULL) {
         return 3;
     }
     int slot = StartSlot(sample, volume, pan, looping);
     *handle = slot;
-    if (slot == -1) {
+    if (slot < 0 || slot >= 32) {
         return 3;
     }
     m_slots[slot].controlled = TRUE;
@@ -597,17 +658,18 @@ int SoundManager::Play(DWORD id, int* handle, int volume, int pan, BOOL looping)
 }
 
 // Stops the sound in slot `handle`, either at once or by fading it out over about 15 Update calls.
-// REVIEW-BUG R-HAT-29: the slot is not checked to still hold the caller's sound (the slot ids are never
-// compared), so a stale handle can stop or fade someone else's sound. The Hatchery stops its egg sound
-// with a fade and immediately reuses the handle variable for the next one, which is fine, but a sound
-// already within 14 units of silence gets a fade step of 0 and never ends.
+// Fixed R-HAT-29: validate slot state/buffer and ensure fadeStep is always strictly negative (or stop
+// immediately if already near silence).
 // 0x00407140
 int SoundManager::Stop(int handle, BOOL fade)
 {
-    if (m_muted) {
+    if (m_muted || !m_initialised) {
         return 6;
     }
     if (handle < 0 || handle >= 32) {
+        return 4;
+    }
+    if (m_slots[handle].id == 0 || m_slots[handle].buffer == NULL) {
         return 4;
     }
     m_slots[handle].controlled = FALSE;
@@ -615,8 +677,15 @@ int SoundManager::Stop(int handle, BOOL fade)
         StopSlot(handle);
         return 0;
     }
-    long volume;
-    m_slots[handle].buffer->GetVolume(&volume);
-    m_slots[handle].fadeStep = (-10000 - volume) / 15;
+    long volume = -10000;
+    if (m_slots[handle].buffer->GetVolume(&volume) != DS_OK || volume <= -9999) {
+        StopSlot(handle);
+        return 0;
+    }
+    int step = (-10000 - volume) / 15;
+    if (step >= 0) {
+        step = -1;
+    }
+    m_slots[handle].fadeStep = step;
     return 0;
 }
