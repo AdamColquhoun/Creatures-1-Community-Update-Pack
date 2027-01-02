@@ -1,5 +1,8 @@
-# Creatures 1 — Community Update Pack
-![Creatures 1 title screen](assets/title.png)
+<h1 align="center">Creatures 1 — Community Update Pack</h1>
+
+<p align="center">
+  <img src="assets/title.png" alt="Creatures 1 title screen" width="480">
+</p>
 
 A standalone bug-fix, stability, and official content **Update Pack for *Creatures 1* (1996)**.
 
